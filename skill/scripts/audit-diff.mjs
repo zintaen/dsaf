@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { assertWritableOutputFile, escMdCell, formatMdCodeSpan, isDirectCliEntry } from "./ci-report.mjs";
+import { assertWritableOutputFile, escMdCell, exitAfterStdoutFlush, formatMdCodeSpan, isDirectCliEntry } from "./ci-report.mjs";
 import { compute } from "./compute-scorecard.mjs";
 
 export const DIFF_VERSION = "0.9.3";
@@ -656,7 +656,7 @@ function main() {
 
     if (diff.regressions.length > 0 && !values["allow-regressions"]) {
       console.error(`[audit-diff] Blocked: ${diff.regressions.length} unresolved regression(s). Record override rows and pass --allow-regressions, or fix target.`);
-      process.exit(1);
+      return exitAfterStdoutFlush(1);
     }
     console.log(`[audit-diff] PASS (${diff.improvements.length} improvement(s), ${diff.regressions.length} allowed regression(s)).`);
   } catch (err) {

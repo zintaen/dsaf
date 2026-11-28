@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { extractRealStyleBlocks, isDirectCliEntry, maskRangePreservingLines, offsetToLine, splitTopLevelCommas, stripCommentsPreservingLines } from "./ci-report.mjs";
+import { exitAfterStdoutFlush, extractRealStyleBlocks, isDirectCliEntry, maskRangePreservingLines, offsetToLine, splitTopLevelCommas, stripCommentsPreservingLines } from "./ci-report.mjs";
 import {
   analyzeTailwindOutline,
   checkTarget,
@@ -135,8 +135,34 @@ function isProtectedPath(absFile, rulesCtx) {
   return false;
 }
 
-function maskCommentPositions(raw) {
-  return stripCommentsPreservingLines(raw);
+function maskCommentPositions(raw, options = {}) {
+  return stripCommentsPreservingLines(raw, options);
+}
+
+function extractNonFocusCondPrefix(tokStr) {
+  const segs = [];
+  let br = 0;
+  let par = 0;
+  let start = 0;
+  for (let i = 0; i < tokStr.length; i++) {
+    const ch = tokStr[i];
+    if (ch === "[") br++;
+    else if (ch === "]") br = Math.max(0, br - 1);
+    else if (ch === "(") par++;
+    else if (ch === ")") par = Math.max(0, par - 1);
+    else if (ch === ":" && br === 0 && par === 0) {
+      segs.push(tokStr.slice(start, i));
+      start = i + 1;
+    }
+  }
+  const condSegs = segs
+    .map((seg) => seg.replace(/^!+/, ""))
+    .filter((seg) => {
+      if (!seg) return false;
+      const info = splitTailwindVariants(`${seg}:outline-none`);
+      return info.targetPrefixes.size === 0 && info.focusKind === null;
+    });
+  return condSegs.length > 0 ? `${condSegs.join(":")}:` : "";
 }
 
 function applyReplacements(src, edits) {
@@ -644,9 +670,17 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
 
 function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, externalCssBlocks = []) {
   const raw = readFileSync(absFile, "utf8");
-  const cleanComments = maskCommentPositions(raw);
   const ext = extname(absFile).toLowerCase();
   const isStyle = ext === ".css" || ext === ".scss";
+  const markupOpts = isStyle
+    ? null
+    : {
+        isMarkupSfc: /\.(?:html?|vue|svelte|astro)$/i.test(absFile),
+        braceExprs: !/\.(?:html?|vue)$/i.test(absFile),
+        mustacheExprs: /\.vue$/i.test(absFile),
+        isAstro: /\.astro$/i.test(absFile),
+      };
+  const cleanComments = maskCommentPositions(raw, markupOpts || {});
 
   const wantedFindings = activeFindings.filter((f) => ALLOWED_FIXED_RULES.has(f.ruleId) && (!ruleFilter || ruleFilter.has(f.ruleId)));
   if (wantedFindings.length === 0) {
@@ -657,14 +691,6 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   const edits = [];
   const skipped = [];
 
-  const markupOpts = isStyle
-    ? null
-    : {
-        isMarkupSfc: /\.(?:html?|vue|svelte|astro)$/i.test(absFile),
-        braceExprs: /\.(?:svelte|astro)$/i.test(absFile),
-        mustacheExprs: /\.vue$/i.test(absFile),
-        isAstro: /\.astro$/i.test(absFile),
-      };
   const cssSlices = [];
   const styleRanges = [];
   if (isStyle) {
@@ -805,8 +831,8 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             .map((tok) => (/(?:^|:)!|!$/.test(tok) ? tok : `!${tok}`))
             .join(" ");
         };
-        const applyTransRe = new RegExp(`(?<=^|\\s)(!?(?:${TW_VARIANT_SEG})*!?)(${TW_TRANS_ALL_CORE})(!?)(?=$|[\\s;])`, "g");
-        const applyVwRe = new RegExp(`(?<=^|\\s)(!?(?:${TW_VARIANT_SEG})*!?)(${TW_VW_CORE})(!?)(?=$|[\\s;])`, "g");
+        const applyTransRe = new RegExp(`(?<=^|\\s)(!?(?:${TW_VARIANT_SEG})*!?)(${TW_TRANS_ALL_CORE})(!?)(?=$|[\\s;])`, "gi");
+        const applyVwRe = new RegExp(`(?<=^|\\s)(!?(?:${TW_VARIANT_SEG})*!?)(${TW_VW_CORE})(!?)(?=$|[\\s;])`, "gi");
         for (let amIdx = 0; amIdx < applyMatches.length; amIdx++) {
           const { appBase, rawAppText, appText, cleanAppText, stmtImp } = applyMatches[amIdx];
           const prevApplyText = applyMatches
@@ -859,19 +885,19 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                 edits.push({
                   start: tokStart,
                   end: tokStart + fullLen,
-                  replacement: `${rawPref}${stdM[1]}-full${rawSuf}`,
+                  replacement: `${rawPref}${stdM[1].toLowerCase()}-full${rawSuf}`,
                   ruleId: "dsaf/no-100vw",
                   line: ln,
-                  summary: `Replace @apply ${rawPref}${rawCore} with ${rawPref}${stdM[1]}-full`,
+                  summary: `Replace @apply ${rawPref}${rawCore} with ${rawPref}${stdM[1].toLowerCase()}-full`,
                 });
               } else if (arbM) {
                 edits.push({
                   start: tokStart,
                   end: tokStart + fullLen,
-                  replacement: `${rawPref}[${arbM[1]}:100%]${rawSuf}`,
+                  replacement: `${rawPref}[${arbM[1].toLowerCase()}:100%]${rawSuf}`,
                   ruleId: "dsaf/no-100vw",
                   line: ln,
-                  summary: `Replace @apply ${rawPref}${rawCore} with ${rawPref}[${arbM[1]}:100%]`,
+                  summary: `Replace @apply ${rawPref}${rawCore} with ${rawPref}[${arbM[1].toLowerCase()}:100%]`,
                 });
               } else {
                 skipped.push({
@@ -894,9 +920,17 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
               const candOut = analyzeTailwindOutline(candAppText, afterApplyText, prevApplyText, { forceMainImportant: stmtImp });
               if (candOut.uncovered.some((u) => u.tokIdx === remItem.tokIdx)) return false;
               const candBody = String(blk.body || "").slice(0, appRelStart) + candRawApp + String(blk.body || "").slice(appRelEnd);
+              const candBlk = { ...blk, body: candBody, _origBlk: blk };
+              const candBorderSupp = isSelectorSafeForOutlineNone.getBorderSuppression
+                ? isSelectorSafeForOutlineNone.getBorderSuppression(effSel, candBlk)
+                : applyBorderSupp;
               return (
-                hasVisibleFocusIndicator(candBody, effSel, { ignoreApplyOutline: false, ...applyBorderSupp }) ||
-                isSelectorSafeForOutlineNone(effSel, blk)
+                hasVisibleFocusIndicator(candBody, effSel, {
+                  ignoreApplyOutline: false,
+                  requiredCondPrefixes: remItem?.condPrefixes,
+                  requiredRemovalTok: remItem?.tokStr,
+                  ...candBorderSupp,
+                }) || isSelectorSafeForOutlineNone(effSel, candBlk)
               );
             };
             const applyBorderSupp = isSelectorSafeForOutlineNone.getBorderSuppression
@@ -906,10 +940,21 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
               const firstLn = offsetToLine(cleanComments, appBase + appOut.firstRemoval.tokIdx);
               const anyInOutLines = appUncovered.some((u) => outLines.has(offsetToLine(cleanComments, appBase + u.tokIdx))) || outLines.has(firstLn);
               const ignoreApplyOutline = !/(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(effSel));
-              const selfCovered = hasVisibleFocusIndicator(blk.body, effSel, { ignoreApplyOutline, ...applyBorderSupp }) || isSelectorSafeForOutlineNone(effSel, blk);
+              const selfSafe = isSelectorSafeForOutlineNone(effSel, blk);
               const targetCovered = isSelectorSafeForOutlineNone(effSel, blk, { targetOnly: true });
               const effectiveUncovered = anyInOutLines
-                ? appUncovered.filter((u) => (u.targetPrefixes && u.targetPrefixes.size > 0 ? !targetCovered : !selfCovered))
+                ? appUncovered.filter((u) => {
+                    if (u.targetPrefixes && u.targetPrefixes.size > 0) return !targetCovered;
+                    const uCovered =
+                      selfSafe ||
+                      hasVisibleFocusIndicator(blk.body, effSel, {
+                        ignoreApplyOutline,
+                        requiredCondPrefixes: u.condPrefixes,
+                        requiredRemovalTok: u.tokStr,
+                        ...applyBorderSupp,
+                      });
+                    return !uCovered;
+                  })
                 : [];
               if (effectiveUncovered.length > 0) {
                 const seenTargetPrefs = new Set();
@@ -935,7 +980,11 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                           .map((p) => `${p}:`)
                           .join("")
                       : "";
-                  if (seenTargetPrefs.has(targetPref)) continue;
+                  const isWrapperFocus = remInfo.focusKind === "has-focus" || remInfo.focusKind === "focus-within";
+                  const focusSeg = remInfo.relFocusPrefix || (isWrapperFocus ? "focus-within" : "focus-visible");
+                  const condPref = extractNonFocusCondPrefix(rem.tokStr);
+                  const prefKey = `${condPref}|${targetPref}|${focusSeg}`;
+                  if (seenTargetPrefs.has(prefKey)) continue;
                   const isFocusRule = /(?<!\\):focus(?:-visible)?(?![a-z-])/i.test(stripNotPseudo(effSel));
                   const allApplyToks = applyMatches.flatMap((am) =>
                     am.cleanAppText
@@ -951,16 +1000,19 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                     if (!isRingKiller && !isShadowKiller) return false;
                     if (!isInvisibleTwFocusUtility(tok)) return false;
                     const info = splitTailwindVariants(tok);
+                    if (info.relScope && info.relScope !== remInfo.relScope) return false;
                     const tokHasImp = /(?:^|:)!|!$/.test(tok);
                     const isRingWidthOnly = /^ring-(?:0|\[0(?:px|rem|em)?\])$/i.test(util);
                     if (isShadowKiller) {
                       const killsFocus =
+                        (remInfo.focusKind !== null && info.focusKind === remInfo.focusKind) ||
                         info.focusKind === "focus" ||
                         info.focusKind === "focus-visible" ||
                         (isFocusRule && info.focusKind === null) ||
                         (info.focusKind === null && tokHasImp && !rem.isImportant);
                       if (!killsFocus) return false;
                     } else if (
+                      (remInfo.focusKind === null || info.focusKind !== remInfo.focusKind) &&
                       info.focusKind !== "focus" &&
                       info.focusKind !== "focus-visible" &&
                       !isFocusRule &&
@@ -991,13 +1043,13 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                     });
                     continue;
                   }
-                  const ringDesc = `${targetPref}focus-visible:ring-2 ${targetPref}focus-visible:ring-offset-2`;
+                  const ringDesc = `${condPref}${targetPref}${focusSeg}:ring-2 ${condPref}${targetPref}${focusSeg}:ring-offset-2`;
                   const ringRepl = ` ${ringDesc}`;
                   let chosenDesc = ringDesc;
                   let chosenRepl = ringRepl;
                   if (!targetPref && !testCandidateRepl(rem, ringRepl)) {
                     const impPref = rem.isImportant ? "!" : "";
-                    const outlineDesc = `${impPref}focus-visible:outline-2 ${impPref}focus-visible:outline-offset-2`;
+                    const outlineDesc = `${condPref}${impPref}${focusSeg}:outline-2 ${condPref}${impPref}${focusSeg}:outline-offset-2`;
                     const outlineRepl = ` ${outlineDesc}`;
                     if (testCandidateRepl(rem, outlineRepl)) {
                       chosenDesc = outlineDesc;
@@ -1011,7 +1063,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                       continue;
                     }
                   }
-                  seenTargetPrefs.add(targetPref);
+                  seenTargetPrefs.add(prefKey);
                   const insertPos = appBase + rem.tokIdx + rem.tokStr.length;
                   edits.push({
                     start: insertPos,
@@ -1023,23 +1075,33 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                   });
                 }
               }
-            } else if (
-              appOut.hasRemoval &&
-              !appOut.naked &&
-              appOut.firstRemoval &&
-              !(appOut.firstRemoval.targetPrefixes?.size > 0)
-            ) {
-              const rem = appOut.firstRemoval;
-              const firstLn = offsetToLine(cleanComments, appBase + rem.tokIdx);
-              const selfCovered =
-                hasVisibleFocusIndicator(blk.body, effSel, { ignoreApplyOutline: false, ...applyBorderSupp }) ||
-                isSelectorSafeForOutlineNone(effSel, blk);
-              if (outLines.has(firstLn) && !selfCovered) {
+            } else if (appOut.hasRemoval && !appOut.naked && appOut.firstRemoval) {
+              const selfSafe = isSelectorSafeForOutlineNone(effSel, blk);
+              const activeNonTargetRems = (appOut.removals || [appOut.firstRemoval]).filter(
+                (r) => r && !(r.targetPrefixes?.size > 0)
+              );
+              const suppressedRem = activeNonTargetRems.find(
+                (r) =>
+                  outLines.has(offsetToLine(cleanComments, appBase + r.tokIdx)) &&
+                  !selfSafe &&
+                  !hasVisibleFocusIndicator(blk.body, effSel, {
+                    ignoreApplyOutline: false,
+                    requiredCondPrefixes: r.condPrefixes,
+                    requiredRemovalTok: r.tokStr,
+                    ...applyBorderSupp,
+                  })
+              );
+              if (suppressedRem) {
+                const rem = suppressedRem;
+                const firstLn = offsetToLine(cleanComments, appBase + rem.tokIdx);
                 const rawTokStr = rawAppText.slice(rem.tokIdx, rem.tokIdx + rem.tokStr.length);
+                const remInfo = splitTailwindVariants(rem.tokStr);
+                const condPref = extractNonFocusCondPrefix(rem.tokStr);
+                const focusSeg = remInfo.relFocusPrefix || (remInfo.focusKind === "has-focus" || remInfo.focusKind === "focus-within" ? "focus-within" : "focus-visible");
                 const impPref = rem.isImportant ? "!" : "";
                 const candidates = [
-                  `${impPref}focus-visible:outline-2 ${impPref}focus-visible:outline-offset-2`,
-                  `${impPref}focus-visible:ring-2 ${impPref}focus-visible:ring-offset-2`,
+                  `${condPref}${impPref}${focusSeg}:outline-2 ${condPref}${impPref}${focusSeg}:outline-offset-2`,
+                  `${condPref}${focusSeg}:ring-2 ${condPref}${focusSeg}:ring-offset-2`,
                 ];
                 const winningDesc = candidates.find((desc) => testCandidateRepl(rem, ` ${desc}`));
                 if (winningDesc) {
@@ -1078,8 +1140,8 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   }
 
   if (!isStyle) {
-    const twSpanTransRe = new RegExp(`(?<=^|\\s)(!?(?:${TW_VARIANT_SEG})*!?)(${TW_TRANS_ALL_CORE})(!?)(?=$|[\\s;])`, "g");
-    const twSpanVwRe = new RegExp(`(?<=^|\\s)(!?(?:${TW_VARIANT_SEG})*!?)(${TW_VW_CORE})(!?)(?=$|[\\s;])`, "g");
+    const twSpanTransRe = new RegExp(`(?<=^|\\s)(!?(?:${TW_VARIANT_SEG})*!?)(${TW_TRANS_ALL_CORE})(!?)(?=$|[\\s;])`, "gi");
+    const twSpanVwRe = new RegExp(`(?<=^|\\s)(!?(?:${TW_VARIANT_SEG})*!?)(${TW_VW_CORE})(!?)(?=$|[\\s;])`, "gi");
     const tailwindSpans = (transLines.size > 0 || vwLines.size > 0) ? extractTailwindClassSpans(nonStyleClean, { ...markupOpts, includeAllCvaArgs: true }) : [];
     if (transLines.size > 0) {
       const seenTrans = new Set();
@@ -1133,19 +1195,19 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             edits.push({
               start: absOff,
               end: absOff + m[0].length,
-              replacement: `${rawPref}${stdM[1]}-full${rawSuf}`,
+              replacement: `${rawPref}${stdM[1].toLowerCase()}-full${rawSuf}`,
               ruleId: "dsaf/no-100vw",
               line: ln,
-              summary: `Replace ${rawPref}${rawCore}${rawSuf} with ${rawPref}${stdM[1]}-full${rawSuf}`,
+              summary: `Replace ${rawPref}${rawCore}${rawSuf} with ${rawPref}${stdM[1].toLowerCase()}-full${rawSuf}`,
             });
           } else if (arbM) {
             edits.push({
               start: absOff,
               end: absOff + m[0].length,
-              replacement: `${rawPref}[${arbM[1]}:100%]${rawSuf}`,
+              replacement: `${rawPref}[${arbM[1].toLowerCase()}:100%]${rawSuf}`,
               ruleId: "dsaf/no-100vw",
               line: ln,
-              summary: `Replace ${rawPref}${rawCore}${rawSuf} with ${rawPref}[${arbM[1]}:100%]${rawSuf}`,
+              summary: `Replace ${rawPref}${rawCore}${rawSuf} with ${rawPref}[${arbM[1].toLowerCase()}:100%]${rawSuf}`,
             });
           } else {
             skipped.push({
@@ -1193,7 +1255,11 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                   .map((p) => `${p}:`)
                   .join("")
               : "";
-          if (seenTargetPrefs.has(targetPref)) continue;
+          const isWrapperFocus = remInfo.focusKind === "has-focus" || remInfo.focusKind === "focus-within";
+          const focusSeg = remInfo.relFocusPrefix || (isWrapperFocus ? "focus-within" : "focus-visible");
+          const condPref = extractNonFocusCondPrefix(tokStr);
+          const prefKey = `${condPref}|${targetPref}|${focusSeg}`;
+          if (seenTargetPrefs.has(prefKey)) continue;
           const allAttrToks = `${maskedContent} ${maskedSiblings}`.trim().split(/\s+/).filter(Boolean);
           const conflictingRingTok = allAttrToks.find((tok) => {
             const util = getTwUtilityPart(tok).toLowerCase();
@@ -1202,15 +1268,18 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             if (!isRingKiller && !isShadowKiller) return false;
             if (!isInvisibleTwFocusUtility(tok)) return false;
             const info = splitTailwindVariants(tok);
+            if (info.relScope && info.relScope !== remInfo.relScope) return false;
             const tokHasImp = /(?:^|:)!|!$/.test(tok);
             const isRingWidthOnly = /^ring-(?:0|\[0(?:px|rem|em)?\])$/i.test(util);
             if (isShadowKiller) {
               const killsFocus =
+                (remInfo.focusKind !== null && info.focusKind === remInfo.focusKind) ||
                 info.focusKind === "focus" ||
                 info.focusKind === "focus-visible" ||
                 (info.focusKind === null && tokHasImp);
               if (!killsFocus) return false;
             } else if (
+              (remInfo.focusKind === null || info.focusKind !== remInfo.focusKind) &&
               info.focusKind !== "focus" &&
               info.focusKind !== "focus-visible" &&
               !(info.focusKind === null && (tokHasImp || !isRingWidthOnly))
@@ -1240,7 +1309,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             });
             continue;
           }
-          const candReplText = `${origTokStr} ${targetPref}focus-visible:ring-2 ${targetPref}focus-visible:ring-offset-2`;
+          const candReplText = `${origTokStr} ${condPref}${targetPref}${focusSeg}:ring-2 ${condPref}${targetPref}${focusSeg}:ring-offset-2`;
           const candMasked = maskedContent.slice(0, tokIdx) + candReplText + maskedContent.slice(tokIdx + tokStr.length);
           const candOut = analyzeTailwindOutline(candMasked, maskedSiblings);
           if (candOut.uncovered.some((u) => u.tokIdx === tokIdx)) {
@@ -1251,14 +1320,14 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             });
             continue;
           }
-          seenTargetPrefs.add(targetPref);
+          seenTargetPrefs.add(prefKey);
           edits.push({
             start,
             end: start + origTokStr.length,
             replacement: candReplText,
             ruleId: "dsaf/no-outline-none-naked",
             line: ln,
-            summary: `Pair Tailwind ${origTokStr} with ${targetPref}focus-visible:ring-2 ${targetPref}focus-visible:ring-offset-2`,
+            summary: `Pair Tailwind ${origTokStr} with ${condPref}${targetPref}${focusSeg}:ring-2 ${condPref}${targetPref}${focusSeg}:ring-offset-2`,
           });
         }
       }
@@ -2597,6 +2666,96 @@ function runSelfTest() {
     assert.equal(r50VwOkRes.afterFloor, 0, "R50 A2-M5: standalone 100vw !important and commented 100vw must remediate cleanly");
     assert.equal(readFileSync(r50VwOkCss, "utf8"), ".b { width: 100% !important; }\n.c { inline-size: 100% /* full */; }\n");
 
+    // Round 52 (R52-A2-M4 @apply autofix must re-evaluate border/box-shadow suppression for candidate focus-visible:ring-2):
+    const r52AppDir = join(scratch, "r52-apply-boximp");
+    mkdirSync(r52AppDir, { recursive: true });
+    const r52AppCss = join(r52AppDir, "btn.css");
+    writeFileSync(r52AppCss, ".btn { @apply outline-none; }\n.btn:focus { box-shadow: none !important; }\n");
+    const r52AppRes = applyFloorFixes(r52AppCss, { dryRun: false });
+    assert.equal(r52AppRes.afterFloor, 0, "R52 A2-M4: @apply outline-none with .btn:focus { box-shadow: none !important } must fall back to safe focus recovery");
+    const r52AppAfter = readFileSync(r52AppCss, "utf8");
+    assert.doesNotMatch(r52AppAfter, /focus-visible:ring-2/, "R52 A2-M4: must NOT insert focus-visible:ring-2 when box-shadow is !important-suppressed");
+    assert.match(r52AppAfter, /focus-visible:outline-/, "R52 A2-M4: must insert outline focus recovery when box-shadow is !important-suppressed");
+
+    // Round 53 (R53-A2-H1 conditional @apply focus recovery + R53-A2-M1 has-focus pairing):
+    const r53Dir = join(scratch, "r53-fixes");
+    mkdirSync(r53Dir, { recursive: true });
+    const r53ValidCondCss = join(r53Dir, "valid-cond.css");
+    const r53ValidCondSrc =
+      ".a { @apply dark:focus:outline-none dark:focus-visible:ring-2; }\n.b { @apply dark:focus:outline-none dark:focus-visible:outline-2; }\n.c:focus-visible { @apply dark:outline-none dark:ring-2; }\n";
+    writeFileSync(r53ValidCondCss, r53ValidCondSrc);
+    const r53ValidCondRes = applyFloorFixes(r53ValidCondCss, { dryRun: false });
+    assert.equal(r53ValidCondRes.beforeFloor, 0, "R53 A2-H1: valid conditional @apply rules must have beforeFloor=0");
+    assert.equal(r53ValidCondRes.patchesApplied, 0, "R53 A2-H1: must NOT mutate valid conditional @apply rules");
+    assert.equal(readFileSync(r53ValidCondCss, "utf8"), r53ValidCondSrc);
+
+    const r53NakedCondCss = join(r53Dir, "naked-cond.css");
+    writeFileSync(r53NakedCondCss, ".a { @apply dark:focus:outline-none; }\n");
+    const r53NakedCondRes = applyFloorFixes(r53NakedCondCss, { dryRun: false });
+    assert.equal(r53NakedCondRes.afterFloor, 0, "R53 A2-H1: naked dark:focus:outline-none must fix to 0 Floor");
+    assert.match(readFileSync(r53NakedCondCss, "utf8"), /dark:focus-visible:ring-2 dark:focus-visible:ring-offset-2/);
+
+    const r53HasOkTsx = join(r53Dir, "HasOk.tsx");
+    const r53HasOkSrc = '<div className="has-focus:outline-none has-focus-visible:ring-2" />\n';
+    writeFileSync(r53HasOkTsx, r53HasOkSrc);
+    const r53HasOkRes = applyFloorFixes(r53HasOkTsx, { dryRun: false });
+    assert.equal(r53HasOkRes.beforeFloor, 0, "R53 A2-M1: has-focus:outline-none has-focus-visible:ring-2 must have beforeFloor=0");
+    assert.equal(r53HasOkRes.patchesApplied, 0);
+
+    const r53HasNakedTsx = join(r53Dir, "HasNaked.tsx");
+    writeFileSync(r53HasNakedTsx, '<div className="has-focus:outline-none" />\n');
+    const r53HasNakedRes = applyFloorFixes(r53HasNakedTsx, { dryRun: false });
+    assert.equal(r53HasNakedRes.afterFloor, 0, "R53 A2-M1: naked has-focus:outline-none must repair with focus-within:ring-2");
+    assert.match(readFileSync(r53HasNakedTsx, "utf8"), /focus-within:ring-2 focus-within:ring-offset-2/);
+
+    // Round 54 (#9): group-focus* / peer-focus* variants must stay untouched when valid and preserve prefix when repaired
+    const r54ValidRel = join(r53Dir, "RelOk.html");
+    const r54ValidRelSrc = '<button class="group-focus-visible:outline-none group-focus-visible:ring-2 focus:outline-none group-focus:ring-2">Go</button>\n';
+    writeFileSync(r54ValidRel, r54ValidRelSrc);
+    const r54ValidRelRes = applyFloorFixes(r54ValidRel, { dryRun: false });
+    assert.equal(r54ValidRelRes.beforeFloor, 0, "R54 #9: valid group-focus-visible & focus+group-focus pairs must have beforeFloor=0");
+    assert.equal(r54ValidRelRes.patchesApplied, 0);
+    assert.equal(readFileSync(r54ValidRel, "utf8"), r54ValidRelSrc);
+
+    const r54NakedRel = join(r53Dir, "RelNaked.html");
+    writeFileSync(r54NakedRel, '<button class="group-focus:outline-none dark:group-focus/card:outline-none">Go</button>\n');
+    const r54NakedRelRes = applyFloorFixes(r54NakedRel, { dryRun: false });
+    assert.equal(r54NakedRelRes.afterFloor, 0, "R54 #9: naked group-focus/named removals must fix to 0 Floor");
+    const r54FixedRel = readFileSync(r54NakedRel, "utf8");
+    assert.match(r54FixedRel, /group-focus:ring-2 group-focus:ring-offset-2/);
+    assert.match(r54FixedRel, /dark:group-focus\/card:ring-2 dark:group-focus\/card:ring-offset-2/);
+    assert.doesNotMatch(r54FixedRel, /:focus-visible:ring-2/);
+
+    // Round 55 (#3 group-has/peer-has/in-focus + #7 TSX braceExprs + #8 uppercase Tailwind):
+    const r55ValidV4 = join(r53Dir, "V4Ok.tsx");
+    const r55ValidV4Src = '<button className="group-has-[:focus]:outline-none group-has-[:focus-visible]:ring-2 peer-has-focus:outline-none peer-has-focus-visible:ring-2 in-focus-visible:outline-none in-focus-visible:ring-2">Go</button>\n';
+    writeFileSync(r55ValidV4, r55ValidV4Src);
+    const r55ValidV4Res = applyFloorFixes(r55ValidV4, { dryRun: false });
+    assert.equal(r55ValidV4Res.beforeFloor, 0, "R55 #3: valid TW v4 group-has/peer-has/in-focus pairs must have beforeFloor=0");
+    assert.equal(r55ValidV4Res.patchesApplied, 0);
+    assert.equal(readFileSync(r55ValidV4, "utf8"), r55ValidV4Src);
+
+    const r55NakedV4 = join(r53Dir, "V4Naked.tsx");
+    writeFileSync(r55NakedV4, '<button className="group-has-[:focus]:outline-none peer-has-focus:outline-none in-focus-visible:outline-none">Go</button>\n');
+    const r55NakedV4Res = applyFloorFixes(r55NakedV4, { dryRun: false });
+    assert.equal(r55NakedV4Res.afterFloor, 0, "R55 #3: naked TW v4 relational removals must fix to 0 Floor");
+    const r55FixedV4 = readFileSync(r55NakedV4, "utf8");
+    assert.match(r55FixedV4, /group-has-\[:focus\]:ring-2 group-has-\[:focus\]:ring-offset-2/);
+    assert.match(r55FixedV4, /peer-has-focus:ring-2 peer-has-focus:ring-offset-2/);
+    assert.match(r55FixedV4, /in-focus-visible:ring-2 in-focus-visible:ring-offset-2/);
+    assert.doesNotMatch(r55FixedV4, /group-has-\[:focus\]:focus-visible:/);
+    assert.doesNotMatch(r55FixedV4, /in-focus-visible:focus-visible:/);
+
+    const r55TsxText = join(r53Dir, "TsxTextCmt.tsx");
+    writeFileSync(r55TsxText, 'export const X = () => (<><p>/* note</p>\n<button className="outline-none w-[100VW] transition-[ALL]">Go</button>\n<p>*/</p></>);\n');
+    const r55TsxTextRes = applyFloorFixes(r55TsxText, { dryRun: false });
+    assert.equal(r55TsxTextRes.beforeFloor, 3, "R55 #7/#8: TSX JSX text /* + uppercase w-[100VW]/transition-[ALL] must detect all 3 Floor findings");
+    assert.equal(r55TsxTextRes.afterFloor, 0, "R55 #7/#8: must repair to 0 Floor");
+    const r55FixedTsx = readFileSync(r55TsxText, "utf8");
+    assert.match(r55FixedTsx, /focus-visible:ring-2/);
+    assert.match(r55FixedTsx, /\bw-full\b/);
+    assert.match(r55FixedTsx, /\btransition-colors\b/);
+
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");
     return 0;
   } finally {
@@ -2720,7 +2879,7 @@ if (isDirectCliEntry(import.meta.url)) {
     } else {
       console.log(`DSAF_FIX v${FIX_VERSION} (APPLIED): beforeFloor=${out.beforeFloor} afterFloor=${out.afterFloor} filesModified=${out.filesModified} patchesApplied=${out.patchesApplied}`);
     }
-    process.exit(out.dryRun || out.afterFloor === 0 ? 0 : 1);
+    exitAfterStdoutFlush(out.dryRun || out.afterFloor === 0 ? 0 : 1);
   } catch (err) {
     console.error(`ERROR: ${err.message || err}`);
     process.exit(1);

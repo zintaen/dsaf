@@ -36,6 +36,7 @@ import {
   isRealOpenTagAttrPos,
   isTokenizedColorFn,
   isValidJsObjKeyPos,
+  maskCssQuotedStringsInTemplatePreservingLines,
   maskCssQuotedStringsPreservingLines,
   maskMarkupProsePreservingLines,
   maskProseAndDocStringsPreservingLines,
@@ -90,7 +91,7 @@ const SPACING_RADIUS_JS_PROP_RE = new RegExp(
   "g"
 );
 
-const PX_VALUE_RE = /(?<![\w.])(\d+(?:\.\d+)?|\.\d+)px\b/g;
+const PX_VALUE_RE = /(?<![\w.])(\d+(?:\.\d+)?|\.\d+)px\b/gi;
 
 function getNodeExtModes(node) {
   const ext = node?.$extensions ?? node?.extensions;
@@ -339,7 +340,12 @@ export function resolveDtcgExtends(root, issuesOut = null) {
       callerPathSegs.length > 0 && /^(?:light|dark)$/i.test(callerPathSegs[0]) ? callerPathSegs[0] : null;
     if (callerMode && segs.length > 0 && !/^(?:light|dark)$/i.test(segs[0])) {
       const scopedHit = resolveRawPath([callerMode, ...segs]);
-      if (scopedHit) return scopedHit;
+      if (scopedHit) {
+        if (!stack.has(scopedHit.node)) return scopedHit;
+        const rootFallback = resolveRawPath(segs);
+        if (rootFallback) return rootFallback;
+        return scopedHit;
+      }
     }
     return resolveRawPath(segs);
   };
@@ -1115,6 +1121,7 @@ function colorSpaceComponentsToXyzD65(csName, c0, c1, c2) {
   }
   if (cs === "display-p3" || cs === "display-p3-linear") {
     const [r, g, b] = cs === "display-p3-linear" ? [c0, c1, c2] : [linSrgbChannelInv(c0), linSrgbChannelInv(c1), linSrgbChannelInv(c2)];
+    if (r === g && g === b) return linSrgbToXyzD65(r, g, b);
     return [
       0.4865709486482162 * r + 0.2656676931690931 * g + 0.1982172852343625 * b,
       0.2289745640697488 * r + 0.6917385218365064 * g + 0.0792869140937450 * b,
@@ -1124,6 +1131,7 @@ function colorSpaceComponentsToXyzD65(csName, c0, c1, c2) {
   if (cs === "a98-rgb") {
     const inv = (v) => (v < 0 ? -1 : 1) * Math.pow(Math.abs(v), 563 / 256);
     const [r, g, b] = [inv(c0), inv(c1), inv(c2)];
+    if (r === g && g === b) return linSrgbToXyzD65(r, g, b);
     return [
       0.5766690429101305 * r + 0.1855582379065463 * g + 0.1882286462349947 * b,
       0.2973449752505360 * r + 0.6273635662554661 * g + 0.0752914584939979 * b,
@@ -1152,6 +1160,7 @@ function colorSpaceComponentsToXyzD65(csName, c0, c1, c2) {
       return a < beta * 4.5 ? v / 4.5 : s * Math.pow((a + alpha - 1) / alpha, 1 / 0.45);
     };
     const [r, g, b] = [inv(c0), inv(c1), inv(c2)];
+    if (r === g && g === b) return linSrgbToXyzD65(r, g, b);
     return [
       0.6369580483012914 * r + 0.1446169035862083 * g + 0.1688809751641721 * b,
       0.2627002120112671 * r + 0.6779980715188708 * g + 0.0593017164698619 * b,
@@ -1170,12 +1179,38 @@ function colorSpaceComponentsToXyzD65(csName, c0, c1, c2) {
 export function colorSpaceComponentsToLinSrgb(csName, c0, c1, c2) {
   const cs = String(csName || "srgb").toLowerCase();
   if (cs === "srgb-linear") return [c0, c1, c2];
+  if (cs === "srgb") return [linSrgbChannelInv(c0), linSrgbChannelInv(c1), linSrgbChannelInv(c2)];
+  if (c0 === c1 && c1 === c2) {
+    if (cs === "display-p3") {
+      const v = linSrgbChannelInv(c0);
+      return [v, v, v];
+    }
+    if (cs === "display-p3-linear") return [c0, c0, c0];
+    if (cs === "a98-rgb") {
+      const v = (c0 < 0 ? -1 : 1) * Math.pow(Math.abs(c0), 563 / 256);
+      return [v, v, v];
+    }
+    if (cs === "rec2020") {
+      const alpha = 1.09929682680944;
+      const beta = 0.018053968510807;
+      const a = Math.abs(c0);
+      const s = c0 < 0 ? -1 : 1;
+      const v = a < beta * 4.5 ? c0 / 4.5 : s * Math.pow((a + alpha - 1) / alpha, 1 / 0.45);
+      return [v, v, v];
+    }
+  }
   const xyz = colorSpaceComponentsToXyzD65(cs, c0, c1, c2);
   return xyz ? xyzD65ToLinSrgb(xyz[0], xyz[1], xyz[2]) : null;
 }
 
 export function colorSpaceInSrgbGamutToRgba(csName, c0, c1, c2, alpha = 1) {
-  const lin = colorSpaceComponentsToLinSrgb(csName, c0, c1, c2);
+  const cs = String(csName || "srgb").toLowerCase();
+  if ((cs === "display-p3" || cs === "srgb") && c0 === c1 && c1 === c2) {
+    if (c0 < -0.005 || c0 > 1.005) return null;
+    const ch = Math.round(clamp01(c0) * 255);
+    return [ch, ch, ch, alpha];
+  }
+  const lin = colorSpaceComponentsToLinSrgb(cs, c0, c1, c2);
   if (!lin) return null;
   const [lr, lg, lb] = lin;
   if (lr < -0.005 || lr > 1.005 || lg < -0.005 || lg > 1.005 || lb < -0.005 || lb > 1.005) {
@@ -1220,7 +1255,7 @@ export function wideColorInSrgbGamutToRgba(csName, c0, c1, c2, alpha = 1) {
 
 export function colorSpaceComponentsToSrgb(csName, c0, c1, c2) {
   const cs = String(csName || "srgb").toLowerCase();
-  if (cs === "srgb") {
+  if (cs === "srgb" || (cs === "display-p3" && c0 === c1 && c1 === c2)) {
     return [Math.round(clamp01(c0) * 255), Math.round(clamp01(c1) * 255), Math.round(clamp01(c2) * 255)];
   }
   const lin = colorSpaceComponentsToLinSrgb(cs, c0, c1, c2);
@@ -2013,8 +2048,13 @@ function resolveColorRgba(val, byPath, stack = [], mode = null) {
     }
     if (Array.isArray(val.components) && val.components.length >= 3) {
       const cs = String(val.colorSpace || "srgb").toLowerCase();
-      const alpha = typeof val.alpha === "number" && Number.isFinite(val.alpha) ? clamp01(val.alpha) : 1;
-      const nums = val.components.slice(0, 3).map((n) => (n === "none" ? 0 : n));
+      const hasNoneAlpha = typeof val.alpha === "string" && /^none$/i.test(val.alpha.trim());
+      const alpha = hasNoneAlpha
+        ? 0
+        : typeof val.alpha === "number" && Number.isFinite(val.alpha)
+        ? clamp01(val.alpha)
+        : 1;
+      const nums = val.components.slice(0, 3).map((n) => (typeof n === "string" && /^none$/i.test(n.trim()) ? 0 : n));
       if (!nums.every((n) => typeof n === "number" && Number.isFinite(n))) return null;
       if (cs === "oklch") return [...oklchToSrgb(nums[0], nums[1], nums[2]), alpha];
       if (cs === "oklab") return [...oklabToSrgb(nums[0], nums[1], nums[2]), alpha];
@@ -2036,7 +2076,7 @@ function resolveColorRgba(val, byPath, stack = [], mode = null) {
               hexRgba[0],
               hexRgba[1],
               hexRgba[2],
-              typeof val.alpha === "number" && Number.isFinite(val.alpha) ? clamp01(val.alpha) : hexRgba[3],
+              hasNoneAlpha ? 0 : typeof val.alpha === "number" && Number.isFinite(val.alpha) ? clamp01(val.alpha) : hexRgba[3],
             ];
           }
         }
@@ -2064,8 +2104,8 @@ export function analyzeDtcgModesAndContrast(source) {
       .replace(/([A-Z]+)([A-Z][a-z])/g, "$1-$2")
       .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
       .toLowerCase();
-  const fgBaseRe = /(?:^|[._-])(?:text|fg|foreground|ink|title|heading|subtitle|caption|copy)(?:$|[._-])/;
-  const bgRe = /(?:^|[._-])(?:bg|background|surface|canvas|card|panel)(?:$|[._-])/;
+  const fgBaseRe = /(?:^|[._-])(?:text|fg|foreground|ink|title|heading|subtitle|caption|copy)(?:\d+)?(?:$|[._-])/;
+  const bgRe = /(?:^|[._-])(?:bg|background|surface|canvas|card|panel)(?:\d+)?(?:$|[._-])/;
   const onRoleRe =
     /(?:^|[._-])on[-_]([a-z0-9-]+?)(?:\.|$)|(?:^|[._-])on(primary|secondary|accent|brand|danger|error|warning|success|info|surface|background|bg|card|panel|inverse|dark|light)(?:\.|$)/;
   const extractCompSlug = (rolePath) => {
@@ -2074,7 +2114,7 @@ export function analyzeDtcgModesAndContrast(source) {
     const segs = cm[1].split(".").filter(Boolean);
     if (segs.length < 2) return null;
     const ROLE_SEG_RE =
-      /^(?:bg|background|surface|fill|container|canvas|text|fg|foreground|ink|label|icon|title|heading|subtitle|caption|copy|border|stroke|outline|ring|divider|shadow|placeholder|on[-_].+)(?:$|[-_])/i;
+      /^(?:bg|background|surface|fill|container|canvas|text|fg|foreground|ink|label|icon|title|heading|subtitle|caption|copy|border|stroke|outline|ring|divider|shadow|placeholder|on[-_].+)(?:\d+)?(?:$|[-_])/i;
     const ri = segs.findIndex((seg, idx) => idx >= 1 && ROLE_SEG_RE.test(seg));
     return (ri >= 1 ? segs.slice(0, ri) : segs.slice(0, -1)).join(".").toLowerCase();
   };
@@ -2092,7 +2132,7 @@ export function analyzeDtcgModesAndContrast(source) {
     return fgBaseRe.test(roleSlice) || onRoleRe.test(roleSlice);
   };
   const leafModeParentRe =
-    /(?:^|[._-])(?:bg|background|surface|canvas|card|panel|text|fg|foreground|ink|border|stroke|outline|ring|divider|shadow|icon|theme|mode)(?:$|[._-])/;
+    /(?:^|[._-])(?:bg|background|surface|canvas|card|panel|text|fg|foreground|ink|border|stroke|outline|ring|divider|shadow|icon|theme|mode)(?:\d+)?(?:$|[._-])/;
 
   for (const tok of tokens) {
     const extModes = getTokenExtModes(tok);
@@ -2219,7 +2259,7 @@ export function analyzeDtcgModesAndContrast(source) {
   const missingInDark = [...lightKeys].filter((k) => !darkKeys.has(k)).sort();
   const missingInLight = [...darkKeys].filter((k) => !lightKeys.has(k)).sort();
   const inverseSegRe = /(?:^|[._-])invers(?:e|ed)(?:$|[._-])/;
-  const nonFillRe = /(?:^|[._-])(?:border|stroke|outline|ring|divider|shadow|icon)(?:$|[._-])/;
+  const nonFillRe = /(?:^|[._-])(?:border|stroke|outline|ring|divider|shadow|icon)(?:\d+)?(?:$|[._-])/;
   const isNonFillPath = (p) => nonFillRe.test(stripCompSlug(splitCamel(p)));
   const primitiveNamespaceRe = /(?:^|\.)(?:primitives?|palettes?|raw|scales?)(?:\.|$)/i;
   const numericScaleStepRe = /(?:^|[._-])(?:25|50|75|[1-9]00|950)(?:$|[._-])/;
@@ -2493,7 +2533,7 @@ function findBalIdx(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.length) 
     if (c === '"' || c === "'" || c === "`") q = c;
     else {
       if (c === "(") {
-        parenStack.push(/(?:^|[^\w$])(?:if|while|for|with)\s*$/.test(srcStr.slice(Math.max(openIdx + 1, k - 16), k)));
+        parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(srcStr.slice(Math.max(openIdx + 1, k - 16), k)));
       }
       if (c === openCh) {
         depth++;
@@ -2790,7 +2830,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
       if (reEnd !== -1 && reEnd <= limit) { k = reEnd - 1; lastSig = "/"; continue; }
       if (c === '"' || c === "'" || c === "`") q = c;
       else if (c === openCh) {
-        if (c === "(") pStack.push(/(?:^|[^\w$])(?:if|while|for|with)\s*$/.test(s.slice(Math.max(openIdx + 1, k - 16), k)));
+        if (c === "(") pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(s.slice(Math.max(openIdx + 1, k - 16), k)));
         d++;
         lastSig = c;
       } else if (c === closeCh) {
@@ -2798,7 +2838,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
         if (d === 0) return k;
         lastSig = closeCh === ")" && pStack.length > 0 && pStack.pop() ? "control)" : closeCh;
       } else if (c === "(") {
-        pStack.push(/(?:^|[^\w$])(?:if|while|for|with)\s*$/.test(s.slice(Math.max(openIdx + 1, k - 16), k)));
+        pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(s.slice(Math.max(openIdx + 1, k - 16), k)));
         lastSig = "(";
       } else if (c === ")") {
         lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")";
@@ -2846,7 +2886,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
       const reEnd = skipJsRegexInExpr(expr, k, lastSig, bs);
       if (reEnd !== -1 && reEnd <= be) { k = reEnd - 1; lastSig = "/"; continue; }
       if (c === '"' || c === "'" || c === "`") q = c;
-      else if (c === "(") { pStack.push(/(?:^|[^\w$])(?:if|while|for|with)\s*$/.test(expr.slice(Math.max(bs, k - 16), k))); p++; lastSig = "("; }
+      else if (c === "(") { pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(expr.slice(Math.max(bs, k - 16), k))); p++; lastSig = "("; }
       else if (c === ")") { p = Math.max(0, p - 1); lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")"; }
       else if (c === "[") { b++; lastSig = c; }
       else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
@@ -2881,7 +2921,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
       const reEnd = skipJsRegexInExpr(expr, k, lastSig, bs);
       if (reEnd !== -1 && reEnd <= be) { k = reEnd - 1; lastSig = "/"; continue; }
       if (c === '"' || c === "'" || c === "`") q = c;
-      else if (c === "(") { pStack.push(/(?:^|[^\w$])(?:if|while|for|with)\s*$/.test(expr.slice(Math.max(bs, k - 16), k))); p++; lastSig = "("; }
+      else if (c === "(") { pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(expr.slice(Math.max(bs, k - 16), k))); p++; lastSig = "("; }
       else if (c === ")") { p = Math.max(0, p - 1); lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")"; }
       else if (c === "[") { b++; lastSig = c; }
       else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
@@ -2915,7 +2955,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
         const reEnd = skipJsRegexInExpr(expr, k, lastSig, l);
         if (reEnd !== -1 && reEnd <= r) { k = reEnd - 1; lastSig = "/"; continue; }
         if (c === '"' || c === "'" || c === "`") q = c;
-        else if (c === "(") { pStack.push(/(?:^|[^\w$])(?:if|while|for|with)\s*$/.test(expr.slice(Math.max(l, k - 16), k))); p++; lastSig = "("; }
+        else if (c === "(") { pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(expr.slice(Math.max(l, k - 16), k))); p++; lastSig = "("; }
         else if (c === ")") { p = Math.max(0, p - 1); lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")"; }
         else if (c === "[") { b++; lastSig = c; }
         else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
@@ -3022,7 +3062,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
         const reEnd = skipJsRegexInExpr(expr, k, lastSig, l);
         if (reEnd !== -1 && reEnd <= r) { k = reEnd - 1; lastSig = "/"; continue; }
         if (c === '"' || c === "'" || c === "`") q = c;
-        else if (c === "(") { pStack.push(/(?:^|[^\w$])(?:if|while|for|with)\s*$/.test(expr.slice(Math.max(l, k - 16), k))); p++; lastSig = "("; }
+        else if (c === "(") { pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(expr.slice(Math.max(l, k - 16), k))); p++; lastSig = "("; }
         else if (c === ")") { p = Math.max(0, p - 1); lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")"; }
         else if (c === "[") { b++; lastSig = c; }
         else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
@@ -3067,7 +3107,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
         const reEnd = skipJsRegexInExpr(expr, k, lastSig, l);
         if (reEnd !== -1 && reEnd <= r) { k = reEnd - 1; lastSig = "/"; continue; }
         if (c === '"' || c === "'" || c === "`") q = c;
-        else if (c === "(") { pStack.push(/(?:^|[^\w$])(?:if|while|for|with)\s*$/.test(expr.slice(Math.max(l, k - 16), k))); p++; lastSig = "("; }
+        else if (c === "(") { pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(expr.slice(Math.max(l, k - 16), k))); p++; lastSig = "("; }
         else if (c === ")") { p = Math.max(0, p - 1); lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")"; }
         else if (c === "[") { b++; lastSig = c; }
         else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
@@ -3120,7 +3160,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
         const reEnd = skipJsRegexInExpr(expr, k, lastSig, l);
         if (reEnd !== -1 && reEnd <= r) { k = reEnd - 1; lastSig = "/"; continue; }
         if (c === '"' || c === "'" || c === "`") q = c;
-        else if (c === "(") { pStack.push(/(?:^|[^\w$])(?:if|while|for|with)\s*$/.test(expr.slice(Math.max(l, k - 16), k))); p++; lastSig = "("; }
+        else if (c === "(") { pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(expr.slice(Math.max(l, k - 16), k))); p++; lastSig = "("; }
         else if (c === ")") { p = Math.max(0, p - 1); lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")"; }
         else if (c === "[") { b++; lastSig = c; }
         else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
@@ -3253,7 +3293,7 @@ function blankJsCustomPropEntriesPreservingLines(src, scanOptions = null, markup
       }
       if (c === '"' || c === "'" || c === "`") q = c;
       else if (c === "(") {
-        pStack.push(/(?:^|[^\w$])(?:if|while|for|with)\s*$/.test(s.slice(Math.max(m.index + m[0].length, j - 16), j)));
+        pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(s.slice(Math.max(m.index + m[0].length, j - 16), j)));
         pD++;
         lastSig = "(";
       } else if (c === ")") {
@@ -3428,7 +3468,7 @@ function extractJsStyleSpacingEntries(src, baseOffset = 0) {
           continue;
         }
         if (ch === "(") {
-          pStackS.push(/(?:^|[^\w$])(?:if|while|for|with)\s*$/.test(sStr.slice(Math.max(startIdx, k - 16), k)));
+          pStackS.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(sStr.slice(Math.max(startIdx, k - 16), k)));
           ls = "(";
         } else if (ch === ")") {
           ls = pStackS.length > 0 && pStackS.pop() ? "control)" : ")";
@@ -3492,7 +3532,7 @@ function extractJsStyleSpacingEntries(src, baseOffset = 0) {
         if (!isExprStartQuote) break;
         quote = ch;
       } else if (ch === "(") {
-        parenStack.push(/(?:^|[^\w$])(?:if|while|for|with)\s*$/.test(src.slice(Math.max(valStart, i - 16), i)));
+        parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(src.slice(Math.max(valStart, i - 16), i)));
         pDepth++;
         lastSig = "(";
       } else if (ch === ")") {
@@ -3576,7 +3616,7 @@ function splitCssStyleDecls(attrText) {
     if (i < s.length && (ch === '"' || ch === "'" || ch === "`")) {
       quote = ch;
     } else if (i < s.length && ch === "(") {
-      if (kDepth > 0) exprParenStack.push(/(?:^|[^\w$])(?:if|while|for|with)\s*$/.test(s.slice(Math.max(start, i - 16), i)));
+      if (kDepth > 0) exprParenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(s.slice(Math.max(start, i - 16), i)));
       bDepth++;
       lastExprSig = "(";
     } else if (i < s.length && ch === ")") {
@@ -3743,9 +3783,24 @@ function stripSwatchTablesPreservingLines(src) {
 
 export function scanTarget(targetPath, options = {}) {
   const cleanScope = options.scope ? String(options.scope).trim() : "";
-  const baseTarget = cleanScope ? resolve(resolve(targetPath), cleanScope) : resolve(targetPath);
-  const resolved = resolve(baseTarget);
-  if (!existsSync(resolved)) throw new Error(`Path not found: ${resolved}`);
+  const targetRoot = resolve(targetPath);
+  if (!existsSync(targetRoot)) throw new Error(`Path not found: ${targetRoot}`);
+  let resolved = targetRoot;
+  if (cleanScope) {
+    if (!statSync(targetRoot).isDirectory()) {
+      throw new Error(`Target must be a directory when --scope is specified: ${targetRoot}`);
+    }
+    const scopedAbs = resolve(targetRoot, cleanScope);
+    if (!existsSync(scopedAbs)) throw new Error(`Path not found: ${scopedAbs}`);
+    const ciScope = process.platform === "darwin" || process.platform === "win32";
+    const realRoot = (realpathSync.native || realpathSync)(targetRoot);
+    const realScoped = (realpathSync.native || realpathSync)(scopedAbs);
+    const relScope = relative(ciScope ? realRoot.toLowerCase() : realRoot, ciScope ? realScoped.toLowerCase() : realScoped);
+    if (relScope === ".." || relScope.startsWith(`..${sep}`) || isAbsolute(relScope)) {
+      throw new Error(`Audit --scope escapes target root: ${cleanScope}`);
+    }
+    resolved = scopedAbs;
+  }
   const st = statSync(resolved);
 
   const tokenJsonFiles = [];
@@ -3845,6 +3900,8 @@ export function scanTarget(targetPath, options = {}) {
   };
   const parsedTokenFiles = [];
   const modeLocalPaths = { light: new Set(), dark: new Set() };
+  const modeExtendsGroups = { light: new Set(), dark: new Set() };
+  const pendingTokenFiles = [];
   const leafOriginByPath = new Map();
   const groupOriginByPath = new Map();
   const extendsOriginByGroup = new Map();
@@ -3870,6 +3927,26 @@ export function scanTarget(targetPath, options = {}) {
           );
         });
       const fileMode = hasLightSeg && hasDarkSeg ? null : hasInternalModes ? null : hasLightSeg ? "light" : hasDarkSeg ? "dark" : null;
+      const preparedJson = prepareFileTreeForMerge(json);
+      const collectFilePaths = (node, segs = []) => {
+        if (!node || typeof node !== "object" || Array.isArray(node)) return;
+        const pStr = segs.join(".");
+        if (pStr && fileMode) {
+          if (typeof node.$extends === "string") modeExtendsGroups[fileMode].add(pStr);
+          if (!/^(light|dark)(?:\.|$)/i.test(pStr)) modeLocalPaths[fileMode].add(pStr);
+        }
+        if (pStr && isTokenLeafObject(node)) return;
+        for (const [k, v] of Object.entries(node)) {
+          if (k === "$root" && v && typeof v === "object" && !Array.isArray(v)) {
+            collectFilePaths(v, segs);
+            continue;
+          }
+          if (k.startsWith("$")) continue;
+          if ((k === "type" || k === "description") && (v == null || typeof v !== "object")) continue;
+          if (v && typeof v === "object" && !Array.isArray(v)) collectFilePaths(v, [...segs, k]);
+        }
+      };
+      collectFilePaths(preparedJson, []);
       if (fileMode) {
         for (const tok of flat) {
           const segs = tok.path.split(".");
@@ -3880,37 +3957,7 @@ export function scanTarget(targetPath, options = {}) {
           }
         }
       }
-      const preparedJson = prepareFileTreeForMerge(json);
-      const prefixedRoot = fileMode ? { [fileMode]: preparedJson } : preparedJson;
-      const originInfo = { relTf, fileMode };
-      const recordOrigins = (node, pathSegs = []) => {
-        if (!node || typeof node !== "object" || Array.isArray(node)) return;
-        const pStr = pathSegs.join(".");
-        if (pStr && typeof node.$extends === "string" && !extendsOriginByGroup.has(pStr)) {
-          extendsOriginByGroup.set(pStr, originInfo);
-        }
-        if (pStr && !groupOriginByPath.has(pStr)) {
-          groupOriginByPath.set(pStr, originInfo);
-        }
-        if (pStr && isTokenLeafObject(node)) {
-          if (!leafOriginByPath.has(pStr)) leafOriginByPath.set(pStr, originInfo);
-          return;
-        }
-        for (const [k, v] of Object.entries(node)) {
-          if (k === "$root" && v && typeof v === "object" && !Array.isArray(v)) {
-            if (pStr && !leafOriginByPath.has(pStr)) leafOriginByPath.set(pStr, originInfo);
-            continue;
-          }
-          if (k.startsWith("$")) continue;
-          if ((k === "type" || k === "description") && (v == null || typeof v !== "object")) continue;
-          if (v && typeof v === "object" && !Array.isArray(v)) {
-            recordOrigins(v, [...pathSegs, k]);
-          }
-        }
-      };
-      recordOrigins(prefixedRoot, []);
-      mergeRawDtcgTrees(combinedTree, prefixedRoot);
-      parsedTokenFiles.push({ relTf, fileMode, rawCount: flat.length });
+      pendingTokenFiles.push({ relTf, fileMode, preparedJson, rawCount: flat.length });
     } catch (err) {
       if (st.isFile()) {
         throw new Error(`Invalid JSON in token file ${tf}: ${err.message}`);
@@ -3918,32 +3965,40 @@ export function scanTarget(targetPath, options = {}) {
     }
   }
 
-  const rewriteRefStr = (ref, fm, localSet) => {
+  const isModeLocalTarget = (candPath, fm) => {
+    if (!candPath || /^(light|dark)(?:\.|$)/i.test(candPath)) return false;
+    const clean = candPath.replace(/\.\$root$/i, "");
+    if (modeLocalPaths[fm].has(candPath) || modeLocalPaths[fm].has(clean)) return true;
+    const parts = clean.split(".");
+    for (let pi = parts.length - 1; pi >= 1; pi--) {
+      if (modeExtendsGroups[fm].has(parts.slice(0, pi).join("."))) return true;
+    }
+    return false;
+  };
+  const rewriteRefStr = (ref, fm, _localSet) => {
     if (typeof ref !== "string") return ref;
     if (ref.startsWith("#/")) {
       const segs = ref.slice(2).split("/").filter(Boolean).map((p) => p.replaceAll("~1", "/").replaceAll("~0", "~"));
       for (let i = segs.length; i > 0; i--) {
         if (i < segs.length && segs[i] !== "$value") continue;
         const cand = segs.slice(0, i).filter((seg) => seg !== "$root").join(".");
-        if (localSet.has(cand)) return `#/${fm}/${ref.slice(2)}`;
+        if (isModeLocalTarget(cand, fm)) return `#/${fm}/${ref.slice(2)}`;
       }
       return ref;
     }
     const cleanRef = ref.replace(/\.\$root$/i, "");
-    return localSet.has(ref) || localSet.has(cleanRef) ? `${fm}.${ref}` : ref;
+    return isModeLocalTarget(cleanRef, fm) || isModeLocalTarget(ref, fm) ? `${fm}.${ref}` : ref;
   };
   const rewriteValRefs = (val, fm, localSet) => {
     if (typeof val === "string") {
       const m = val.trim().match(/^\{([^}]+)\}$/);
       if (m) {
         const inner = m[1].trim();
-        const cleanInner = inner.replace(/\.\$root$/i, "");
-        if (localSet.has(inner) || localSet.has(cleanInner)) return `{${fm}.${inner}}`;
+        if (isModeLocalTarget(inner, fm)) return `{${fm}.${inner}}`;
       } else if (/\{([^{}\s:;,"'()]+)\}/.test(val)) {
         return val.replace(/\{([^{}\s:;,"'()]+)\}/g, (full, rawInner) => {
           const inner = rawInner.trim();
-          const cleanInner = inner.replace(/\.\$root$/i, "");
-          return localSet.has(inner) || localSet.has(cleanInner) ? `{${fm}.${inner}}` : full;
+          return isModeLocalTarget(inner, fm) ? `{${fm}.${inner}}` : full;
         });
       }
       return val;
@@ -3958,6 +4013,83 @@ export function scanTarget(targetPath, options = {}) {
     }
     return val;
   };
+  const isSelfOrAncestorPath = (cand, curPath) => {
+    const clean = String(cand || "").replace(/\.\$root$/i, "");
+    return Boolean(curPath && clean) && (clean === curPath || curPath.startsWith(`${clean}.`));
+  };
+  const rewriteExtendsRef = (v, fm, curPath) => {
+    const trimmed = v.trim();
+    if (trimmed.startsWith("#/")) {
+      const segs = trimmed
+        .slice(2)
+        .split("/")
+        .filter(Boolean)
+        .map((p) => p.replaceAll("~1", "/").replaceAll("~0", "~"));
+      if (segs.length > 0 && segs[segs.length - 1] === "$value") segs.pop();
+      const cand = segs.filter((seg) => seg !== "$root").join(".");
+      return isSelfOrAncestorPath(cand, curPath) ? v : rewriteRefStr(trimmed, fm, modeLocalPaths[fm]);
+    }
+    const m = trimmed.match(/^\{([^}]+)\}$/);
+    if (m && isSelfOrAncestorPath(m[1].trim(), curPath)) {
+      return v;
+    }
+    return rewriteValRefs(v, fm, modeLocalPaths[fm]);
+  };
+  const qualifyTreeRefsForFileMode = (node, fm, pathSegs = []) => {
+    if (!node || typeof node !== "object") return node;
+    if (Array.isArray(node)) return node.map((x) => qualifyTreeRefsForFileMode(x, fm, pathSegs));
+    const curPath = pathSegs.join(".");
+    const out = {};
+    for (const [k, v] of Object.entries(node)) {
+      if (k === "$ref" && typeof v === "string") {
+        out[k] = rewriteRefStr(v, fm, modeLocalPaths[fm]);
+      } else if (k === "$extends" && typeof v === "string") {
+        out[k] = rewriteExtendsRef(v, fm, curPath);
+      } else if (k === "$value" || k === "value") {
+        out[k] = rewriteValRefs(v, fm, modeLocalPaths[fm]);
+      } else if (k === "$extensions" || k === "extensions") {
+        out[k] = structuredClone(v);
+      } else {
+        const nextSegs = k === "$root" ? pathSegs : [...pathSegs, k];
+        out[k] = v && typeof v === "object" ? qualifyTreeRefsForFileMode(v, fm, nextSegs) : v;
+      }
+    }
+    return out;
+  };
+
+  for (const pf of pendingTokenFiles) {
+    const qualifiedTree = pf.fileMode ? qualifyTreeRefsForFileMode(pf.preparedJson, pf.fileMode) : pf.preparedJson;
+    const prefixedRoot = pf.fileMode ? { [pf.fileMode]: qualifiedTree } : qualifiedTree;
+    const originInfo = { relTf: pf.relTf, fileMode: pf.fileMode };
+    const recordOrigins = (node, pathSegs = []) => {
+      if (!node || typeof node !== "object" || Array.isArray(node)) return;
+      const pStr = pathSegs.join(".");
+      if (pStr && typeof node.$extends === "string" && !extendsOriginByGroup.has(pStr)) {
+        extendsOriginByGroup.set(pStr, originInfo);
+      }
+      if (pStr && !groupOriginByPath.has(pStr)) {
+        groupOriginByPath.set(pStr, originInfo);
+      }
+      if (pStr && isTokenLeafObject(node)) {
+        if (!leafOriginByPath.has(pStr)) leafOriginByPath.set(pStr, originInfo);
+        return;
+      }
+      for (const [k, v] of Object.entries(node)) {
+        if (k === "$root" && v && typeof v === "object" && !Array.isArray(v)) {
+          if (pStr && !leafOriginByPath.has(pStr)) leafOriginByPath.set(pStr, originInfo);
+          continue;
+        }
+        if (k.startsWith("$")) continue;
+        if ((k === "type" || k === "description") && (v == null || typeof v !== "object")) continue;
+        if (v && typeof v === "object" && !Array.isArray(v)) {
+          recordOrigins(v, [...pathSegs, k]);
+        }
+      }
+    };
+    recordOrigins(prefixedRoot, []);
+    mergeRawDtcgTrees(combinedTree, prefixedRoot);
+    parsedTokenFiles.push({ relTf: pf.relTf, fileMode: pf.fileMode, rawCount: pf.rawCount });
+  }
 
   const findTokenOrigin = (tokPath) => {
     if (leafOriginByPath.has(tokPath)) return leafOriginByPath.get(tokPath);
@@ -4122,15 +4254,15 @@ export function scanTarget(targetPath, options = {}) {
     }
     const lowerCf = cf.toLowerCase();
     const isStyle = lowerCf.endsWith(".css") || lowerCf.endsWith(".scss");
-    const commentFreeRaw = stripCommentsPreservingLines(raw);
     const markupOpts = isStyle
       ? null
       : {
           isMarkupSfc: /\.(?:html?|vue|svelte|astro)$/i.test(lowerCf),
-          braceExprs: /\.(?:svelte|astro)$/i.test(lowerCf),
+          braceExprs: !/\.(?:html?|vue)$/i.test(lowerCf),
           mustacheExprs: /\.vue$/i.test(lowerCf),
           isAstro: /\.astro$/i.test(lowerCf),
         };
+    const commentFreeRaw = stripCommentsPreservingLines(raw, markupOpts || {});
 
     const rawStyleRanges = [];
     let rawCssInJsRanges = [];
@@ -4193,13 +4325,28 @@ export function scanTarget(targetPath, options = {}) {
         }
       }
     }
-    const varUsageSurface = isStyle
-      ? commentFreeRaw
-      : maskProseAndDocStringsPreservingLines(commentFreeRaw, {
-          ...markupOpts,
-          markupCtx: rawMarkupCtx,
-          excludeSpans: [...rawStyleRanges, ...rawCssInJsRanges.map((r) => [r.start, r.end])],
-        });
+    let varUsageSurface;
+    if (isStyle) {
+      varUsageSurface = maskCssQuotedStringsPreservingLines(commentFreeRaw);
+    } else {
+      const maskedUsage = maskProseAndDocStringsPreservingLines(commentFreeRaw, {
+        ...markupOpts,
+        markupCtx: rawMarkupCtx,
+        excludeSpans: [...rawStyleRanges, ...rawCssInJsRanges.map((r) => [r.start, r.end])],
+      });
+      const usageChars = maskedUsage.split("");
+      for (const [s0, e0] of rawStyleRanges) {
+        const rep = maskCssQuotedStringsPreservingLines(commentFreeRaw.slice(s0, e0));
+        for (let k = 0; k < rep.length && s0 + k < e0; k++) usageChars[s0 + k] = rep[k];
+      }
+      for (const r of rawCssInJsRanges) {
+        const rep = maskCssQuotedStringsInTemplatePreservingLines(
+          stripCssCommentsInTemplatePreservingLines(commentFreeRaw.slice(r.start, r.end))
+        );
+        for (let k = 0; k < rep.length && r.start + k < r.end; k++) usageChars[r.start + k] = rep[k];
+      }
+      varUsageSurface = usageChars.join("");
+    }
     for (const m of varUsageSurface.matchAll(/var\(\s*--([a-zA-Z0-9_-]+)/g)) {
       const name = `--${m[1]}`;
       if (!isFrameworkInternalVar(name)) usedVars.add(name);
@@ -4215,13 +4362,13 @@ export function scanTarget(targetPath, options = {}) {
       const name = `--${m[1]}`;
       if (!isFrameworkInternalVar(name)) usedVars.add(name);
     }
-    for (const m of varUsageSurface.matchAll(/(?:^|[\s"'`:/!])-?([a-z]+-[a-z0-9-]+)/g)) {
+    for (const m of varUsageSurface.matchAll(/(?:^|[\s"'`:/!])-?([a-z]+-[a-zA-Z0-9_-]+)/g)) {
       seenUtilityClasses.add(m[1]);
     }
-    for (const m of varUsageSurface.matchAll(/(?:^|[\s"'`:/!])@(?:(?:min|max)-)?([a-z0-9][a-z0-9-]*)(?=(?:\/[a-zA-Z0-9_-]+)?:)/g)) {
+    for (const m of varUsageSurface.matchAll(/(?:^|[\s"'`:/!])@(?:(?:min|max)-)?([a-zA-Z0-9][a-zA-Z0-9_-]*)(?=(?:\/[a-zA-Z0-9_-]+)?:)/g)) {
       seenUtilityClasses.add(`@${m[1]}`);
     }
-    for (const m of varUsageSurface.matchAll(/(?:^|[\s"'`:/!])(?:(?:min|max)-)?([a-z0-9][a-z0-9-]*):/g)) {
+    for (const m of varUsageSurface.matchAll(/(?:^|[\s"'`:/!])(?:(?:min|max)-)?([a-zA-Z0-9][a-zA-Z0-9_-]*):/g)) {
       seenUtilityClasses.add(`bp:${m[1]}`);
     }
 
@@ -4289,21 +4436,34 @@ export function scanTarget(targetPath, options = {}) {
         markupOpts
       );
     }
-    const varRefSurface = isStyle
-      ? linePreservingNonVar
-      : maskProseAndDocStringsPreservingLines(linePreservingNonVar, {
-          ...markupOpts,
-          excludeSpans: [...embeddedStyleRanges, ...cssInJsRanges].map((r) => [r.start, r.end]),
-        });
+    let varRefSurface;
+    if (isStyle) {
+      varRefSurface = maskCssQuotedStringsPreservingLines(linePreservingNonVar);
+    } else {
+      const maskedRefs = maskProseAndDocStringsPreservingLines(linePreservingNonVar, {
+        ...markupOpts,
+        excludeSpans: [...embeddedStyleRanges, ...cssInJsRanges].map((r) => [r.start, r.end]),
+      });
+      const refChars = maskedRefs.split("");
+      for (const r of embeddedStyleRanges) {
+        const rep = maskCssQuotedStringsPreservingLines(linePreservingNonVar.slice(r.start, r.end));
+        for (let k = 0; k < rep.length && r.start + k < r.end; k++) refChars[r.start + k] = rep[k];
+      }
+      for (const r of cssInJsRanges) {
+        const rep = maskCssQuotedStringsInTemplatePreservingLines(linePreservingNonVar.slice(r.start, r.end));
+        for (let k = 0; k < rep.length && r.start + k < r.end; k++) refChars[r.start + k] = rep[k];
+      }
+      varRefSurface = refChars.join("");
+    }
     const varRefsInFile =
       (varRefSurface.match(/var\(\s*--[a-zA-Z0-9_-]+/g) || []).length +
       (varRefSurface.match(/(?<=^|[\s"'`:!])-?[a-z][a-z0-9-]*-\((?:[a-z-]+:)?--[a-zA-Z0-9_-]+\)/g) || []).length;
     colorTokenRefs += varRefsInFile;
 
     const twArbColorRe =
-      /(?<=^|[\s"'`:!])((?:bg|text|border(?:-(?:t|r|b|l|x|y|s|e))?|divide|fill|stroke|(?:inset-)?ring(?:-offset)?|from|to|via|accent|outline|decoration|shadow|caret|placeholder)-\[(?:color:)?(?:#[^\]\s]+|(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color-mix|color|light-dark)\([^\]\s]+\))\]!?|\[(?:color|background-color|background|border-color|outline-color|fill|stroke|accent-color|caret-color):(?:#[0-9a-fA-F]{3,8}|(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color-mix|color|light-dark)\([^\]\s]+\))\]!?)/g;
+      /(?<=^|[\s"'`:!])((?:bg|text|border(?:-(?:t|r|b|l|x|y|s|e))?|divide|fill|stroke|(?:inset-)?ring(?:-offset)?|from|to|via|accent|outline|decoration|shadow|caret|placeholder)-\[(?:color:)?(?:#[^\]\s]+|(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color-mix|color|light-dark)\([^\]\s]+\))\]!?|\[(?:color|background-color|background|border-color|outline-color|fill|stroke|accent-color|caret-color):(?:#[0-9a-fA-F]{3,8}|(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color-mix|color|light-dark)\([^\]\s]+\))\]!?)/gi;
     const twArbSpaceRe =
-      /(?<=^|[\s"'`:!])(-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\[-?\d+(?:\.\d+)?px\]!?|\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:\s*-?\d+(?:\.\d+)?px\]!?)/g;
+      /(?<=^|[\s"'`:!])(-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\[-?\d+(?:\.\d+)?px\]!?|\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:\s*-?\d+(?:\.\d+)?px\]!?)/gi;
     const twPrimColorRe =
       /(?<=^|[\s"'`:!])(?:bg|text|border|ring)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-(?:50|[1-9]00|950)!?(?![a-zA-Z0-9_-])/g;
 
@@ -7257,6 +7417,166 @@ function runSelfTest() {
     assert.equal(parseCssColorToRgba("hsl(calc(50%) 100% 50%)"), null, "R49 A2-L1: hsl calc(50%) hue must be rejected");
     assert.equal(parseCssColorToRgba("oklch(0.6 0.15 calc(90deg + 50%))"), null, "R49 A2-L1: mixed deg + % in hue must be rejected");
     assert.deepEqual(parseCssColorToRgba("hsl(calc(90deg + 0.25turn) 100% 50%)"), [0, 255, 255, 1], "R49 A2-L1: valid angle addition in hue must still resolve");
+
+    // Round 51 (R51-A2-M2 DTCG alpha:"none" contrast + R51-A2-L2 scanTarget scope containment):
+    const r51Contrast = analyzeDtcgModesAndContrast({
+      bg: { $type: "color", $value: { colorSpace: "srgb", components: [0.06, 0.09, 0.16] } },
+      fgNone: { $type: "color", $value: { colorSpace: "srgb", components: [1, 1, 1], alpha: "none" } },
+      fgOklchNone: { $type: "color", $value: { colorSpace: "oklch", components: [0.98, 0.01, 250], alpha: "none" } },
+      fgZero: { $type: "color", $value: { colorSpace: "srgb", components: [1, 1, 1], alpha: 0 } },
+    });
+    assert.equal(r51Contrast.contrast.pairsEvaluated, 3);
+    assert.equal(r51Contrast.contrast.wcagFailures, 3, "R51 A2-M2: alpha:'none' on white text must compose against bg and fail contrast");
+    const r51FgNone = r51Contrast.contrast.failingPairs.find((p) => p.fg === "fgNone");
+    const r51FgOklchNone = r51Contrast.contrast.failingPairs.find((p) => p.fg === "fgOklchNone");
+    assert.ok(r51FgNone && r51FgOklchNone, "R51 A2-M2: failingPairs must include fgNone and fgOklchNone");
+    assert.equal(r51FgNone.wcagRatio, 1, "R51 A2-M2: srgb alpha:'none' must resolve to 0 alpha (1:1)");
+    assert.equal(r51FgNone.apcaLc, 0);
+    assert.equal(r51FgNone.wcagPassAA, false);
+    assert.equal(r51FgOklchNone.wcagRatio, 1, "R51 A2-M2: oklch alpha:'none' must resolve to 0 alpha (1:1)");
+    assert.equal(r51FgOklchNone.apcaLc, 0);
+    assert.equal(r51FgOklchNone.wcagPassAA, false);
+
+    const r51ScopeBase = join(scratch, "r51-scope-base");
+    const r51ScopeSub = join(r51ScopeBase, "sub");
+    const r51ScopeIn = join(r51ScopeSub, "in");
+    mkdirSync(r51ScopeIn, { recursive: true });
+    symlinkSync(r51ScopeBase, join(r51ScopeSub, "escape-link"));
+    assert.throws(() => scanTarget(r51ScopeSub, { scope: ".." }), /escapes target root/i, "R51 A2-L2: escaping relative scope must throw");
+    assert.throws(() => scanTarget(r51ScopeSub, { scope: "escape-link" }), /escapes target root/i, "R51 A2-L2: escaping symlink scope must throw");
+    assert.equal(scanTarget(r51ScopeSub, { scope: "in" }).target, r51ScopeIn, "R51 A2-L2: in-root scope must succeed");
+
+    // Round 52 (R52-A2-L1 neutral wide-gamut grays must not shift asymmetrically):
+    assert.deepEqual(colorSpaceComponentsToSrgb("display-p3", 0.5, 0.5, 0.5), [128, 128, 128]);
+    assert.deepEqual(colorSpaceComponentsToSrgb("display-p3", 0.3, 0.3, 0.3), [77, 77, 77]);
+    assert.deepEqual(colorSpaceComponentsToSrgb("display-p3", 0.9, 0.9, 0.9), [230, 230, 230]);
+    const r52A98 = colorSpaceComponentsToSrgb("a98-rgb", 0.5, 0.5, 0.5);
+    const r52Rec = colorSpaceComponentsToSrgb("rec2020", 0.5, 0.5, 0.5);
+    assert.ok(r52A98 && r52A98[0] === r52A98[1] && r52A98[1] === r52A98[2], "R52 A2-L1: a98-rgb neutral gray must preserve equal channels");
+    assert.ok(r52Rec && r52Rec[0] === r52Rec[1] && r52Rec[1] === r52Rec[2], "R52 A2-L1: rec2020 neutral gray must preserve equal channels");
+
+    // Round 54 (#3, #6, #8):
+    const r54PureExtDir = join(scratch, "r54-pure-ext");
+    mkdirSync(r54PureExtDir, { recursive: true });
+    writeFileSync(
+      join(r54PureExtDir, "base.tokens.json"),
+      JSON.stringify({ palette: { a: { $type: "color", $value: "#ffffff" }, b: { $type: "color", $value: "#0f172a" } }, baseBtn: { $type: "color", bg: { $value: "#1d4ed8" } } })
+    );
+    writeFileSync(join(r54PureExtDir, "ext.tokens.json"), JSON.stringify({ btn: { $extends: "{baseBtn}" } }));
+    writeFileSync(join(r54PureExtDir, "ref.tokens.json"), JSON.stringify({ brand: { $type: "color", $ref: "#/palette/a" } }));
+    writeFileSync(join(r54PureExtDir, "modes.tokens.json"), JSON.stringify({ bg: { $type: "color", $extensions: { mode: { light: "{palette.a}", dark: "{palette.b}" } } } }));
+    const r54PureExtRes = scanTarget(r54PureExtDir);
+    assert.equal(r54PureExtRes.filesScanned.tokenJson, 4, "R54 #3: pure $extends, typed $ref, and alias-only $extensions.mode files must all load");
+    assert.equal(r54PureExtRes.dtcg.blockingIssues.length, 0);
+
+    const r54CrossModeDir = join(scratch, "r54-cross-mode");
+    mkdirSync(r54CrossModeDir, { recursive: true });
+    writeFileSync(
+      join(r54CrossModeDir, "light.tokens.json"),
+      JSON.stringify({ card: { bg: { $type: "color", $value: "#ffffff" }, fg: { $type: "color", $value: "{card.bg}" } } })
+    );
+    writeFileSync(
+      join(r54CrossModeDir, "dark.tokens.json"),
+      JSON.stringify({ card: { bg: { $type: "color", $value: "#111111" } }, darkPanel: { $extends: "{light.card}" } })
+    );
+    writeFileSync(join(r54CrossModeDir, "tokens.json"), JSON.stringify({ neutralPanel: { $extends: "{light.card}" } }));
+    const r54CrossRes = scanTarget(r54CrossModeDir);
+    assert.equal(r54CrossRes.dtcg.blockingIssues.length, 0, "R54 #6: neutral/opposite $extends from light mode must not create unresolved refs");
+    const r54LightCard = r54CrossRes.dtcgFiles.find((f) => f.file.includes("light.tokens.json"));
+    assert.ok(r54LightCard, "R54 #6: light.tokens.json report present");
+
+    const r54StrDir = join(scratch, "r54-css-str");
+    mkdirSync(r54StrDir, { recursive: true });
+    writeFileSync(
+      join(r54StrDir, "styles.css"),
+      [
+        "@theme { --color-brandPrimary: #1d4ed8; --spacing-cardGap: 16px; }",
+        ":root { --unused-css: #ff0000; }",
+        '.badge::before { content: "var(--unused-css)"; }',
+      ].join("\n") + "\n"
+    );
+    writeFileSync(
+      join(r54StrDir, "Card.tsx"),
+      [
+        'import styled from "styled-components";',
+        'const Box = styled.div`/* var(--unused-css) */ .x::before { content: "var(--unused-css)"; }`;',
+        'export const Card = () => <div className="bg-brandPrimary gap-cardGap" />;',
+      ].join("\n") + "\n"
+    );
+    const r54StrRes = scanTarget(r54StrDir);
+    assert.equal(r54StrRes.drift.colorTokenRefs, 0, "R54 #8: content:'var(...)' and CSS-in-JS comment/string must not boost colorTokenRefs");
+    assert.ok(r54StrRes.drift.semanticOrphansSample.includes("--unused-css"), "R54 #8: --unused-css only referenced in strings/comments must be reported orphan");
+    assert.ok(!r54StrRes.drift.semanticOrphansSample.includes("--color-brandPrimary"), "R54 #8: mixed-case @theme bg-brandPrimary must be marked used");
+    assert.ok(!r54StrRes.drift.semanticOrphansSample.includes("--spacing-cardGap"), "R54 #8: mixed-case @theme gap-cardGap must be marked used");
+
+    // Round 55 (#4 numeric-suffixed tokens + #5 mode $extends neutral + #7 TSX braceExprs + #8 uppercase CSS/TW):
+    const r55NumContrast = analyzeDtcgModesAndContrast({
+      light: {
+        surface: {
+          bg: { $type: "color", $value: "#ffffff" },
+          text: { $type: "color", $value: "#111111" },
+          text2: { $type: "color", $value: "#555555" },
+          fg1: { $type: "color", $value: "#666666" },
+          border2: { $type: "color", $value: "#dddddd" },
+        },
+      },
+      dark: {
+        surface: {
+          bg: { $type: "color", $value: "#111111" },
+          text: { $type: "color", $value: "#ffffff" },
+          text2: { $type: "color", $value: "#aaaaaa" },
+          fg1: { $type: "color", $value: "#999999" },
+          border2: { $type: "color", $value: "#333333" },
+        },
+      },
+    });
+    assert.equal(r55NumContrast.contrast.pairsEvaluated, 6, "R55 #4: surface.text2/fg1 must pair only with surface.bg across light/dark");
+    assert.equal(r55NumContrast.contrast.wcagFailures, 0, "R55 #4: numeric-suffixed fg/non-fill tokens must not trigger false Floor contrast failures");
+
+    const r55SingleExtIssues = [];
+    const r55SingleExt = resolveDtcgExtends(
+      { card: { bg: { $type: "color", $value: "#ffffff" }, fg: { $type: "color", $value: "#111111" } }, dark: { card: { $extends: "{card}", fg: { $value: "#eeeeee" } } } },
+      r55SingleExtIssues
+    );
+    assert.equal(r55SingleExtIssues.length, 0, "R55 #5: single-file dark.card extending neutral {card} must not fail circular_extends");
+    assert.equal(r55SingleExt.dark.card.bg.$value, "#ffffff", "R55 #5: inherited root card.bg present in dark.card");
+
+    const r55MultiExtDir = join(scratch, "r55-multi-ext");
+    mkdirSync(r55MultiExtDir, { recursive: true });
+    writeFileSync(
+      join(r55MultiExtDir, "tokens.base.json"),
+      JSON.stringify({ card: { bg: { $type: "color", $value: "#ffffff" }, fg: { $type: "color", $value: "#111111" } } })
+    );
+    writeFileSync(
+      join(r55MultiExtDir, "tokens.dark.json"),
+      JSON.stringify({ card: { $extends: "{card}", fg: { $value: "#eeeeee" } }, panel: { $extends: "#/card", bg: { $value: "#000000" } } })
+    );
+    const r55MultiExtScan = scanTarget(r55MultiExtDir);
+    assert.equal(r55MultiExtScan.dtcg.blockingIssues.length, 0, "R55 #5: multi-file dark.card extending {card} / #/card must not fail circular_extends");
+
+    const r55RealCycleDir = join(scratch, "r55-real-cycle");
+    mkdirSync(r55RealCycleDir, { recursive: true });
+    writeFileSync(join(r55RealCycleDir, "tokens.dark.json"), JSON.stringify({ card: { $extends: "{card}", bg: { $value: "#111111" } } }));
+    const r55RealCycleScan = scanTarget(r55RealCycleDir);
+    assert.ok(r55RealCycleScan.dtcg.blockingIssues.some((iss) => /circular_extends/i.test(iss.type)), "R55 #5: genuine self-cycle without base must still fail");
+
+    const r55TsxCaseDir = join(scratch, "r55-tsx-case");
+    mkdirSync(r55TsxCaseDir, { recursive: true });
+    writeFileSync(
+      join(r55TsxCaseDir, "App.tsx"),
+      [
+        "export const App = () => (",
+        "  <><p>/* note</p>",
+        '  <div className="p-[13PX] bg-[OKLCH(0.6_0.2_250)] [Color:#ff0000]" style={{ color: "#ff00aa", padding: "13PX" }} />',
+        "  <p>*/</p></>",
+        ");",
+      ].join("\n") + "\n"
+    );
+    const r55TsxCaseScan = scanTarget(r55TsxCaseDir);
+    assert.equal(r55TsxCaseScan.drift.hardcodedColorHits, 1, "R55 #7/#8: TSX /* in JSX text must not blind hardcoded color check");
+    assert.equal(r55TsxCaseScan.drift.offGridSpacingHits, 1, "R55 #7/#8: uppercase 13PX in TSX style must count off-grid spacing");
+    assert.equal(r55TsxCaseScan.drift.tailwind.arbitraryColors, 2, "R55 #8: uppercase OKLCH/[Color:...] must count twArbitraryColors=2");
+    assert.equal(r55TsxCaseScan.drift.tailwind.arbitrarySpacing, 1, "R55 #8: uppercase p-[13PX] must count twArbitrarySpacing=1");
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");
     return 0;

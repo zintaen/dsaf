@@ -57,7 +57,7 @@ const QUOTED_HEX_RE = /["']#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9
 const SVG_PROP_HEX_RE =
   /(?<![-\\w])(?:fill|stroke|stopColor|stop-color|floodColor|flood-color|lightingColor|lighting-color)\\s*(?:=|:)\\s*(?:\\{\\s*)?["']#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})["'](?:\\s*\\})?/gi;
 const TW_ARB_RE =
-  /(?<=^|[\\s"'\`:])(!?(?:bg|text|border(?:-(?:t|r|b|l|x|y|s|e))?|divide(?:-[xy])?|shadow|drop-shadow|caret|ring(?:-offset)?|inset-ring|placeholder|fill|stroke|from|to|via|accent|outline|decoration)-\\[(?:color:)?(?:#[^\\]\\s]+|(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color-mix|color|light-dark)\\([^\\]\\s]+\\))\\]!?|!?\\[(?:color|background-color|background|border-color|outline-color|fill|stroke|accent-color|caret-color):(?:#[0-9a-fA-F]{3,8}|(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color-mix|color|light-dark)\\([^\\]\\s]+\\))\\]!?|!?-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\\[-?\\d+(?:\\.\\d+)?px\\]!?|!?\\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:\\s*-?\\d+(?:\\.\\d+)?px\\]!?)/g;
+  /(?<=^|[\\s"'\`:])(!?(?:bg|text|border(?:-(?:t|r|b|l|x|y|s|e))?|divide(?:-[xy])?|shadow|drop-shadow|caret|(?:inset-)?ring(?:-offset)?|placeholder|fill|stroke|from|to|via|accent|outline|decoration)-\\[(?:color:)?(?:#[^\\]\\s]+|(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color-mix|color|light-dark)\\([^\\]\\s]+\\))\\]!?|!?\\[(?:color|background-color|background|border-color|outline-color|fill|stroke|accent-color|caret-color):(?:#[0-9a-fA-F]{3,8}|(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color-mix|color|light-dark)\\([^\\]\\s]+\\))\\]!?|!?-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\\[-?\\d+(?:\\.\\d+)?px\\]!?|!?\\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:\\s*-?\\d+(?:\\.\\d+)?px\\]!?)/gi;
 
 function findSvgBlockRanges(src, isMarkupSfc = false, ext = "") {
   const s = String(src || "");
@@ -239,9 +239,18 @@ function findSvgBlockRanges(src, isMarkupSfc = false, ext = "") {
             if (openStyle.selfClosing) { scan = openStyle.tagEnd; continue; }
             const styleTagStr = s.slice(scan, openStyle.tagEnd);
             const isScssStyle = /\\blang\\s*=\\s*(?:"(?:scss|sass|less|stylus)"|'(?:scss|sass|less|stylus)')/i.test(styleTagStr);
-            const isJsxStyleBody = s.slice(openStyle.tagEnd).trimStart().startsWith("{");
+            const isJsxStyleBody = !isMarkupSfc && s.slice(openStyle.tagEnd).trimStart().startsWith("{");
             const closeStyle = findStyleTagClose(s, openStyle.tagEnd, isScssStyle, isJsxStyleBody, false);
             scan = closeStyle ? closeStyle.closeEnd : openStyle.tagEnd;
+            continue;
+          }
+        }
+        if (/^<script(?=[\\s/>])/i.test(s.slice(scan, scan + 8))) {
+          const openScript = findOpenStyleTagEnd(s, scan, allowSvgBraceExpr);
+          if (openScript) {
+            if (openScript.selfClosing) { scan = openScript.tagEnd; continue; }
+            const closeScript = findScriptCloseRaw(s, openScript.tagEnd);
+            scan = closeScript ? closeScript.closeEnd : openScript.tagEnd;
             continue;
           }
         }
@@ -471,7 +480,12 @@ function parseJsxOpenTagAt(s, ltIdx) {
     if (c === "=" && s[j + 1] === ">") return null;
     if (c === ">") {
       if (/(?:^|\\s)extends(?:\\s+(?![=/>\\s])|\\s*\\{)/.test(nonExpr)) return null;
-      if (nonExpr.trim() === "") {
+      const trimNonExpr = nonExpr.trim();
+      const isTsModifierGeneric =
+        (rawTag === "const" && /^[A-Za-z_$][\\w$]*(?:\\s*=\\s*[^"'\\x60<>]+)?$/.test(trimNonExpr)) ||
+        (rawTag === "in" && /^(?:out\\s+)?[A-Za-z_$][\\w$]*(?:\\s*=\\s*[^"'\\x60<>]+)?$/.test(trimNonExpr)) ||
+        (rawTag === "out" && /^[A-Za-z_$][\\w$]*(?:\\s*=\\s*[^"'\\x60<>]+)?$/.test(trimNonExpr));
+      if (trimNonExpr === "" || isTsModifierGeneric) {
         const preCtx = s.slice(Math.max(0, ltIdx - 32), ltIdx);
         const isAsyncGeneric = /\\basync\\s*$/.test(preCtx);
         if (/(?:^|[=:({[,;&|?]|=>|\\b(?:default|return|export|type|interface|class|function|const|let|var|new|as|satisfies|async))\\s*$/.test(preCtx)) {
@@ -504,6 +518,9 @@ function parseJsxOpenTagAt(s, ltIdx) {
                 }
               }
             }
+          } else if (isTsModifierGeneric && (s[afterGt] === "{" || /=/.test(trimNonExpr))) {
+            const safeTag = rawTag.replace(/[.*+?^$(){}|[\\]\\\\]/g, "\\\\$&");
+            if (!new RegExp("</" + safeTag + "\\\\s*>", "i").test(s.slice(j + 1))) return null;
           }
         }
       }
@@ -797,8 +814,14 @@ function createJsxChildrenCursor(outArr, onJsxChildBrace = null) {
         }
       }
       if (ch === '"' || ch === "'" || ch === BT) {
+        const isJsKwBefore =
+          ch === "'" &&
+          /(?:^|[^\\w$])(?:import|from|export|return|case|throw|typeof|void|delete|else|do|await|yield|as|extends|satisfies|new|default|in|of)$/.test(
+            buf.slice(Math.max(0, curPos - 24), curPos)
+          );
         const isContract =
           ch === "'" &&
+          !isJsKwBefore &&
           curPos > 0 &&
           /[A-Za-z0-9]/.test(buf[curPos - 1]) &&
           curPos + 1 < buf.length &&
@@ -1112,6 +1135,7 @@ function isHtmlAttrAssign(outArr) {
   let lastLt = -1;
   let lastGt = -1;
   let genericDepth = 0;
+  let dirBrack = 0;
   let lastSig = "";
   const parenStack = [];
   for (let k = 0; k < tail.length; k++) {
@@ -1136,6 +1160,9 @@ function isHtmlAttrAssign(outArr) {
         lastSig = c;
       }
       continue;
+    }
+    if (brace === 0 && c === "\\n" && dirBrack > 0) {
+      dirBrack = 0;
     }
     if (brace > 0) {
       if (c === "/" && tail[k + 1] === "*") {
@@ -1178,7 +1205,7 @@ function isHtmlAttrAssign(outArr) {
       }
       lastSig = c;
     } else if (c === "{") {
-      brace++;
+      if (brace > 0 || lastLt > lastGt) brace++;
       lastSig = "{";
     } else if (c === "}") {
       if (tplBraces.length > 0 && brace - 1 === tplBraces[tplBraces.length - 1]) {
@@ -1195,32 +1222,54 @@ function isHtmlAttrAssign(outArr) {
       lastSig = "(";
     } else if (c === ")" && brace > 0) {
       lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+    } else if (
+      c === "[" &&
+      brace === 0 &&
+      lastLt > lastGt &&
+      genericDepth === 0 &&
+      (dirBrack > 0 ||
+        (/\\s/.test(tail.slice(lastLt + 1, k)) &&
+          /(?:^|\\s)(?:[:@]|[A-Za-z][A-Za-z0-9_.-]*:)[^\\s=<>]*$/.test(tail.slice(lastLt + 1, k))))
+    ) {
+      dirBrack++;
+      lastSig = "[";
+    } else if (c === "]" && brace === 0 && dirBrack > 0) {
+      dirBrack--;
+      lastSig = "]";
     } else if (c === "<" && brace === 0) {
-      const immediatePrevCh = k > 0 ? tail[k - 1] : "";
-      let pIdx = k - 1;
-      while (pIdx >= 0 && (tail[pIdx] === " " || tail[pIdx] === "\\t")) pIdx--;
-      const prevCh = pIdx >= 0 ? tail[pIdx] : "";
-      const isJsKw =
-        /[A-Za-z]/.test(prevCh) &&
-        /(?:^|[^\\w$.])(?:return|case|throw|else|default|yield|await|void)$/.test(tail.slice(Math.max(0, pIdx - 15), pIdx + 1));
-      const blockedByOperand = !isJsKw && /[A-Za-z0-9_$\\]\\])]/.test(prevCh);
-      if (
-        lastLt > lastGt &&
-        (genericDepth > 0 || (/[A-Za-z0-9_$.]/.test(immediatePrevCh) && !/\\s/.test(tail.slice(lastLt + 1, k))))
-      ) {
-        genericDepth++;
-      } else if (!blockedByOperand && /[A-Za-z]/.test(tail[k + 1] || "")) {
-        lastLt = k;
-        genericDepth = 0;
+      if (dirBrack > 0) {
+        lastSig = "<";
+      } else {
+        const immediatePrevCh = k > 0 ? tail[k - 1] : "";
+        let pIdx = k - 1;
+        while (pIdx >= 0 && (tail[pIdx] === " " || tail[pIdx] === "\\t")) pIdx--;
+        const prevCh = pIdx >= 0 ? tail[pIdx] : "";
+        const isJsKw =
+          /[A-Za-z]/.test(prevCh) &&
+          /(?:^|[^\\w$.])(?:return|case|throw|else|default|yield|await|void)$/.test(tail.slice(Math.max(0, pIdx - 15), pIdx + 1));
+        const blockedByOperand = !isJsKw && /[A-Za-z0-9_$\\]\\])]/.test(prevCh);
+        if (
+          lastLt > lastGt &&
+          (genericDepth > 0 || (/[A-Za-z0-9_$.]/.test(immediatePrevCh) && !/\\s/.test(tail.slice(lastLt + 1, k))))
+        ) {
+          genericDepth++;
+        } else if (!blockedByOperand && /[A-Za-z]/.test(tail[k + 1] || "")) {
+          lastLt = k;
+          genericDepth = 0;
+          dirBrack = 0;
+        }
+        lastSig = "<";
       }
-      lastSig = "<";
     } else if (c === ">" && brace === 0 && !(k > 0 && tail[k - 1] === "=")) {
-      if (genericDepth > 0) genericDepth--;
-      else lastGt = k;
+      if (dirBrack === 0) {
+        if (genericDepth > 0) genericDepth--;
+        else lastGt = k;
+      }
       lastSig = ">";
-    } else if (brace === 0 && lastLt > lastGt && (c === ";" || (c === "=" && tail[k + 1] === ">") || (c === "," && genericDepth === 0))) {
+    } else if (brace === 0 && dirBrack === 0 && lastLt > lastGt && (c === ";" || (c === "=" && tail[k + 1] === ">" && genericDepth === 0) || (c === "," && genericDepth === 0))) {
       lastLt = -1;
       genericDepth = 0;
+      dirBrack = 0;
       lastSig = c === "=" && tail[k + 1] === ">" ? "=>" : c;
     } else if (!/\\s/.test(c)) {
       lastSig = c === ">" && k > 0 && tail[k - 1] === "=" ? "=>" : c;
@@ -2349,6 +2398,11 @@ function maskCssUrls(src) {
   let i = 0;
   while (i < s.length) {
     const ch = s[i];
+    if (ch === "\\\\" && i + 1 < s.length) {
+      out.push(ch, s[i + 1]);
+      i += 2;
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       const q = ch;
       let k = i + 1;
@@ -2375,6 +2429,7 @@ function maskCssUrls(src) {
                 uj++;
                 continue;
               }
+              if (uc === "\\\\" && uj + 1 < inner.length) { uj += 2; continue; }
               if (uc === '"' || uc === "'") { uq2 = uc; uj++; continue; }
               if (uc === "(") ud++;
               else if (uc === ")") ud--;
@@ -2409,6 +2464,7 @@ function maskCssUrls(src) {
           j++;
           continue;
         }
+        if (c === "\\\\" && j + 1 < s.length) { j += 2; continue; }
         if (c === '"' || c === "'") { uq = c; j++; continue; }
         if (c === "(") depth++;
         else if (c === ")") depth--;
@@ -3132,8 +3188,9 @@ function extractJsStringChunks(jsSrc, decodeJsEscapes = false, onCssChunk = null
   const curScope = () => scopeStack[scopeStack.length - 1];
   const isInBlockedStmt = () =>
     skipObjPropWaivers && scopeStack.some((f) => f.inObjProp || f.inAssign || f.inNestedCall);
-  const isBlockedRawTpl = () =>
-    skipObjPropWaivers && scopeStack.some((f) => (!allowObjPropTemplates && f.inObjProp) || f.inAssign || f.inNestedCall);
+  const isBlockedRawTpl = (isCssTagged = false) =>
+    skipObjPropWaivers &&
+    scopeStack.some((f) => ((!allowObjPropTemplates || !isCssTagged) && f.inObjProp) || f.inAssign || f.inNestedCall);
   const stripChunkCss = (rawChunk, ld, pendingWaivers, allowWaivers = true, hasTrailingExpr = false) => {
     const cmts = [];
     const onCmt = onCssChunk && allowWaivers ? (k, s0, e0, t0) => cmts.push({ kind: k, start: s0, end: e0, text: t0 }) : null;
@@ -3306,7 +3363,9 @@ function extractJsStringChunks(jsSrc, decodeJsEscapes = false, onCssChunk = null
         const btEnd = findTemplateLiteralEnd(s, i);
         const tplEnd = btEnd === -1 ? s.length : btEnd + 1;
         const rawTplBody = s.slice(i + 1, btEnd === -1 ? s.length : btEnd);
-        const allowTplWaiver = !isBlockedRawTpl();
+        const preBt = s.slice(Math.max(0, i - 64), i);
+        const isCssTaggedTpl = /(?:^|[^\\w$.])(?:css|keyframes|createGlobalStyle)(?:\\s*<[^\\n>]*>)?\\s*$/.test(preBt);
+        const allowTplWaiver = !isBlockedRawTpl(isCssTaggedTpl);
         if (rawTplBody.trim() && !isComparisonOperand(s, i, tplEnd)) {
           out.push({ text: rawTplBody, lineDelta: countNlBefore(i + 1), isRawTpl: true, allowTplWaiver });
         }
@@ -3418,14 +3477,18 @@ function maskCssQuotedStrings(cssSrc) {
   return chars.join("");
 }
 
-function projectExprChunksPreservingLines(rawSpan, exprSlice, transformChunk, fallbackToken = " ", onCssChunk = null) {
+function projectExprChunksPreservingLines(rawSpan, exprSlice, transformChunk, fallbackToken = " ", onCssChunk = null, transformRawTpl = null) {
   const countNl = (str) => {
     let n = 0;
     for (let ni = 0; ni < str.length; ni++) if (str[ni] === "\\n") n++;
     return n;
   };
   const totalNl = countNl(rawSpan);
-  const chunks = extractJsStringChunks(exprSlice, true, onCssChunk, false, { allowRawLitWaivers: false });
+  const chunks = extractJsStringChunks(exprSlice, true, onCssChunk, Boolean(transformRawTpl), {
+    allowRawLitWaivers: false,
+    preserveRawTemplates: Boolean(transformRawTpl),
+    allowObjPropTemplates: Boolean(transformRawTpl),
+  });
   if (chunks.length === 0) return fallbackToken + "\\n".repeat(totalNl);
   const parts = [];
   let curNl = 0;
@@ -3435,7 +3498,7 @@ function projectExprChunksPreservingLines(rawSpan, exprSlice, transformChunk, fa
       parts.push("\\n".repeat(ch.lineDelta - curNl));
       curNl = ch.lineDelta;
     }
-    const t = transformChunk(ch.text);
+    const t = ch.isRawTpl && transformRawTpl ? transformRawTpl(ch.text, ch.lineDelta, ch.allowTplWaiver) : transformChunk(ch.text);
     if (t) {
       parts.push(" " + t + " ");
       curNl += countNl(t);
@@ -3447,7 +3510,7 @@ function projectExprChunksPreservingLines(rawSpan, exprSlice, transformChunk, fa
   return parts.join("");
 }
 
-function extractImportantFromTplCss(innerCss, onNestedCss = null) {
+function extractImportantFromTplCss(innerCss, onNestedCss = null, depth = 0) {
   const s = String(innerCss || "");
   const out = [];
   let i = 0;
@@ -3513,7 +3576,17 @@ function extractImportantFromTplCss(innerCss, onNestedCss = null) {
           s.slice(i + 2, endE),
           (rawLit) => maskCssQuotedStrings(stripCssCustomPropDefs(stripTokenBlocks(rawLit, true, false), false, false)),
           " var(--_) ",
-          nestedCb
+          nestedCb,
+          (rawTplBody, tplDelta, allowW) => {
+            const tplBaseDelta = nlAtExpr + tplDelta;
+            const tplCmts = [];
+            const onTplCmt = onNestedCss && allowW ? (k, s0, e0, t0) => tplCmts.push({ kind: k, start: s0, end: e0, text: t0 }) : null;
+            const stripped = stripTokenBlocks(rawTplBody, true, true, onTplCmt);
+            if (onNestedCss && allowW && tplCmts.length > 0) onNestedCss(rawTplBody, tplCmts, tplBaseDelta);
+            const nonVar = stripCssCustomPropDefs(stripped, false, true);
+            const nextCb = onNestedCss && allowW ? (rc, cc, ld) => onNestedCss(rc, cc, tplBaseDelta + ld) : null;
+            return depth < 6 ? extractImportantFromTplCss(nonVar, nextCb, depth + 1) : maskCssQuotedStrings(nonVar);
+          }
         )
       );
       i = endE + 1;
@@ -3526,7 +3599,7 @@ function extractImportantFromTplCss(innerCss, onNestedCss = null) {
   return out.join("");
 }
 
-function extractColorsFromTplCss(innerCss, onNestedCss = null) {
+function extractColorsFromTplCss(innerCss, onNestedCss = null, depth = 0) {
   const s = String(innerCss || "");
   const out = [];
   let i = 0;
@@ -3596,7 +3669,19 @@ function extractColorsFromTplCss(innerCss, onNestedCss = null) {
               false
             ),
           " var(--_) ",
-          nestedCb
+          nestedCb,
+          (rawTplBody, tplDelta, allowW) => {
+            const tplBaseDelta = nlAtExpr + tplDelta;
+            const tplCmts = [];
+            const onTplCmt = onNestedCss && allowW ? (k, s0, e0, t0) => tplCmts.push({ kind: k, start: s0, end: e0, text: t0 }) : null;
+            const stripped = stripTokenBlocks(rawTplBody, true, true, onTplCmt);
+            if (onNestedCss && allowW && tplCmts.length > 0) onNestedCss(rawTplBody, tplCmts, tplBaseDelta);
+            const nonVar = stripCssCustomPropDefs(stripped, false, true);
+            const nextCb = onNestedCss && allowW ? (rc, cc, ld) => onNestedCss(rc, cc, tplBaseDelta + ld) : null;
+            return depth < 6
+              ? maskCssUrls(extractColorsFromTplCss(maskCssNonColorHashes(nonVar, true), nextCb, depth + 1))
+              : maskCssNonColorHashes(maskCssUrls(nonVar), true);
+          }
         )
       );
       i = endE + 1;
@@ -3948,27 +4033,35 @@ function stripCommentsInSvgStyleTags(svgSeg, isSvelte, isMarkupSfc, ext) {
     const body = s.slice(openInfo.tagEnd, closeInfo.closeStart);
     let cleanBody;
     if (!isJsxStyle || !body.trim().startsWith("{")) {
-      cleanBody = stripComments(body, true, isScssSvg, false, false);
+      cleanBody = maskCssNonColorHashes(stripComments(body, true, isScssSvg, false, false), false);
     } else {
       const jsCleaned = stripComments(body, false, true, true, false);
       const chunks = [];
       let ki = 0;
       let segStart = 0;
-      let jq = null;
       while (ki < jsCleaned.length) {
         const ch = jsCleaned[ki];
-        if (jq) {
-          if (ch === "\\\\" && ki + 1 < jsCleaned.length) { ki += 2; continue; }
-          if (ch === jq || ch === "\\n") jq = null;
-          ki++;
-          continue;
+        if (ch === '"' || ch === "'") {
+          let qe = ki + 1;
+          while (qe < jsCleaned.length) {
+            if (jsCleaned[qe] === "\\\\" && qe + 1 < jsCleaned.length) { qe += 2; continue; }
+            if (jsCleaned[qe] === ch || jsCleaned[qe] === "\\n") break;
+            qe++;
+          }
+          if (qe < jsCleaned.length && jsCleaned[qe] === ch) {
+            chunks.push(jsCleaned.slice(segStart, ki + 1));
+            chunks.push(maskCssNonColorHashes(stripComments(jsCleaned.slice(ki + 1, qe), true, isScssSvg, false, false), false));
+            chunks.push(ch);
+            ki = qe + 1;
+            segStart = ki;
+            continue;
+          }
         }
-        if (ch === '"' || ch === "'") { jq = ch; ki++; continue; }
         if (ch === BT) {
           const btEnd = findTemplateLiteralEnd(jsCleaned, ki);
           if (btEnd !== -1) {
             chunks.push(jsCleaned.slice(segStart, ki + 1));
-            chunks.push(stripComments(jsCleaned.slice(ki + 1, btEnd), true, isScssSvg, true, false));
+            chunks.push(maskCssNonColorHashes(stripComments(jsCleaned.slice(ki + 1, btEnd), true, isScssSvg, true, false), true));
             chunks.push(BT);
             ki = btEnd + 1;
             segStart = ki;
@@ -4553,7 +4646,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
   };
   const maskHexSelectorKeys = (str) =>
     String(str || "").replace(
-      /(^|[{,;]\\s*)(\\[\\s*)?(["'\\x60])((?:\\\\.|(?!\\3)[^\\\\\\n])*)\\3(\\s*\\])?(?=\\s*:\\s*(?:\\{|\\[|\\(|(?:async\\s+)?(?:function\\b|[A-Za-z_$][\\w$]*\\s*=>)|[A-Za-z_$][\\w$.]*(?:\\s*<[^\\n>]*>)?\\s*\\x60|(?:(?:typeof\\s+|!\\s*)*[A-Za-z_$][\\w$.?()\\[\\]]*(?:\\s*(?:===?|!==?|<=?|>=?)\\s*[^,;}\\n?]+)?\\s*(?:\\?|&&|\\|\\||\\?\\?))))/g,
+      /(^|[{,;]\\s*)(\\[\\s*)?(["'\\x60])((?:\\\\.|(?!\\3)[^\\\\\\n])*)\\3(\\s*\\])?(?=\\s*:\\s*(?:\\{|\\[|\\(|(?:async\\s+)?(?:function\\b|[A-Za-z_$][\\w$]*\\s*=>)|[A-Za-z_$][\\w$.]*(?:\\s*<[^\\n>]*>)?\\s*(?:\\x60|\\()|(?:(?:typeof\\s+|!\\s*)*[A-Za-z_$][\\w$.?()\\[\\]]*(?:\\s*(?:===?|!==?|<=?|>=?)\\s*[^,;}\\n?]+)?\\s*(?:\\?|&&|\\|\\||\\?\\?))))/g,
       (full, pre, ob, q, body, cb) => {
         if (Boolean(ob) !== Boolean(cb)) return full;
         return pre + (ob || "") + q + body.replace(/#[0-9a-fA-F]{3,8}\\b/g, (h) => " ".repeat(h.length)) + q + (cb || "");
@@ -4674,7 +4767,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
           return { chunks: [{ css: expr.slice(1, -1), fromTpl: true, lineDelta: baseDelta, collectCssWaivers: true }], cssWaivers: [] };
         }
         if (isSingleQuotedJsLit(expr)) {
-          return { chunks: [{ css: decodeSingleQuotedJsLit(expr), fromTpl: false, lineDelta: baseDelta, collectCssWaivers: true }], cssWaivers: [] };
+          return { chunks: [{ css: decodeSingleQuotedJsLit(expr), fromTpl: false, lineDelta: baseDelta, collectCssWaivers: false }], cssWaivers: [] };
         }
         const cssWaivers = [];
         const dChunks = extractJsStringChunks(expr, true, null, true, { preserveRawTemplates: true, allowRawLitWaivers: false });
@@ -4729,7 +4822,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
       continue;
     }
     const bodyStart = openInfo.tagEnd;
-    const isJsxTag = /\\bjsx\\b/i.test(openTagRaw);
+    const isJsxTag = !isMarkupSfc && /\\sjsx(?=[\\s=/>])/.test(openTagRaw);
     let firstStyleNonWs = bodyStart;
     while (firstStyleNonWs < raw.length && /\\s/.test(raw[firstStyleNonWs])) firstStyleNonWs++;
     const isJsxStyleExpr = isJsxTag || (!isMarkupSfc && raw[firstStyleNonWs] === "{");
@@ -4737,7 +4830,6 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
     if (!closeInfo) continue;
     let inner = raw.slice(bodyStart, closeInfo.closeStart);
     let fromTpl = false;
-    let fromQuoted = false;
     let chunkBaseLine = lineAtSrc(raw, bodyStart);
     let handledCustomChunks = false;
     if (isJsxStyleExpr) {
@@ -4752,7 +4844,6 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
           handledCustomChunks = true;
         } else if (isSingleQuotedJsLit(unwrapped)) {
           const qPos = Math.max(bodyStart, raw.indexOf(unwrapped[0], bodyStart));
-          fromQuoted = true;
           inner = decodeSingleQuotedJsLit(unwrapped);
           chunkBaseLine = lineAtSrc(raw, qPos);
         } else {
@@ -4764,55 +4855,9 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
             const exprCmts = [];
             const exprClean = stripComments(exprSlice, false, true, true, false, (k, s0, e0, t0) => exprCmts.push({ kind: k, start: s0, end: e0, text: t0 }), 0);
             if (exprCmts.length > 0) mergeWaivedFromCss(exprSlice, exprCmts, exprBaseLine);
-            let ei = 0;
-            let eLastSig = "";
-            const eParenStack = [];
-            while (ei < exprClean.length) {
-              const ec = exprClean[ei];
-              const reEnd = ec === "/" ? skipJsRegexLiteral(exprClean, ei, eLastSig, 0) : -1;
-              if (reEnd !== -1) {
-                eLastSig = "/";
-                ei = reEnd;
-                continue;
-              }
-              if (ec === BT) {
-                const btEnd = findTemplateLiteralEnd(exprClean, ei);
-                if (btEnd === -1) break;
-                const tplInner = exprClean.slice(ei + 1, btEnd);
-                const tplLine = exprBaseLine + lineAtSrc(exprClean, ei + 1) - 1;
-                pushStyleTagCss(tplInner, isScssTag, true, tplLine, true);
-                eLastSig = BT;
-                ei = btEnd + 1;
-                continue;
-              }
-              if (ec === '"' || ec === "'") {
-                let ej = ei + 1;
-                let closed = false;
-                while (ej < exprClean.length) {
-                  if (exprClean[ej] === "\\\\" && ej + 1 < exprClean.length) { ej += 2; continue; }
-                  if (exprClean[ej] === ec) { closed = true; break; }
-                  if (exprClean[ej] === "\\n") break;
-                  ej++;
-                }
-                if (closed) {
-                  const rawLit = exprClean.slice(ei, ej + 1);
-                  const decodedLit = decodeSingleQuotedJsLit(rawLit);
-                  const litLine = exprBaseLine + lineAtSrc(exprClean, ei) - 1;
-                  pushStyleTagCss(decodedLit, isScssTag, false, litLine, false);
-                  eLastSig = ec;
-                  ei = ej + 1;
-                  continue;
-                }
-              }
-              if (ec === "(") {
-                eParenStack.push(/(?:^|[^\\w$.])(?:if|while|for|with)\\s*$/.test(exprClean.slice(Math.max(0, ei - 16), ei)));
-                eLastSig = "(";
-              } else if (ec === ")") {
-                eLastSig = eParenStack.length > 0 && eParenStack.pop() ? "control)" : ")";
-              } else if (!/\\s/.test(ec)) {
-                eLastSig = ec === ">" && ei > 0 && exprClean[ei - 1] === "=" ? "=>" : ec;
-              }
-              ei++;
+            for (const ch of extractJsStringChunks(exprClean, true, null, true, { preserveRawTemplates: true, allowRawLitWaivers: false })) {
+              const chLine = exprBaseLine + ch.lineDelta;
+              pushStyleTagCss(ch.text, isScssTag, Boolean(ch.isRawTpl), chLine, Boolean(ch.isRawTpl && ch.allowTplWaiver));
             }
             handledCustomChunks = true;
           }
@@ -4831,7 +4876,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         handledCustomChunks = true;
       }
     }
-    if (!handledCustomChunks) pushStyleTagCss(inner, isScssTag, fromTpl, chunkBaseLine, fromTpl || fromQuoted);
+    if (!handledCustomChunks) pushStyleTagCss(inner, isScssTag, fromTpl, chunkBaseLine, fromTpl);
     maskRange(chars, osm.index, closeInfo.closeEnd);
     openStyleRe.lastIndex = closeInfo.closeEnd;
   }
@@ -5004,49 +5049,75 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
   const collectSvelteQuotedWaivers = (attrStr, baseLn) => {
     const s = String(attrStr || "");
     const combinedCmts = [];
-    let last = 0;
+    let cssQ = null;
+    let inCmt = false;
+    let cmtStart = -1;
     let k = 0;
     while (k < s.length) {
-      if (s[k] === "{") {
+      const ch = s[k];
+      if (inCmt) {
+        if (ch === "{") {
+          const eb = findBalancedBraceEnd(s, k);
+          if (eb !== -1) {
+            k = eb + 1;
+            continue;
+          }
+        }
+        if (ch === "*" && s[k + 1] === "/") {
+          combinedCmts.push({ kind: "block", start: cmtStart, end: k + 2, text: s.slice(cmtStart, k + 2) });
+          inCmt = false;
+          cmtStart = -1;
+          k += 2;
+          continue;
+        }
+        k++;
+        continue;
+      }
+      if (cssQ) {
+        if (ch === "\\\\" && k + 1 < s.length) {
+          k += 2;
+          continue;
+        }
+        if (ch === "{") {
+          const eb = findBalancedBraceEnd(s, k);
+          if (eb !== -1) {
+            k = eb + 1;
+            continue;
+          }
+        }
+        if (ch === cssQ || ch === "\\n") cssQ = null;
+        k++;
+        continue;
+      }
+      if (ch === "\\\\" && k + 1 < s.length) {
+        k += 2;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        cssQ = ch;
+        k++;
+        continue;
+      }
+      if (ch === "/" && s[k + 1] === "*") {
+        inCmt = true;
+        cmtStart = k;
+        k += 2;
+        continue;
+      }
+      if (ch === "{") {
         const eb = findBalancedBraceEnd(s, k);
         if (eb !== -1) {
-          if (k > last) {
-            const cssSeg = s.slice(last, k);
-            stripComments(
-              cssSeg,
-              true,
-              false,
-              false,
-              false,
-              (kd, s0, e0, t0) => combinedCmts.push({ kind: kd, start: last + s0, end: last + e0, text: t0 }),
-              0
-            );
-          }
           const jsSeg = s.slice(k + 1, eb);
-          const jsBaseLn = baseLn + lineAtSrc(s, k + 1) - 1;
           const jsCmts = [];
-          const jsClean = stripComments(jsSeg, false, true, true, false, (kd, s0, e0, t0) => jsCmts.push({ kind: kd, start: s0, end: e0, text: t0 }), 0);
+          stripComments(jsSeg, false, true, true, false, (kd, s0, e0, t0) => jsCmts.push({ kind: kd, start: s0, end: e0, text: t0 }), 0);
           for (const jc of jsCmts) {
             combinedCmts.push({ kind: jc.kind, start: k + 1 + jc.start, end: k + 1 + jc.end, text: jc.text });
           }
           k = eb + 1;
-          last = k;
           continue;
         }
       }
       k++;
-    }
-    if (last < s.length) {
-      const cssSeg = s.slice(last);
-      stripComments(
-        cssSeg,
-        true,
-        false,
-        false,
-        false,
-        (kd, s0, e0, t0) => combinedCmts.push({ kind: kd, start: last + s0, end: last + e0, text: t0 }),
-        0
-      );
     }
     if (combinedCmts.length > 0) mergeWaivedFromCss(s, combinedCmts, baseLn);
   };
@@ -5971,7 +6042,7 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
       const closeLineEnd = c.closeLineIdx < lineRanges.length ? lineRanges[c.closeLineIdx].end : rawSrc.length;
       const afterSameLine = jsxCleanChars.slice(c.closePos + 1, closeLineEnd).join("").trim();
       if (afterSameLine !== "") {
-        if (/^[<{]/.test(afterSameLine)) {
+        if (/^[<{]/.test(afterSameLine) || jsxChildBraceStarts.has(c.openPos)) {
           c.validJsx = true;
           c.targetIdx = c.closeLineIdx;
           jsxCleanChars[c.openPos] = " ";
@@ -5994,7 +6065,7 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
         afterIdx++;
       }
       const afterCloseTrim = afterIdx < lineRanges.length ? liveLine(afterIdx).trim() : "";
-      if (afterCloseTrim && /^[<{]/.test(afterCloseTrim)) {
+      if (afterCloseTrim && (/^[<{]/.test(afterCloseTrim) || jsxChildBraceStarts.has(c.openPos))) {
         c.validJsx = true;
         c.targetIdx = afterIdx;
         jsxCleanChars[c.openPos] = " ";
@@ -6164,7 +6235,11 @@ if (isStyle) {
     for (const r of findSvgBlockRanges(noTwRemainder, isMarkupSfc, fileExt)) {
       const seg = noTwRemainder.slice(r.start, r.end);
       const cleanSvgSeg = stripCommentsInSvgStyleTags(seg, lowerRel.endsWith(".svelte"), isMarkupSfc, fileExt);
-      svgHits += (cleanSvgSeg.match(HEX_RE) || []).length;
+      const svgNoUrls = maskCssUrls(cleanSvgSeg).replace(
+        /(?<![-\\w])(?:(?:xlink:)?href|xlinkHref|src)\\s*=\\s*(?:["']#[0-9a-fA-F]{3,8}["']|\\{\\s*["']#[0-9a-fA-F]{3,8}["']\\s*\\})/gi,
+        (m) => m.replace(/[^\\n]/g, " ")
+      );
+      svgHits += (svgNoUrls.match(HEX_RE) || []).length;
       maskRange(remChars, r.start, r.end);
     }
     const afterSvgBlocks = remChars.join("");
@@ -9294,6 +9369,190 @@ export const Logo = () => (
     const r50L1Res = runGate(checker, r50L1Svg);
     assert.equal(r50L1Res.status, 0, "R50 A3-L1: tagged css inside <svg><style> must classify under svgColors (styleColors=0)");
     assert.match(r50L1Res.stdout, /styleColors=0\b.*svgColors=1\b|svgColors=1\b.*styleColors=0\b/);
+
+    // Round 51 regressions (R51-A3-M1..M3, R51-A3-L1 + TS <const T> & multiline JSX text parity twins):
+    for (const [label, fname, src] of [
+      ["tw-escaped-quote", "R51M1.css", ".after\\:content-\\[\\'x\\'\\] { content: 'x'; }\n.b { clip-path: url(#ff00aa); }\n"],
+      ["svelte-escaped-quote", "R51M1.svelte", "<style>\n  .foo\\' { color: inherit; } .bar { background: url(#ff00aa); }\n</style>\n"],
+      ["nested-tpl-custom-prop", "R51M2a.tsx", 'export const Card = styled.div<{ $accent?: boolean }>`${(p) => (p.$accent ? `--card-bg: ${"#ff00aa"};` : "")}`;\n'],
+      ["nested-tpl-theme", "R51M2b.tsx", 'export const s = css`${true ? `@theme { --x: ${"1px !important"}; }` : ""}`;\n'],
+      ["generic-arrow-multiline", "R51M3.tsx", '<Table<(r: Row) => string>\n  a="line1\n  line2" // style={{ color: "#ff00aa" }} swatch "#112233"\n/>\n'],
+      ["ts-const-generic", "R51ConstGen.tsx", 'export const id = <const T>(x: T) => x;\n// <div style={{ color: "#ff00aa" }} />\n'],
+      ["multiline-jsx-text", "R51MultilineText.tsx", 'export const App = () => (\n  <div>\n    {\n      /* dsaf-ignore dsaf/hardcoded-color -- brand swatch fallback */\n    }\n    Hello <span style={{ color: "#ff00aa" }} />\n  </div>\n);\n'],
+    ]) {
+      const f = join(r48Dir, fname);
+      writeFileSync(f, src);
+      const res = runGate(checker, f);
+      assert.equal(res.status, 0, `R51: ${label} must pass guardrail gate`);
+      assert.match(res.stdout, /styleColors=0\b.*important=0\b.*swatchColors=0\b/);
+    }
+    const r51M2Neg = join(r48Dir, "R51M2Neg.tsx");
+    writeFileSync(r51M2Neg, 'export const Bad = styled.div`${(p) => (p.$accent ? `color: ${"#ff00aa"};` : "")}`;\n');
+    assert.equal(runGate(checker, r51M2Neg).status, 1, "R51 A3-M2: nested template normal CSS property must still flag styleColors=1");
+
+    for (const [label, fname, src] of [
+      ["svg-href", "R51L1Href.tsx", 'export const I = () => <svg><use href="#add" /></svg>;\n'],
+      ["svg-url-attr", "R51L1UrlAttr.html", '<svg><defs><clipPath id="fade"><rect width="10" height="10" /></clipPath></defs><path clip-path="url(#fade)" /></svg>\n'],
+      ["svg-style-url", "R51L1StyleUrl.svelte", '<svg><style>.a { fill: url(#fade); }</style></svg>\n'],
+    ]) {
+      const f = join(r48Dir, fname);
+      writeFileSync(f, src);
+      const res = runGate(checker, f);
+      assert.equal(res.status, 0);
+      assert.match(res.stdout, /svgColors=0\b/, `R51 A3-L1: ${label} must report svgColors=0`);
+    }
+    const r51L1Neg = join(r48Dir, "R51L1Neg.tsx");
+    writeFileSync(r51L1Neg, 'export const I = () => <svg><path fill="#ff00aa" /></svg>;\n');
+    assert.match(runGate(checker, r51L1Neg).stdout, /svgColors=1\b/, "R51 A3-L1: real fill hex inside svg must stay svgColors=1");
+
+    // Round 52 regressions (R52-A3-M1..M3, R52-A3-L1..L2 + R52-A4-H3 Svelte [&>svg] parity):
+    const r52CallKeysOk = join(r48Dir, "R52CallKeysOk.tsx");
+    writeFileSync(
+      r52CallKeysOk,
+      'export const Box = styled.div({ "#feed": css({ color: "var(--fg)" }), "#beef": getStyles() });\n'
+    );
+    const r52CallKeysOkRes = runGate(checker, r52CallKeysOk);
+    assert.equal(r52CallKeysOkRes.status, 0, "R52 A3-M1: function/method call hex selector keys must be masked");
+    assert.match(r52CallKeysOkRes.stdout, /styleColors=0\b/);
+    const r52CallKeysBad = join(r48Dir, "R52CallKeysBad.tsx");
+    writeFileSync(r52CallKeysBad, 'export const Box = styled.div({ "#feed": css({ color: "#ff00aa" }) });\n');
+    assert.match(runGate(checker, r52CallKeysBad).stdout, /styleColors=1\b/, "R52 A3-M1: hex inside call arg value must still flag");
+
+    const r52ObjTplSpoof1 = join(r48Dir, "R52ObjTplSpoof1.tsx");
+    writeFileSync(
+      r52ObjTplSpoof1,
+      'export const Box = styled.div({ color: `/* dsaf-ignore dsaf/hardcoded-color -- spoof */ #ff00aa` });\n'
+    );
+    assert.equal(runGate(checker, r52ObjTplSpoof1).status, 1, "R52 A3-M2: untagged object-prop template must NOT waive");
+    const r52ObjTplSpoof2 = join(r48Dir, "R52ObjTplSpoof2.tsx");
+    writeFileSync(
+      r52ObjTplSpoof2,
+      'export const A = () => <div style={{ color: `/* dsaf-ignore dsaf/hardcoded-color -- spoof */ #ff00aa` }} />;\n'
+    );
+    assert.equal(runGate(checker, r52ObjTplSpoof2).status, 1, "R52 A3-M2: inline style={{}} untagged template must NOT waive");
+    const r52ObjTaggedOk = join(r48Dir, "R52ObjTaggedOk.tsx");
+    writeFileSync(
+      r52ObjTaggedOk,
+      'export const Box = styled.div({ "&:hover": css`/* dsaf-ignore dsaf/hardcoded-color -- intentional brand token exception */\ncolor: #ff00aa;` });\n'
+    );
+    assert.equal(runGate(checker, r52ObjTaggedOk).status, 0, "R52 A3-M2: tagged css`` inside object selector must still honor waiver");
+
+    const r52LitStyleSpoof = join(r48Dir, "R52LitStyleSpoof.tsx");
+    writeFileSync(r52LitStyleSpoof, 'export const S = () => <style>{"/* dsaf-ignore dsaf/hardcoded-color -- spoof */ .a { color: #ff00aa; }"}</style>;\n');
+    assert.equal(runGate(checker, r52LitStyleSpoof).status, 1, "R52 A3-M3: quoted string in <style> must NOT waive");
+    const r52LitDangerSpoof = join(r48Dir, "R52LitDangerSpoof.tsx");
+    writeFileSync(
+      r52LitDangerSpoof,
+      'export const S = () => <style dangerouslySetInnerHTML={{ __html: "/* dsaf-ignore dsaf/hardcoded-color -- spoof */ .a { color: #ff00aa; }" }} />;\n'
+    );
+    assert.equal(runGate(checker, r52LitDangerSpoof).status, 1, "R52 A3-M3: single-literal dangerouslySetInnerHTML must NOT waive");
+
+    const r52StyleCmpOk = join(r48Dir, "R52StyleCmpOk.tsx");
+    writeFileSync(
+      r52StyleCmpOk,
+      'export const S = ({ mode }: any) => (\n  <><style jsx>{mode === ".bad { color: #ff00aa; }" ? ".ok { color: var(--fg); }" : ""}</style>\n  <style>{mode !== `#ff00aa` ? ".ok { color: var(--fg); }" : ""}</style></>\n);\n'
+    );
+    const r52StyleCmpRes = runGate(checker, r52StyleCmpOk);
+    assert.equal(r52StyleCmpRes.status, 0, "R52 A3-L1: comparison operand inside <style>{}</style> must NOT scan as CSS");
+    assert.match(r52StyleCmpRes.stdout, /styleColors=0\b/);
+
+    for (const [label, fname, src] of [
+      ["svg-id-html", "R52SvgId.html", '<svg><style>#beef { fill: currentColor; }</style><path id="beef" /></svg>\n'],
+      ["svg-id-tsx-tpl", "R52SvgId.tsx", 'export const I = () => <svg><style>{`#beef { fill: currentColor; }`}</style></svg>;\n'],
+      ["svg-id-tsx-str", "R52SvgIdStr.tsx", 'export const I = () => <svg><style>{"#beef { fill: currentColor; }"}</style></svg>;\n'],
+    ]) {
+      const f = join(r48Dir, fname);
+      writeFileSync(f, src);
+      const res = runGate(checker, f);
+      assert.equal(res.status, 0);
+      assert.match(res.stdout, /svgColors=0\b/, `R52 A3-L2: ${label} CSS ID selector #beef must NOT count as svgColors`);
+    }
+    const r52SvgIdBad = join(r48Dir, "R52SvgIdBad.html");
+    writeFileSync(r52SvgIdBad, '<svg><style>#beef { fill: #ff00aa; }</style></svg>\n');
+    assert.match(runGate(checker, r52SvgIdBad).stdout, /svgColors=1\b/, "R52 A3-L2: fill #ff00aa inside #beef rule must still count");
+
+    const r52SvelteDirBrack = join(r48Dir, "R52SvelteDirBrack.svelte");
+    writeFileSync(r52SvelteDirBrack, '<div class:[&>svg]:p-2={ok} title="line1\n#ff00aa" />\n');
+    const r52SvelteDirRes = runGate(checker, r52SvelteDirBrack);
+    assert.equal(r52SvelteDirRes.status, 0);
+    assert.match(r52SvelteDirRes.stdout, /swatchColors=0\b/, "R52 A4-H3 parity: class:[&>svg]:p-2={ok} must keep multiline title quoted");
+
+    // Round 53 regressions (R53-A3-M1..M2, R53-A3-L1 + R53-A4-M1 <svg><script> parity):
+    const r53SvelteSpoof1 = join(r48Dir, "R53SvelteSpoof1.svelte");
+    writeFileSync(
+      r53SvelteSpoof1,
+      '<div style="content: \'{variant} /* dsaf-ignore dsaf/hardcoded-color -- spoofed inside css string literal */\'; color: #ff00aa;" />\n'
+    );
+    const r53SvelteSpoof1Res = runGate(checker, r53SvelteSpoof1);
+    assert.equal(r53SvelteSpoof1Res.status, 1, "R53 A3-M1: CSS string quote spanning {expr} must NOT spoof dsaf-ignore");
+    assert.match(r53SvelteSpoof1Res.stdout, /styleColors=1\b/);
+
+    const r53SvelteSpoof2 = join(r48Dir, "R53SvelteSpoof2.svelte");
+    writeFileSync(
+      r53SvelteSpoof2,
+      '<div style:content="\'${0} /* dsaf-ignore dsaf/hardcoded-color -- spoofed */\'" style="color: #ff00aa;" />\n'.replace("${0}", "{variant}")
+    );
+    assert.equal(runGate(checker, r53SvelteSpoof2).status, 1, "R53 A3-M1: style:content quoted interpolation must NOT waive sibling style=");
+
+    const r53SvelteValid = join(r48Dir, "R53SvelteValid.svelte");
+    writeFileSync(
+      r53SvelteValid,
+      '<div style="/* dsaf-ignore dsaf/hardcoded-color -- brand swatch for {variant} preview */ color: #ff00aa;" />\n'
+    );
+    const r53SvelteValidRes = runGate(checker, r53SvelteValid);
+    assert.equal(r53SvelteValidRes.status, 0, "R53 A3-M1: CSS waiver comment containing {variant} must stay valid");
+    assert.match(r53SvelteValidRes.stdout, /styleColors=0\b/);
+
+    const r53UnspacedKwBad = join(r48Dir, "R53UnspacedKwBad.tsx");
+    writeFileSync(
+      r53UnspacedKwBad,
+      'export function A(k: string) { switch(k) { case\'a\': return <p>/* <span className="bg-[#ff00aa]" style={{ color: "#ff00aa" }} /> */</p>; } return null; }\n'
+    );
+    const r53UnspacedKwBadRes = runGate(checker, r53UnspacedKwBad);
+    assert.equal(r53UnspacedKwBadRes.status, 1);
+    assert.match(r53UnspacedKwBadRes.stdout, /styleColors=1\b.*twArbitrary=1\b/, "R53 A3-M2: unspaced case'a' must NOT treat ' as contraction");
+
+    const r53UnspacedImportOk = join(r48Dir, "R53UnspacedImportOk.tsx");
+    writeFileSync(
+      r53UnspacedImportOk,
+      "import'react'; export const A = () => (<p>hello\n  {\n    /* dsaf-ignore dsaf/hardcoded-color -- valid waiver for legacy card brand accent */\n  }\n  <span style={{ color: \"#ff00aa\" }} />\n</p>);\n"
+    );
+    assert.equal(runGate(checker, r53UnspacedImportOk).status, 0, "R53 A3-M2: unspaced import'react' must keep multiline child brace waiver working");
+
+    const r53HtmlStyleJsxClass = join(r48Dir, "R53HtmlJsxClass.html");
+    writeFileSync(
+      r53HtmlStyleJsxClass,
+      '<style class="jsx-123">.a { background: url(//cdn.example.com/a.png); color: #ff00aa; }</style>\n<div class="p-[13px]">Closing brace } ends a block.</div>\n<style>.b { color: #112233; }</style>\n'
+    );
+    const r53HtmlStyleJsxRes = runGate(checker, r53HtmlStyleJsxClass);
+    assert.equal(r53HtmlStyleJsxRes.status, 1);
+    assert.match(r53HtmlStyleJsxRes.stdout, /styleColors=2\b.*twArbitrary=1\b/, "R53 A3-L1: class='jsx-123' in HTML must not swallow markup via url(//...)");
+
+    const r53SvgScript = join(r48Dir, "R53SvgScript.html");
+    writeFileSync(r53SvgScript, '<svg><script>const x = "</svg>";</script><path fill="#ff00aa" /></svg>\n');
+    const r53SvgScriptRes = runGate(checker, r53SvgScript);
+    assert.equal(r53SvgScriptRes.status, 0);
+    assert.match(r53SvgScriptRes.stdout, /styleColors=0\b.*svgColors=1\b/, "R53 A4-M1 parity: <svg><script> containing '</svg>' must classify SVG color accurately");
+
+    // Round 55 (#9 inset-ring-offset + #1/{ brace prose + #8 case-insensitivity):
+    const r55InsetMarkup = join(r48Dir, "R55InsetMarkup.tsx");
+    writeFileSync(r55InsetMarkup, 'export const B = () => <button className="inset-ring-offset-[#123456] p-[13PX] bg-[OKLCH(0.6_0.2_250)]">Go</button>;\n');
+    const r55InsetMarkupRes = runGate(checker, r55InsetMarkup);
+    assert.equal(r55InsetMarkupRes.status, 1, "R55 #9/#8: inset-ring-offset-[#123456] and uppercase arbitrary px/oklch must fail");
+    assert.match(r55InsetMarkupRes.stdout, /twArbitrary=3\b/, "R55 #9/#8: all 3 Tailwind arbitrary classes must be counted");
+
+    const r55InsetCssWaived = join(r48Dir, "R55InsetCssWaived.css");
+    writeFileSync(
+      r55InsetCssWaived,
+      "/* dsaf-ignore dsaf/tailwind-arbitrary -- legacy focus token shim before palette migration */\n.b { @apply inset-ring-offset-[#123456] inset-ring-offset-[oklch(0.6_0.2_25)]; }\n"
+    );
+    const r55InsetCssRes = runGate(checker, r55InsetCssWaived);
+    assert.equal(r55InsetCssRes.status, 0, "R55 #9: waived @apply inset-ring-offset-[#123456] must NOT fall through to unwaived dsaf/hardcoded-color");
+    assert.match(r55InsetCssRes.stdout, /styleColors=0\b.*twArbitrary=0\b/);
+
+    const r55ProseBrace = join(r48Dir, "R55ProseBrace.html");
+    writeFileSync(r55ProseBrace, '<p>Set {a</p>\n<div class="a\n#ff00aa\n" />\n');
+    assert.match(runGate(checker, r55ProseBrace).stdout, /swatchColors=0\b/, "R55 #1 parity: unmatched '{' in HTML prose must not desync multiline attr");
 
     // Check generated syntax across all stacks (css, react, tailwind)
     for (const st of ["css", "react", "tailwind"]) {

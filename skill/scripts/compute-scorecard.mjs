@@ -298,9 +298,25 @@ function validatePhaseScores(auditType, phaseName, scores, validIds, findingSeve
   return normalized;
 }
 
-function validateMergedSystemBands(auditType, phaseName, scores, { requireAllPositiveIfBands = false } = {}) {
+function validateMergedSystemBands(auditType, phaseName, scores, { requireAllPositiveIfBands = false, beforeScores = null, beforeHasBands = false } = {}) {
   if (auditType !== "system") return;
   const entries = Object.entries(scores);
+  if (beforeHasBands && beforeScores) {
+    const droppedBands = entries
+      .filter(([cid, e]) => e && e.score !== "N/A" && e.score > 0 && e.bands === null && beforeScores[cid]?.bands !== null)
+      .map(([cid]) => cid);
+    if (droppedBands.length > 0) {
+      throw new ScorecardError(
+        `Phase '${phaseName}' omits 3-band 'bands' on positive system criterion(s) that had bands in 'before': ${droppedBands.join(", ")}.`
+      );
+    }
+    const positiveEntries = entries.filter(([, e]) => e && e.score !== "N/A" && e.score > 0);
+    if (positiveEntries.length > 0 && !positiveEntries.some(([, e]) => e.bands !== null)) {
+      throw new ScorecardError(
+        `Phase '${phaseName}' removes all 3-band 'bands' evidence from a banded 'before' system audit (missing bands on: ${positiveEntries.map(([cid]) => cid).join(", ")}).`
+      );
+    }
+  }
   const anyBands = entries.some(([, e]) => e && e.bands !== null);
   if (!anyBands) return;
   const missingPassBands = entries
@@ -400,7 +416,7 @@ function evaluatePhase(auditType, pillars, weights, scores, blockers) {
   let proseOnlyCapped = false;
   if (auditType === "system" && total !== null) {
     const positiveEntries = Object.values(scores).filter((e) => e && e.score !== "N/A" && e.score > 0);
-    const hasAnyBands = Object.values(scores).some((e) => e && e.bands !== null);
+    const hasAnyBands = positiveEntries.some((e) => e.bands !== null);
     const hasProseCapTrigger =
       hasAnyBands &&
       positiveEntries.length > 0 &&
@@ -564,7 +580,7 @@ export function compute(payload) {
 
   const beforeScores = validatePhaseScores(auditType, "before", payload.before, validIds, findingSeverities, true);
   validateMergedSystemBands(auditType, "before", beforeScores);
-  const beforeHasBands = Object.values(beforeScores).some((e) => e && e.bands !== null);
+  const beforeHasBands = Object.values(beforeScores).some((e) => e && e.score !== "N/A" && e.score > 0 && e.bands !== null);
   const blockersMap = parseHardFloorBlockers(payload.hard_floor_blockers);
   const getBlockers = (k) => blockersMap[k] || [];
   const beforeBlockers = deriveHardFloorBlockers(auditType, beforeScores, findingSeverities, getBlockers("before"));
@@ -582,7 +598,11 @@ export function compute(payload) {
       if (Object.keys(phaseVal).length > 0) {
       const overrides = validatePhaseScores(auditType, key, payload[key], validIds, findingSeverities, false);
       const merged = { ...beforeScores, ...overrides };
-      validateMergedSystemBands(auditType, key, merged, { requireAllPositiveIfBands: !beforeHasBands });
+      validateMergedSystemBands(auditType, key, merged, {
+        requireAllPositiveIfBands: !beforeHasBands,
+        beforeScores,
+        beforeHasBands,
+      });
       const beforeBlockerSet = new Set(beforeBlockers);
       const hardFloorSet = new Set(HARD_FLOOR_CRITERIA[auditType] || []);
       for (const cid of validIds) {
@@ -1402,6 +1422,76 @@ function runSelfTest() {
       }),
     /score 2 without 3-band 'bands'/i,
     "R47 A4-H1: after_track_b introducing bands while merged score=2 lacks bands must throw"
+  );
+
+  // Round 52 (R52-A4-M4 score=0 criterion with bands must NOT trigger prose-only cap when positive entries omit bands):
+  const r52ZeroBandsOnly = compute({
+    type: "system",
+    before: Object.fromEntries(
+      sIds.map((c, idx) => [
+        c,
+        idx === 0
+          ? { score: 0, findings: ["F-01"], bands: { prose: 0, artifacts: 0, verification: 0 } }
+          : { score: 1, findings: ["F-01"] },
+      ])
+    ),
+  });
+  assert.equal(r52ZeroBandsOnly.phases.before.prose_only_capped, undefined, "R52 A4-M4: bands on score=0 alone must not cap positive criteria");
+  assert.ok(r52ZeroBandsOnly.phases.before.total > 39.9, "R52 A4-M4: total must stay uncapped above 39.9");
+
+  // Round 54 (R54 #12: score=0 bands in before must NOT satisfy beforeHasBands when after_track_a adds bands on upgraded criterion):
+  assert.throws(
+    () =>
+      compute({
+        type: "system",
+        before: Object.fromEntries(
+          sIds.map((c, idx) => [
+            c,
+            idx === 0
+              ? { score: 0, findings: ["F-01"], bands: { prose: 0, artifacts: 0, verification: 0 } }
+              : { score: 1, findings: ["F-01"] },
+          ])
+        ),
+        after_track_a: {
+          DS01: { score: 1, findings: ["F-01"], bands: { prose: 20, artifacts: 0, verification: 0 } },
+        },
+      }),
+    /introduces 3-band 'bands'/i,
+    "R54 #12: score=0 baseline bands must not bypass requireAllPositiveIfBands on after_track_a"
+  );
+
+  // Round 55 (#14: after_track_a / after_track_b omitting bands must NOT bypass 3-band validation / prose-only cap):
+  assert.throws(
+    () =>
+      compute({
+        type: "system",
+        before: Object.fromEntries(
+          sIds.map((c) => [c, { score: 1, findings: ["F-PROSE"], bands: { prose: 30, artifacts: 0, verification: 0 } }])
+        ),
+        after_track_a: Object.fromEntries(sIds.map((c) => [c, { score: 1, findings: ["F-PROSE"] }])),
+      }),
+    /omits 3-band 'bands'/i,
+    "R55 #14: after_track_a dropping bands across all criteria must throw instead of bypassing 39.9 L1 cap"
+  );
+  assert.throws(
+    () =>
+      compute({
+        type: "system",
+        before: Object.fromEntries(
+          sIds.map((c, idx) => [
+            c,
+            idx === 0
+              ? { score: 1, findings: ["F-PROSE"], bands: { prose: 30, artifacts: 0, verification: 0 } }
+              : { score: 0, findings: ["F-PROSE"] },
+          ])
+        ),
+        after_track_a: {
+          DS01: { score: 0, findings: ["F-PROSE"] },
+          DS02: { score: 1, findings: ["F-PROSE"] },
+        },
+      }),
+    /removes all 3-band 'bands'/i,
+    "R55 #14: downgrading the sole banded criterion while promoting another without bands must throw"
   );
 
   console.log("COMPUTE_SCORECARD_SELF_TEST_PASSED (usability + visual + system 3-band cap + blocker + cross-phase + waivers)");

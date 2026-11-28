@@ -75,10 +75,38 @@ export function hasDesignTokenEvidence(raw) {
   ) {
     return { dtcg: false, valid: false };
   }
-  const isDtcgTree = (node, depth = 0) => {
+  const isJsonSchemaDoc =
+    (typeof parsed.$schema === "string" && /json-schema\.org/i.test(parsed.$schema)) ||
+    (Object.prototype.hasOwnProperty.call(parsed, "properties") &&
+      (Object.prototype.hasOwnProperty.call(parsed, "$schema") ||
+        Object.prototype.hasOwnProperty.call(parsed, "$defs") ||
+        Object.prototype.hasOwnProperty.call(parsed, "definitions")));
+  const isDtcgTree = (node, depth = 0, inheritedType = null) => {
     if (!node || typeof node !== "object" || Array.isArray(node) || depth > 20) return false;
+    const curType = typeof node.$type === "string" && node.$type.trim() ? node.$type.trim() : inheritedType;
     if (Object.prototype.hasOwnProperty.call(node, "$value")) return true;
-    return Object.values(node).some((v) => v && typeof v === "object" && isDtcgTree(v, depth + 1));
+    if (typeof node.$extends === "string" && /^(?:\{[^{}\s]+\}|#\/[^\s]+)$/.test(node.$extends.trim())) return true;
+    if (typeof node.$ref === "string" && node.$ref.trim().startsWith("#/") && curType && !isJsonSchemaDoc) return true;
+    const extObj = node.$extensions;
+    if (extObj && typeof extObj === "object" && !Array.isArray(extObj)) {
+      const modeMap =
+        (extObj.mode && typeof extObj.mode === "object" && !Array.isArray(extObj.mode) && extObj.mode) ||
+        (extObj.modes && typeof extObj.modes === "object" && !Array.isArray(extObj.modes) && extObj.modes) ||
+        (extObj["com.figma.modes"] &&
+          typeof extObj["com.figma.modes"] === "object" &&
+          !Array.isArray(extObj["com.figma.modes"]) &&
+          extObj["com.figma.modes"]) ||
+        null;
+      if (modeMap) {
+        const modeKeys = Object.keys(modeMap);
+        if (modeKeys.length > 0 && (Boolean(curType) || modeKeys.some((mk) => /^(?:light|dark|default|high-contrast)$/i.test(mk)))) {
+          return true;
+        }
+      }
+    }
+    return Object.entries(node).some(
+      ([k, v]) => !k.startsWith("$") && k !== "extensions" && v && typeof v === "object" && isDtcgTree(v, depth + 1, curType)
+    );
   };
   if (isDtcgTree(parsed)) return { dtcg: true, valid: true };
   const NON_DESIGN_PARENT_RE =
@@ -1201,6 +1229,35 @@ function runSelfTest() {
     const r43Res = analyzeDirectory(r43Repo);
     assert.deepEqual(r43Res.cloudEnvKeysDetected, [], "R43 A1-M1: external symlinked .env.local must not leak keys");
     assert.equal(r43Res.counts.packages, 0, "R43 A1-M1: external symlinked dir must not traverse external package.json");
+
+    // Round 54 (R54 #3): pure $extends, typed $ref, and alias-only $extensions.mode DTCG files
+    assert.deepEqual(
+      hasDesignTokenEvidence(JSON.stringify({ btn: { $extends: "{base.btn}" } })),
+      { dtcg: true, valid: true },
+      "R54 #3: pure $extends DTCG file must return { dtcg: true, valid: true }"
+    );
+    assert.deepEqual(
+      hasDesignTokenEvidence(JSON.stringify({ brand: { $type: "color", $ref: "#/palette/blue" } })),
+      { dtcg: true, valid: true },
+      "R54 #3: typed $ref DTCG file must return { dtcg: true, valid: true }"
+    );
+    assert.deepEqual(
+      hasDesignTokenEvidence(JSON.stringify({ bg: { $type: "color", $extensions: { mode: { light: "{p.a}", dark: "{p.b}" } } } })),
+      { dtcg: true, valid: true },
+      "R54 #3: alias-only $extensions.mode DTCG file must return { dtcg: true, valid: true }"
+    );
+    assert.deepEqual(
+      hasDesignTokenEvidence(
+        JSON.stringify({
+          $schema: "https://json-schema.org/draft/2020-12/schema",
+          type: "object",
+          properties: { theme: { $type: "string", $ref: "#/$defs/theme" } },
+          $defs: { theme: { type: "string" } },
+        })
+      ),
+      { dtcg: false, valid: false },
+      "R54 #3: JSON Schema with $ref must still be rejected"
+    );
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");
     return 0;

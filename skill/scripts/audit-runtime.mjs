@@ -14,7 +14,7 @@ import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs as nodeParseArgs } from "node:util";
 import { deflateSync, inflateSync } from "node:zlib";
-import { assertWritableOutputFile, isDirectCliEntry } from "./ci-report.mjs";
+import { assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
 
 const require = createRequire(import.meta.url);
 
@@ -635,6 +635,40 @@ export function evaluateLayoutHealth({
   }
 
   return { headerBloat, crushedBadges, clippedTables };
+}
+
+export function computeReducedMotionMaxDuration(cs = {}) {
+  const parseDurList = (val) =>
+    String(val || "0s")
+      .split(",")
+      .map((raw) => {
+        const s = raw.trim().toLowerCase();
+        const n = parseFloat(s) || 0;
+        return s.endsWith("ms") ? n / 1000 : n;
+      });
+  const splitList = (val, fallback) => {
+    const parts = String(val || "")
+      .split(",")
+      .map((x) => x.trim().toLowerCase())
+      .filter(Boolean);
+    return parts.length > 0 ? parts : [fallback];
+  };
+  const transDurs = parseDurList(cs.transitionDuration);
+  const transProps = splitList(cs.transitionProperty, "all");
+  const maxTrans = Math.max(
+    0,
+    ...transProps.map((prop, idx) => (prop === "none" ? 0 : transDurs[idx % transDurs.length] || 0))
+  );
+  const animDurs = parseDurList(cs.animationDuration);
+  const animNames = splitList(cs.animationName, "none");
+  const animStates = splitList(cs.animationPlayState, "running");
+  const maxAnim = Math.max(
+    0,
+    ...animNames.map((name, idx) =>
+      name === "none" || animStates[idx % animStates.length] === "paused" ? 0 : animDurs[idx % animDurs.length] || 0
+    )
+  );
+  return Math.max(maxTrans, maxAnim);
 }
 
 export function expandRouteTargets(targets, routesCsv) {
@@ -4644,6 +4678,51 @@ async function runSelfTest() {
       { width: 48, height: 48 },
       "R44 A3-L6: border-box pseudo-element must enforce Math.max(pw, extraW) when padding+border exceeds width"
     );
+    // Round 55 (#17: Storybook reducedMotion must pair durations/states by transition-property / animation-name list length):
+    assert.equal(
+      computeReducedMotionMaxDuration({
+        transitionProperty: "none, transform",
+        transitionDuration: "0.5s",
+        animationName: "none",
+        animationDuration: "0s",
+        animationPlayState: "running",
+      }),
+      0.5,
+      "R55 #17: transition-property 'none, transform' with single 0.5s must detect 0.5s"
+    );
+    assert.equal(
+      computeReducedMotionMaxDuration({
+        transitionProperty: "transform",
+        transitionDuration: "0.1s, 0.8s",
+        animationName: "none",
+        animationDuration: "0s",
+        animationPlayState: "running",
+      }),
+      0.1,
+      "R55 #17: trailing excess transitionDuration (0.8s) must be ignored when transitionProperty has length 1"
+    );
+    assert.equal(
+      computeReducedMotionMaxDuration({
+        transitionProperty: "none",
+        transitionDuration: "0s",
+        animationName: "none, fadein",
+        animationDuration: "0.6s",
+        animationPlayState: "running",
+      }),
+      0.6,
+      "R55 #17: animation-name 'none, fadein' with single 0.6s must detect 0.6s"
+    );
+    assert.equal(
+      computeReducedMotionMaxDuration({
+        transitionProperty: "none",
+        transitionDuration: "0s",
+        animationName: "spin",
+        animationDuration: "0.1s, 0.8s",
+        animationPlayState: "running",
+      }),
+      0.1,
+      "R55 #17: trailing excess animationDuration (0.8s) must be ignored when animationName has length 1"
+    );
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -5559,14 +5638,17 @@ async function main() {
               if (cs.display === "none") continue;
               const transDurs = parseDurList(cs.transitionDuration);
               const transProps = splitList(cs.transitionProperty, "all");
-              const maxTrans = Math.max(0, ...transDurs.map((d, idx) => (transProps[idx % transProps.length] === "none" ? 0 : d)));
+              const maxTrans = Math.max(
+                0,
+                ...transProps.map((prop, idx) => (prop === "none" ? 0 : transDurs[idx % transDurs.length] || 0))
+              );
               const animDurs = parseDurList(cs.animationDuration);
               const animNames = splitList(cs.animationName, "none");
               const animStates = splitList(cs.animationPlayState, "running");
               const maxAnim = Math.max(
                 0,
-                ...animDurs.map((d, idx) =>
-                  animNames[idx % animNames.length] === "none" || animStates[idx % animStates.length] === "paused" ? 0 : d
+                ...animNames.map((name, idx) =>
+                  name === "none" || animStates[idx % animStates.length] === "paused" ? 0 : animDurs[idx % animDurs.length] || 0
                 )
               );
               const dur = Math.max(maxTrans, maxAnim);
@@ -5808,7 +5890,7 @@ async function main() {
     }
     console.log(report.allPassed ? "AUDIT_RUNTIME_ALL_PASSED" : "AUDIT_RUNTIME_FAILED");
   }
-  process.exit(report.allPassed ? 0 : 1);
+  return exitAfterStdoutFlush(report.allPassed ? 0 : 1);
 }
 
 if (isDirectCliEntry(import.meta.url)) {

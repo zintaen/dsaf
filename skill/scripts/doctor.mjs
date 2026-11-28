@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { probeRuntimeDeps } from "./audit-runtime.mjs";
 import { scanTarget } from "./audit-tokens.mjs";
-import { assertWritableOutputFile, isDirectCliEntry } from "./ci-report.mjs";
+import { assertWritableOutputFile, exitAfterStdoutFlush, isDirectCliEntry } from "./ci-report.mjs";
 import { checkTarget, discoverExternalDsCss, installAgentHook } from "./dsaf-hook.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { checkLatestVersion, compareSemver, readCachedUpdate } from "./update-check.mjs";
@@ -1105,7 +1105,7 @@ async function main() {
     writeFileSync(resolve(values.out), jsonStr, "utf8");
   }
   process.stdout.write(values.json ? jsonStr : renderDoctorText(report));
-  process.exit(report.passed ? 0 : 1);
+  return exitAfterStdoutFlush(report.passed ? 0 : 1);
 }
 
 if (isDirectCliEntry(import.meta.url)) {

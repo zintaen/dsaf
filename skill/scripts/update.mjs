@@ -22,7 +22,7 @@ import { generateGuardrails } from "./generate-guardrails.mjs";
 import { generatePersonas } from "./generate-personas.mjs";
 import { installSkills, resolveTargets } from "./install-skill.mjs";
 import { installMcpConfig, resolveMcpTargets } from "./mcp-server.mjs";
-import { assertPathWithinRoot } from "./ci-report.mjs";
+import { assertPathWithinRoot, exitAfterStdoutFlush } from "./ci-report.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 import { checkLatestVersion, compareSemver, parseSemver } from "./update-check.mjs";
 
@@ -202,7 +202,7 @@ function splitYamlCodeAndComment(line) {
       if (ch === '"') quote = null;
       continue;
     }
-    if (ch === "'" || ch === '"') {
+    if ((ch === "'" || ch === '"') && (i === 0 || /[\s:\-[{,]/.test(line[i - 1]))) {
       quote = ch;
     } else if (ch === "#" && (i === 0 || /[ \t]/.test(line[i - 1]))) {
       return { code: line.slice(0, i), comment: line.slice(i) };
@@ -1147,6 +1147,25 @@ async function runSelfTest() {
       "R43 A1-M2: project-scope skill must stay untouched when user-scope preflight fails"
     );
 
+    // Round 55 (#15): unquoted YAML plain-scalar apostrophes must not swallow inline # comments
+    const r55WfRepo = join(scratch, "r55-wf");
+    mkdirSync(join(r55WfRepo, ".github/workflows"), { recursive: true });
+    const r55WfPath = join(r55WfRepo, ".github/workflows/ci.yml");
+    const r55WfOrig = [
+      "jobs:",
+      "  ui:",
+      "    steps:",
+      "      - name: Check user's UI # previously zintaen/dsaf@v0.9.1",
+      "        uses: zintaen/dsaf@v0 # keep floating",
+      "      - name: 'literal # not a comment' # previously zintaen/dsaf@v0.9.0",
+      "",
+    ].join("\n");
+    writeFileSync(r55WfPath, r55WfOrig);
+    const r55Check = await inspectProjectUpdates(r55WfRepo, { offline: true, home: fakeHome });
+    assert.equal(r55Check.outdatedCount, 0, "R55 #15: apostrophe in unquoted scalar must not expose comment pin as outdated");
+    await runUpdate(r55WfRepo, { offline: true, dryRun: false, home: fakeHome });
+    assert.equal(readFileSync(r55WfPath, "utf8"), r55WfOrig, "R55 #15: comments after apostrophe or after quoted scalar must remain untouched");
+
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");
     return 0;
   } finally {
@@ -1222,9 +1241,10 @@ if (isEntry) {
     }
 
     if (values["fail-if-outdated"] && res.outdatedCount > 0) {
-      process.exit(1);
+      exitAfterStdoutFlush(1);
+    } else {
+      exitAfterStdoutFlush(0);
     }
-    process.exit(0);
   } catch (err) {
     console.error("ERROR:", err instanceof Error ? err.message : String(err));
     process.exit(2);

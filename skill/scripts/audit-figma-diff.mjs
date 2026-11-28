@@ -293,6 +293,32 @@ function okColorFuncToHex(s) {
   return `#${toHex(r)}${toHex(g)}${toHex(bCh)}`;
 }
 
+function isBorderTokenObj(v) {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  if (
+    !Object.prototype.hasOwnProperty.call(v, "color") ||
+    !Object.prototype.hasOwnProperty.call(v, "width") ||
+    !Object.prototype.hasOwnProperty.call(v, "style") ||
+    typeof v.style !== "string"
+  ) {
+    return false;
+  }
+  const allowed = new Set(["color", "width", "style", "type", "description", "extensions"]);
+  return Object.keys(v).every((k) => k.startsWith("$") || allowed.has(k));
+}
+
+function isTransitionTokenObj(v) {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+  if (
+    !Object.prototype.hasOwnProperty.call(v, "duration") ||
+    !Object.prototype.hasOwnProperty.call(v, "timingFunction")
+  ) {
+    return false;
+  }
+  const allowed = new Set(["duration", "delay", "timingFunction", "type", "description", "extensions"]);
+  return Object.keys(v).every((k) => k.startsWith("$") || allowed.has(k));
+}
+
 function isShadowTokenObj(v) {
   return Boolean(
     v &&
@@ -496,7 +522,7 @@ function normalizeValue(val, mode = null) {
         }
         return formatted;
       }
-      const nums = val.components.slice(0, 3).map((c) => (c === "none" ? 0 : c));
+      const nums = val.components.slice(0, 3).map((c) => (typeof c === "string" && /^none$/i.test(c.trim()) ? 0 : c));
       if (!nums.every((n) => typeof n === "number" && Number.isFinite(n))) {
         return `${cs}(${val.components.join(", ")})`;
       }
@@ -504,7 +530,12 @@ function normalizeValue(val, mode = null) {
       const scale = isLegacy255 ? 1 : 255;
       const toChan = (n) => Math.max(0, Math.min(255, Math.round(n * scale)));
       const [r, g, b] = [toChan(nums[0]), toChan(nums[1]), toChan(nums[2])];
-      const alpha = typeof val.alpha === "number" && Number.isFinite(val.alpha) ? Math.max(0, Math.min(1, val.alpha)) : 1;
+      const alpha =
+        typeof val.alpha === "string" && /^none$/i.test(val.alpha.trim())
+          ? 0
+          : typeof val.alpha === "number" && Number.isFinite(val.alpha)
+          ? Math.max(0, Math.min(1, val.alpha))
+          : 1;
       const roundedAlpha = Number(alpha.toFixed(4));
       if (Math.abs(roundedAlpha - 1) > 1e-6) {
         return normalizeCssNumberString(`rgba(${r}, ${g}, ${b}, ${roundedAlpha})`);
@@ -527,6 +558,23 @@ function normalizeValue(val, mode = null) {
       }
       parts.push(normalizeValue(val.color, mode) ?? "#000000");
       return normalizeShadowString(normalizeCssNumberString(parts.filter(Boolean).join(" ")), mode);
+    }
+    if (isBorderTokenObj(val)) {
+      const w = normalizeValue(val.width, mode) ?? "0px";
+      const st = String(val.style || "").trim().toLowerCase();
+      const col = normalizeValue(val.color, mode) ?? "#000000";
+      return normalizeCssNumberString(`${w} ${st} ${col}`);
+    }
+    if (isTransitionTokenObj(val)) {
+      const dur = normalizeValue(val.duration, mode) ?? "0ms";
+      const tf = normalizeValue(val.timingFunction, mode) ?? "ease";
+      const rawDelay = val.delay != null ? normalizeValue(val.delay, mode) : null;
+      const delayMs = rawDelay !== null ? parseDurationMs(rawDelay) : 0;
+      const parts = [dur, tf];
+      if (rawDelay !== null && (delayMs === null || Math.abs(delayMs) > 1e-6)) {
+        parts.push(rawDelay);
+      }
+      return normalizeCssNumberString(parts.filter(Boolean).join(" "));
     }
     const sorted = {};
     for (const k of Object.keys(val).sort()) {
@@ -724,8 +772,109 @@ function isW3cColorObj(obj) {
   );
 }
 
+const BORDER_STYLE_KWS = new Set(["none", "hidden", "dotted", "dashed", "solid", "double", "groove", "ridge", "inset", "outset"]);
+function parseBorderShorthand(str, mode = null) {
+  if (typeof str !== "string") return null;
+  const parts = splitShadowTokens(str.trim()).filter(Boolean);
+  if (parts.length < 2 || parts.length > 3) return null;
+  let width = null;
+  let style = null;
+  let color = null;
+  for (const tok of parts) {
+    const low = tok.trim().toLowerCase();
+    if (BORDER_STYLE_KWS.has(low)) {
+      if (style !== null) return null;
+      style = low;
+    } else if (parseLengthPx(tok) !== null || /^(?:thin|medium|thick)$/i.test(low)) {
+      if (width !== null) return null;
+      width = low === "thin" ? "1px" : low === "medium" ? "3px" : low === "thick" ? "5px" : normalizeValue(tok, mode);
+    } else if (isRecognizedShadowColorToken(tok)) {
+      if (color !== null) return null;
+      color = normalizeValue(tok, mode);
+    } else {
+      return null;
+    }
+  }
+  if (style === null || (width === null && color === null)) return null;
+  return { width: width ?? "3px", style, color };
+}
+
+function bordersClose(a, b, mode = null) {
+  if (!a || !b || a.style !== b.style) return false;
+  const pxA = parseLengthPx(a.width);
+  const pxB = parseLengthPx(b.width);
+  if (pxA === null || pxB === null || Math.abs(pxA - pxB) > 0.05) return false;
+  if (a.color === null || b.color === null) return a.color === b.color;
+  return a.color === b.color || rgbaColorsClose(a.color, b.color) || valuesMatch(a.color, b.color, mode);
+}
+
+const TRANSITION_TIMING_KWS = new Set(["ease", "ease-in", "ease-out", "ease-in-out", "linear", "step-start", "step-end"]);
+function parseCubicBezierVals(tfStr) {
+  const m = /^cubic-bezier\(\s*([^)]+)\s*\)$/i.exec(String(tfStr || "").trim());
+  if (!m) return null;
+  const nums = splitTopLevelCommas(m[1]).map((x) => Number(x.trim()));
+  return nums.length === 4 && nums.every((n) => Number.isFinite(n)) ? nums : null;
+}
+
+function parseTransitionShorthand(str) {
+  if (typeof str !== "string" || !str.trim() || splitTopLevelCommas(str).length !== 1) return null;
+  const parts = splitShadowTokens(str.trim()).filter(Boolean);
+  if (parts.length < 1 || parts.length > 4) return null;
+  let durationMs = null;
+  let delayMs = null;
+  let timing = null;
+  let prop = null;
+  for (const rawTok of parts) {
+    const tok = normalizeCssNumberString(rawTok);
+    const dur = parseDurationMs(tok);
+    if (dur !== null) {
+      if (durationMs === null) durationMs = dur;
+      else if (delayMs === null) delayMs = dur;
+      else return null;
+      continue;
+    }
+    const low = tok.toLowerCase();
+    if (TRANSITION_TIMING_KWS.has(low) || /^(?:cubic-bezier|steps|linear)\s*\(/i.test(low)) {
+      if (timing !== null) return null;
+      timing = low;
+      continue;
+    }
+    if (/^[a-z_-][a-z0-9_-]*$/i.test(low) && prop === null) {
+      prop = low;
+      continue;
+    }
+    return null;
+  }
+  if (durationMs === null && timing === null) return null;
+  return {
+    durationMs: durationMs ?? 0,
+    delayMs: delayMs ?? 0,
+    timing: timing ?? "ease",
+    prop,
+  };
+}
+
+function transitionsClose(a, b) {
+  if (!a || !b) return false;
+  const normPropA = a.prop && a.prop !== "all" ? a.prop : "all";
+  const normPropB = b.prop && b.prop !== "all" ? b.prop : "all";
+  if (normPropA !== normPropB) return false;
+  if (Math.abs(a.durationMs - b.durationMs) > 0.1) return false;
+  if (Math.abs(a.delayMs - b.delayMs) > 0.1) return false;
+  if (a.timing === b.timing) return true;
+  const cbA = parseCubicBezierVals(a.timing);
+  const cbB = parseCubicBezierVals(b.timing);
+  return Boolean(cbA && cbB && cbA.every((v, idx) => Math.abs(v - cbB[idx]) <= 1e-4));
+}
+
 function isW3cStructuredValueObj(obj) {
-  return isW3cDimensionObj(obj) || isW3cColorObj(obj) || isShadowTokenObj(obj);
+  return (
+    isW3cDimensionObj(obj) ||
+    isW3cColorObj(obj) ||
+    isShadowTokenObj(obj) ||
+    isBorderTokenObj(obj) ||
+    isTransitionTokenObj(obj)
+  );
 }
 
 function extractComparableCompositeObj(raw, norm) {
@@ -783,6 +932,14 @@ export function valuesMatch(fVal, dVal, mode = null) {
     const snA = normalizeShadowString(normA, mode);
     const snB = normalizeShadowString(normB, mode);
     if (snA === snB || shadowsClose(snA, snB)) return true;
+  }
+  if (typeof normA === "string" && typeof normB === "string") {
+    const bA = parseBorderShorthand(normA, mode);
+    const bB = parseBorderShorthand(normB, mode);
+    if (bA && bB && bordersClose(bA, bB, mode)) return true;
+    const tA = parseTransitionShorthand(normA);
+    const tB = parseTransitionShorthand(normB);
+    if (tA && tB && transitionsClose(tA, tB)) return true;
   }
   const msA = parseDurationMs(normA);
   const msB = parseDurationMs(normB);
@@ -1113,8 +1270,13 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
       const nameM = /^--([a-zA-Z0-9_-]+)$/.exec(namePart);
       let resolved = null;
       if (nameM) {
-        const vLower = nameM[1].toLowerCase();
-        resolved = resolveOne(normalizeKey(vLower.replaceAll("-", ".")), nextStack) ?? resolveOne(normalizeKey(vLower), nextStack);
+        const rawName = nameM[1];
+        const vLower = rawName.toLowerCase();
+        resolved =
+          resolveOne(normalizeKey(rawName.replaceAll("-", ".")), nextStack) ??
+          resolveOne(normalizeKey(rawName), nextStack) ??
+          resolveOne(normalizeKey(vLower.replaceAll("-", ".")), nextStack) ??
+          resolveOne(normalizeKey(vLower), nextStack);
       }
       if (resolved === null && fbPart !== null) {
         resolved = resolveCssVarsInComposite(fbPart, nextStack);
@@ -1568,7 +1730,7 @@ function extractSplitCssText(cssText) {
       let nextKind = "scoped";
       if (isRootTokenSelectorHeader(hdr, parentIsRoot)) nextKind = "root";
       else if (/^@(?:media|supports|layer|container|document|scope)\b/i.test(hdr)) nextKind = "container";
-      else if (darkDepth !== null && depth === darkDepth && isDarkSel && isRootDarkSelectorHeader(hdr, parentIsRoot) && !scopeStack.includes("scoped")) nextKind = "root";
+      else if (darkDepth !== null && isDarkSel && isRootDarkSelectorHeader(hdr, parentIsRoot) && !scopeStack.includes("scoped")) nextKind = "root";
       scopeStack.push(nextKind);
       if (skipDepth === null) targetBuf().push(" { ");
     } else if (ch === "}") {
@@ -1974,14 +2136,37 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
       throw new Error(`Invalid tokens JSON '${abs}': must be a JSON object.`);
     }
     if (json.schema && String(json.schema).startsWith("dsaf-tokens/")) {
-      if (json.target && existsSync(json.target) && statSync(json.target).isDirectory()) {
+      let targetStat = null;
+      if (json.target && existsSync(json.target)) {
+        try {
+          targetStat = statSync(json.target);
+        } catch {
+          targetStat = null;
+        }
+      }
+      if (targetStat?.isDirectory()) {
         scanDir(json.target);
+      } else if (targetStat?.isFile() && !canonExcludes.has(canonFsPath(json.target))) {
+        const tLow = String(json.target).toLowerCase();
+        if (tLow.endsWith(".json")) {
+          try {
+            const parsedTarget = JSON.parse(readFileSync(json.target, "utf8"));
+            if (!(typeof parsedTarget?.schema === "string" && parsedTarget.schema.startsWith("dsaf-"))) {
+              queueTokenJson(parsedTarget, basename(json.target), json.target);
+            }
+          } catch {}
+        } else if (tLow.endsWith(".css") || tLow.endsWith(".scss")) {
+          try {
+            cssTexts.push(readFileSync(json.target, "utf8"));
+          } catch {}
+        }
       }
       if (Array.isArray(json.dtcgFiles)) {
-        const manifestBase =
-          json.target && existsSync(json.target) && statSync(json.target).isDirectory()
-            ? json.target
-            : dirname(abs);
+        const manifestBase = targetStat?.isDirectory()
+          ? json.target
+          : targetStat?.isFile()
+          ? dirname(json.target)
+          : dirname(abs);
         let manifestBaseReal = null;
         try {
           manifestBaseReal = realpathSync(manifestBase);
@@ -2013,11 +2198,124 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
     cssTexts.push(readFileSync(abs, "utf8"));
   }
 
-  // Pass 1: merge all token JSON trees before resolving cross-file $extends, then flatten & track mode-local aliases
+  // Pass 1: collect mode-local paths before cross-file $extends so mode-local refs stay bound to source mode
   if (rawJsonEntries.length > 0) {
+    const modeLocalRawKeys = { light: new Set(), dark: new Set() };
+    const modeExtendsRawGroups = { light: new Set(), dark: new Set() };
+    const collectRawPaths = (node, segs, fm) => {
+      if (!node || typeof node !== "object" || Array.isArray(node)) return;
+      const pKey = normalizeKey(segs.join("."));
+      const cpKey = canonKey(pKey);
+      if (fm && cpKey && !/^(light|dark)(?:\.|$)/i.test(cpKey)) {
+        if (typeof node.$extends === "string") modeExtendsRawGroups[fm].add(cpKey);
+        modeLocalRawKeys[fm].add(cpKey);
+      }
+      if (pKey && isRawTokenLeaf(node)) return;
+      for (const [k, v] of Object.entries(node)) {
+        if (k === "$root" && v && typeof v === "object" && !Array.isArray(v)) {
+          collectRawPaths(v, segs, fm);
+          continue;
+        }
+        if (k.startsWith("$")) continue;
+        if ((k === "type" || k === "description") && (v == null || typeof v !== "object")) continue;
+        if (v && typeof v === "object" && !Array.isArray(v)) collectRawPaths(v, [...segs, k], fm);
+      }
+    };
+    for (const { parsed, fileMode } of rawJsonEntries) {
+      if (fileMode) collectRawPaths(parsed, [], fileMode);
+    }
+    const isFmLocal = (candRaw, fm) => {
+      const ck = canonKey(normalizeKey(String(candRaw || "").replace(/\.\$root$/i, "")));
+      if (!ck || /^(light|dark)(?:\.|$)/i.test(ck)) return false;
+      if (modeLocalRawKeys[fm].has(ck)) return true;
+      const parts = ck.split(".");
+      for (let pi = parts.length - 1; pi >= 1; pi--) {
+        if (modeExtendsRawGroups[fm].has(parts.slice(0, pi).join("."))) return true;
+      }
+      return false;
+    };
+    const rewriteModePtr = (ref, fm) => {
+      if (typeof ref !== "string" || !ref.startsWith("#/")) return ref;
+      const segs = ref.slice(2).split("/").filter(Boolean).map((p) => p.replaceAll("~1", "/").replaceAll("~0", "~"));
+      for (let i = segs.length; i > 0; i--) {
+        if (i < segs.length && segs[i] !== "$value") continue;
+        const cand = segs.slice(0, i).filter((seg) => seg !== "$root").join(".");
+        if (isFmLocal(cand, fm)) return `#/${fm}/${ref.slice(2)}`;
+      }
+      return ref;
+    };
+    const rewriteModeVal = (val, fm) => {
+      if (typeof val === "string") {
+        const m = val.trim().match(/^\{([^}]+)\}$/);
+        if (m) {
+          const inner = m[1].trim();
+          return isFmLocal(inner, fm) ? `{${fm}.${inner}}` : val;
+        }
+        if (/\{([^{}\s:;,"'()]+)\}/.test(val)) {
+          return val.replace(/\{([^{}\s:;,"'()]+)\}/g, (full, rawInner) => {
+            const inner = rawInner.trim();
+            return isFmLocal(inner, fm) ? `{${fm}.${inner}}` : full;
+          });
+        }
+        return val;
+      }
+      if (Array.isArray(val)) return val.map((x) => rewriteModeVal(x, fm));
+      if (val && typeof val === "object") {
+        const outObj = {};
+        for (const [ok, ov] of Object.entries(val)) {
+          outObj[ok] = ok === "$ref" ? rewriteModePtr(ov, fm) : rewriteModeVal(ov, fm);
+        }
+        return outObj;
+      }
+      return val;
+    };
+    const qualifyParsedForFileMode = (node, fm, pathSegs = []) => {
+      if (!node || typeof node !== "object") return node;
+      if (Array.isArray(node)) return node.map((x) => qualifyParsedForFileMode(x, fm, pathSegs));
+      const curCanon = canonKey(normalizeKey(pathSegs.join(".")));
+      const isSelfOrAncestorCanon = (candRaw) => {
+        const ck = canonKey(normalizeKey(String(candRaw || "").replace(/\.\$root$/i, "")));
+        return Boolean(curCanon && ck) && (ck === curCanon || curCanon.startsWith(`${ck}.`));
+      };
+      const rewriteExtendsModeRef = (v) => {
+        const trimmed = v.trim();
+        if (trimmed.startsWith("#/")) {
+          const segs = trimmed
+            .slice(2)
+            .split("/")
+            .filter(Boolean)
+            .map((p) => p.replaceAll("~1", "/").replaceAll("~0", "~"));
+          if (segs.length > 0 && segs[segs.length - 1] === "$value") segs.pop();
+          const cand = segs.filter((seg) => seg !== "$root").join(".");
+          return isSelfOrAncestorCanon(cand) ? v : rewriteModePtr(trimmed, fm);
+        }
+        const m = trimmed.match(/^\{([^}]+)\}$/);
+        if (m && isSelfOrAncestorCanon(m[1].trim())) {
+          return v;
+        }
+        return rewriteModeVal(v, fm);
+      };
+      const copy = {};
+      for (const [k, v] of Object.entries(node)) {
+        if (k === "$ref" && typeof v === "string") {
+          copy[k] = rewriteModePtr(v, fm);
+        } else if (k === "$extends" && typeof v === "string") {
+          copy[k] = rewriteExtendsModeRef(v);
+        } else if (k === "$value" || k === "value") {
+          copy[k] = rewriteModeVal(v, fm);
+        } else if (k === "$extensions" || k === "extensions") {
+          copy[k] = structuredClone(v);
+        } else {
+          const nextSegs = k === "$root" ? pathSegs : [...pathSegs, k];
+          copy[k] = v && typeof v === "object" ? qualifyParsedForFileMode(v, fm, nextSegs) : v;
+        }
+      }
+      return copy;
+    };
     const combinedRawTree = {};
     for (const { parsed, fileMode } of rawJsonEntries) {
-      const rootForMerge = fileMode ? { [fileMode]: parsed } : parsed;
+      const qualified = fileMode ? qualifyParsedForFileMode(parsed, fileMode) : parsed;
+      const rootForMerge = fileMode ? { [fileMode]: qualified } : qualified;
       mergeRawTokenTrees(combinedRawTree, rootForMerge);
     }
     const expandedTree = resolveDtcgExtends(combinedRawTree);
@@ -2939,6 +3237,14 @@ export function renderMarkdown(res) {
   const s = res.summary;
   const isDefinedToShipped = String(res.triangulationStatus || "").includes("Defined <-> Shipped");
   const isTwoVertexFigma = String(res.triangulationStatus || "").startsWith("2-vertex") && !isDefinedToShipped;
+  const mdCodeSpan = (raw, inTable = false) => {
+    let text = String(raw ?? "").replace(/\r?\n+/g, " ");
+    if (inTable) text = text.replace(/\|/g, "\\|");
+    const runs = text.match(/`+/g);
+    const fence = "`".repeat(runs ? Math.max(...runs.map((r) => r.length)) + 1 : 1);
+    const pad = text.startsWith("`") || text.endsWith("`") || (text.startsWith(" ") && text.endsWith(" ") && text.trim().length > 0);
+    return pad ? `${fence} ${text} ${fence}` : `${fence}${text}${fence}`;
+  };
   const lines = [
     isDefinedToShipped
       ? "# DSAF 2-Vertex Token Triangulation Report (`Defined` <-> `Shipped`)"
@@ -2948,8 +3254,8 @@ export function renderMarkdown(res) {
     "",
     `- **Status:** ${res.triangulationStatus}`,
     isDefinedToShipped
-      ? `- **Shipped Coverage:** ${s.triangulationCoveragePct == null ? "N/A" : `${s.triangulationCoveragePct}%`} (${s.matchedCount}/${s.definedVariablesSampled} defined tokens matched in shipped DOM)${s.detectedPrefix ? ` | Prefix: \`--${s.detectedPrefix}-*\`` : ""}`
-      : `- **Triangulation Coverage:** ${s.triangulationCoveragePct == null ? "N/A" : `${s.triangulationCoveragePct}%`} (${s.matchedCount}/${s.figmaVariables} exact/equivalent matches)${s.detectedPrefix ? ` | Prefix: \`--${s.detectedPrefix}-*\`` : ""}`,
+      ? `- **Shipped Coverage:** ${s.triangulationCoveragePct == null ? "N/A" : `${s.triangulationCoveragePct}%`} (${s.matchedCount}/${s.definedVariablesSampled} defined tokens matched in shipped DOM)${s.detectedPrefix ? ` | Prefix: ${mdCodeSpan(`--${s.detectedPrefix}-*`)}` : ""}`
+      : `- **Triangulation Coverage:** ${s.triangulationCoveragePct == null ? "N/A" : `${s.triangulationCoveragePct}%`} (${s.matchedCount}/${s.figmaVariables} exact/equivalent matches)${s.detectedPrefix ? ` | Prefix: ${mdCodeSpan(`--${s.detectedPrefix}-*`)}` : ""}`,
     isDefinedToShipped
       ? `- **Value Drift:** ${s.valueDriftCount} | **Defined-Not-Shipped:** ${s.definedNotShippedCount ?? 0} | **Shipped-Only:** ${s.codeOnlyCount}`
       : `- **Value Drift:** ${s.valueDriftCount} | **Design-Only:** ${s.designOnlyCount} | **Code-Only:** ${s.codeOnlyCount}`,
@@ -2957,12 +3263,14 @@ export function renderMarkdown(res) {
   ];
   if (res.valueDrift.length > 0 && !isDefinedToShipped) {
     lines.push("## Value Drift (`Designed` vs `Defined`)", "", "| Token | Figma (`Designed`) | Code (`Defined`) |", "|---|---|---|");
-    for (const d of res.valueDrift.slice(0, 40)) lines.push(`| \`${d.key}\` | \`${d.figmaValue}\` | \`${d.definedValue}\` |`);
+    for (const d of res.valueDrift.slice(0, 40)) {
+      lines.push(`| ${mdCodeSpan(d.key, true)} | ${mdCodeSpan(d.figmaValue, true)} | ${mdCodeSpan(d.definedValue, true)} |`);
+    }
     lines.push("");
   }
   if (res.designOnlyTokens.length > 0) {
     lines.push("## Design-Only Tokens (Missing in Code)", "");
-    for (const t of res.designOnlyTokens.slice(0, 20)) lines.push(`- \`${t.key}\`: \`${t.figmaValue}\``);
+    for (const t of res.designOnlyTokens.slice(0, 20)) lines.push(`- ${mdCodeSpan(t.key)}: ${mdCodeSpan(t.figmaValue)}`);
     lines.push("");
   }
   if (res.shippedSummary?.shippedVarsSampled > 0) {
@@ -2975,12 +3283,14 @@ export function renderMarkdown(res) {
     );
     if (sh.shippedDrift.length > 0) {
       lines.push("| Token | CSS Var | Defined | Shipped |", "|---|---|---|---|");
-      for (const d of sh.shippedDrift.slice(0, 30)) lines.push(`| \`${d.key}\` | \`${d.cssVar}\` | \`${d.definedValue}\` | \`${d.shippedValue}\` |`);
+      for (const d of sh.shippedDrift.slice(0, 30)) {
+        lines.push(`| ${mdCodeSpan(d.key, true)} | ${mdCodeSpan(d.cssVar, true)} | ${mdCodeSpan(d.definedValue, true)} | ${mdCodeSpan(d.shippedValue, true)} |`);
+      }
       lines.push("");
     }
   }
   if (res.codeConnect) {
-    const previewList = res.codeConnect.mappedComponents.slice(0, 25).join(", ");
+    const previewList = res.codeConnect.mappedComponents.slice(0, 25).map((n) => String(n).replace(/\r?\n+/g, " ")).join(", ");
     const extra = res.codeConnect.mappedComponentsCount > 25 ? `, ... (+${res.codeConnect.mappedComponentsCount - 25} more)` : "";
     lines.push(
       "## Code Connect Coverage",
@@ -4594,6 +4904,119 @@ function runSelfTest() {
     assert.equal(valuesMatch("color(xyz 1 0 0)", "color(xyz-d65 1 0 0)"), true, "R50 A2-M2: color(xyz ...) must canonicalize to xyz-d65");
     assert.equal(valuesMatch({ colorSpace: "xyz", components: [1, 0, 0] }, "color(xyz-d65 1 0 0)"), true);
     assert.equal(valuesMatch({ colorSpace: "xyz", components: [1, "none", 0] }, "color(xyz-d65 1 0 0)"), true);
+
+    // Round 51 (R51-A2-M3 DTCG srgb alpha:"none" + R51-A2-L1 renderMarkdown escaping):
+    assert.equal(valuesMatch({ colorSpace: "srgb", components: [1, 0, 0], alpha: "none" }, "#ff0000", "color"), false, "R51 A2-M3: srgb alpha:'none' must not match opaque #ff0000");
+    assert.equal(valuesMatch({ colorSpace: "srgb", components: [1, 0, 0], alpha: "none" }, "color(srgb 1 0 0 / none)", "color"), true, "R51 A2-M3: srgb alpha:'none' must match color(srgb 1 0 0 / none)");
+    const r51Md = renderMarkdown({
+      triangulationStatus: "2-vertex",
+      summary: { triangulationCoveragePct: 0, matchedCount: 0, figmaVariables: 1, valueDriftCount: 1, designOnlyCount: 0, codeOnlyCount: 0 },
+      valueDrift: [{ key: "font|stack", figmaValue: "Inter | Sans\nBold", definedValue: "Arial` | Mono" }],
+      designOnlyTokens: [],
+    });
+    const r51DriftRow = r51Md.split("\n").find((l) => l.includes("font\\|stack"));
+    assert.ok(r51DriftRow, "R51 A2-L1: Markdown table row must stay on one line with escaped pipe");
+    assert.match(r51DriftRow, /`Inter \\\| Sans Bold`/);
+    assert.match(r51DriftRow, /``Arial` \\\| Mono``/);
+
+    // Round 52 (R52-A2-M5 nested dark root inside @media(prefers-color-scheme:dark) + R52-A2-L1 neutral display-p3 gray rounding):
+    const r52MediaCss = join(scratch, "r52-media-dark.css");
+    writeFileSync(
+      r52MediaCss,
+      [
+        ":root { --bg: #ffffff; --fg: #111827; --accent: #0284c7; }",
+        "@media (prefers-color-scheme: dark) {",
+        "  :root:not(.light) { --bg: #0f172a; }",
+        "  .dark { --fg: #f8fafc; }",
+        "  :root { &:not(.light) { --accent: #38bdf8; } }",
+        "  .card.dark { --bg: #999999; }",
+        "}",
+      ].join("\n") + "\n"
+    );
+    const r52MediaRaw = readFileSync(r52MediaCss, "utf8");
+    const r52Split = extractSplitCssText(r52MediaRaw);
+    assert.match(r52Split.darkRootCss, /--bg:\s*#0f172a/, "R52 A2-M5: nested :root:not(.light) inside @media dark must map to darkRootCss");
+    assert.match(r52Split.darkRootCss, /--fg:\s*#f8fafc/, "R52 A2-M5: nested .dark inside @media dark must map to darkRootCss");
+    assert.match(r52Split.darkRootCss, /--accent:\s*#38bdf8/, "R52 A2-M5: :root { &:not(.light) } inside @media dark must map to darkRootCss");
+    assert.match(r52Split.darkScopedCss, /--bg:\s*#999999/, "R52 A2-M5: .card.dark inside @media dark must stay in darkScopedCss");
+    const r52DarkToks = loadDefinedTokens(r52MediaCss).__darkCssTokens;
+    assert.equal(r52DarkToks?.get("bg"), "#0f172a", "R52 A2-M5: darkRootCss --bg must win over darkScopedCss .card.dark");
+    assert.equal(r52DarkToks?.get("fg"), "#f8fafc");
+    assert.equal(r52DarkToks?.get("accent"), "#38bdf8");
+    assert.equal(valuesMatch("color(display-p3 0.5 0.5 0.5)", "#808080"), true, "R52 A2-L1: neutral display-p3 0.5 gray must normalize to #808080");
+    assert.equal(valuesMatch("color(display-p3 0.3 0.3 0.3)", "#4d4d4d"), true, "R52 A2-L1: neutral display-p3 0.3 gray must normalize to #4d4d4d");
+    assert.equal(valuesMatch("color(display-p3 0.9 0.9 0.9)", "#e6e6e6"), true, "R52 A2-L1: neutral display-p3 0.9 gray must normalize to #e6e6e6");
+
+    // Round 54 (#3, #6, #7, #13):
+    const r54CrossMode = join(scratch, "r54-cross-mode");
+    mkdirSync(r54CrossMode, { recursive: true });
+    writeFileSync(
+      join(r54CrossMode, "light.tokens.json"),
+      JSON.stringify({ card: { bg: { $type: "color", $value: "#ffffff" }, fg: { $type: "color", $value: "{card.bg}" } } })
+    );
+    writeFileSync(
+      join(r54CrossMode, "dark.tokens.json"),
+      JSON.stringify({ card: { bg: { $type: "color", $value: "#111111" } }, darkPanel: { $extends: "{light.card}" } })
+    );
+    writeFileSync(join(r54CrossMode, "tokens.json"), JSON.stringify({ neutralPanel: { $extends: "{light.card}" } }));
+    const r54CrossDef = loadDefinedTokens(r54CrossMode);
+    assert.equal(r54CrossDef.get("neutral.panel.fg"), "#ffffff", "R54 #6: neutral $extends from light must resolve light card.bg");
+    assert.equal(r54CrossDef.get("dark.dark.panel.fg"), "#ffffff", "R54 #6: dark $extends from light must preserve light card.bg");
+
+    const r54ManTokDir = join(scratch, "r54-single-manifest/tokens");
+    const r54ManRepDir = join(scratch, "r54-single-manifest/reports");
+    mkdirSync(r54ManTokDir, { recursive: true });
+    mkdirSync(r54ManRepDir, { recursive: true });
+    const r54TokFile = join(r54ManTokDir, "design.tokens.json");
+    writeFileSync(r54TokFile, JSON.stringify({ brand: { primary: { $type: "color", $value: "#1d4ed8" } } }));
+    const r54Manifest = join(r54ManRepDir, "tokens-report.json");
+    writeFileSync(
+      r54Manifest,
+      JSON.stringify({
+        schema: "dsaf-tokens/2",
+        target: r54TokFile,
+        dtcgFiles: [{ file: r54TokFile }],
+      })
+    );
+    const r54ManDef = loadDefinedTokens(r54Manifest);
+    assert.equal(r54ManDef.get("brand.primary"), "#1d4ed8", "R54 #7: single-file dsaf-tokens/2 manifest in separate dir must load tokens");
+
+    const r54CamelCss = join(scratch, "r54-camel.css");
+    writeFileSync(
+      r54CamelCss,
+      ":root { --brandPrimary: #1d4ed8; --tint: color-mix(in srgb, var(--brandPrimary) 50%, #ffffff); }\n"
+    );
+    const r54CamelDef = loadDefinedTokens(r54CamelCss);
+    assert.ok(valuesMatch(r54CamelDef.get("tint"), "color-mix(in srgb, #1d4ed8 50%, #ffffff)"), "R54 #13: camelCase var(--brandPrimary) must resolve inside color-mix");
+
+    // Round 55 (#5 mode group $extends neutral same-name group + #16 W3C border & transition composites):
+    const r55ExtModeDir = join(scratch, "r55-ext-mode");
+    mkdirSync(r55ExtModeDir, { recursive: true });
+    writeFileSync(
+      join(r55ExtModeDir, "base.tokens.json"),
+      JSON.stringify({ card: { bg: { $type: "color", $value: "#ffffff" }, fg: { $type: "color", $value: "#111111" } } })
+    );
+    writeFileSync(
+      join(r55ExtModeDir, "dark.tokens.json"),
+      JSON.stringify({ card: { $extends: "{card}", fg: { $type: "color", $value: "#eeeeee" } } })
+    );
+    const r55ExtDef = loadDefinedTokens(r55ExtModeDir);
+    assert.equal(r55ExtDef.get("dark.card.bg"), "#ffffff", "R55 #5: dark.card extending neutral {card} must inherit card.bg without circular_extends");
+    assert.equal(r55ExtDef.get("dark.card.fg"), "#eeeeee", "R55 #5: dark.card local fg override preserved");
+
+    const r55BorderObj = { color: { colorSpace: "srgb", components: [1, 0, 0] }, width: { value: 1, unit: "px" }, style: "solid" };
+    assert.equal(valuesMatch(r55BorderObj, "1px solid #ff0000"), true, "R55 #16: W3C border composite must match CSS shorthand");
+    assert.equal(valuesMatch(r55BorderObj, "solid 1px rgb(255, 0, 0)"), true, "R55 #16: reordered CSS border shorthand must match");
+    assert.equal(valuesMatch(r55BorderObj, "2px solid #ff0000"), false, "R55 #16: mismatched border width must fail");
+    assert.equal(valuesMatch(r55BorderObj, "1px dashed #ff0000"), false, "R55 #16: mismatched border style must fail");
+    assert.equal(valuesMatch(r55BorderObj, "1px solid #00ff00"), false, "R55 #16: mismatched border color must fail");
+
+    const r55TransObj = { duration: { value: 200, unit: "ms" }, delay: { value: 0, unit: "ms" }, timingFunction: [0.4, 0, 0.2, 1] };
+    assert.equal(valuesMatch(r55TransObj, "200ms cubic-bezier(0.4, 0, 0.2, 1)"), true, "R55 #16: W3C transition composite must match CSS shorthand");
+    assert.equal(valuesMatch(r55TransObj, "0.2s cubic-bezier(.40, 0, .20, 1) 0ms"), true, "R55 #16: 0.2s + 0ms delay shorthand must match");
+    assert.equal(valuesMatch(r55TransObj, "300ms cubic-bezier(0.4, 0, 0.2, 1)"), false, "R55 #16: mismatched transition duration must fail");
+    assert.equal(valuesMatch(r55TransObj, "200ms cubic-bezier(0.4, 0, 0.2, 1) 50ms"), false, "R55 #16: non-zero delay mismatch must fail");
+    assert.equal(valuesMatch(r55TransObj, "200ms ease"), false, "R55 #16: mismatched timing function must fail");
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");
     return 0;

@@ -17,7 +17,7 @@ import { parseArgs } from "node:util";
 import { scanTarget } from "./audit-tokens.mjs";
 import { compareVertices, renderMarkdown as renderFigmaMarkdown } from "./audit-figma-diff.mjs";
 import { checkTarget, discoverExternalDsCss } from "./dsaf-hook.mjs";
-import { assertWritableOutputDir, assertWritableOutputFile, CI_REPORT_VERSION, escMdCell, formatGithubAnnotations, formatMdCodeSpan, formatSarif, isDirectCliEntry } from "./ci-report.mjs";
+import { assertWritableOutputDir, assertWritableOutputFile, CI_REPORT_VERSION, escMdCell, exitAfterStdoutFlush, formatGithubAnnotations, formatMdCodeSpan, formatSarif, isDirectCliEntry } from "./ci-report.mjs";
 import { parseArgs as parseRuntimeArgs } from "./audit-runtime.mjs";
 import { generatePersonas } from "./generate-personas.mjs";
 import { renderHtmlReport } from "./generate-html-report.mjs";
@@ -1872,7 +1872,7 @@ function main() {
   } else {
     process.stdout.write(renderAuditMarkdown(summary));
   }
-  process.exit(summary.passed ? 0 : 1);
+  return exitAfterStdoutFlush(summary.passed ? 0 : 1);
 }
 
 if (isDirectCliEntry(import.meta.url)) {
