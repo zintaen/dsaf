@@ -3018,12 +3018,7 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
       if (!hit) {
         shippedSummary.definedNotShipped.push({ key: pair.figmaKey, definedValue: pair.value });
       } else {
-        const cmpShippedMode =
-          isDarkModeKey(ck) || isDarkModeKey(pair.figmaKey)
-            ? "dark"
-            : /^light\./i.test(ck) || /^light\./i.test(pair.figmaKey)
-            ? "light"
-            : null;
+        const cmpShippedMode = isDarkModeKey(ck) ? "dark" : /^light\./i.test(ck) ? "light" : null;
         if (valuesMatch(pair.value, hit.value, cmpShippedMode)) {
           shippedSummary.shippedMatchedCount++;
         } else {
@@ -5066,6 +5061,15 @@ function runSelfTest() {
     writeFileSync(r56M8CssRt, JSON.stringify({ files: [{ computedVars: { "--surface": "#ff0000" } }] }));
     const r56M8b = compareVertices({ figmaPath: r56M8CssFig, tokensArg: r56M8CssDef, runtimePath: r56M8CssRt });
     assert.equal(r56M8b.shippedSummary.shippedDrift[0]?.key, "light.surface", "R56 A2-M8b: light-dark runtime drift must attribute to light.surface, not dark.surface");
+
+    const r56M8ModelessDef = join(r56Dir, "m8-modeless.css");
+    writeFileSync(r56M8ModelessDef, ":root { --color-bg: light-dark(#ffffff, #111111); }\n");
+    const r56M8DarkOnlyFig = join(r56Dir, "m8-darkonly-fig.json");
+    writeFileSync(r56M8DarkOnlyFig, JSON.stringify({ dark: { color: { bg: { $type: "color", $value: "#111111" } } } }));
+    const r56M8LightRt = join(r56Dir, "m8-light-rt.json");
+    writeFileSync(r56M8LightRt, JSON.stringify({ files: [{ file: "index.html", checks: [], computedVars: { "--color-bg": "rgb(255, 255, 255)" } }] }));
+    const r56M8c = compareVertices({ figmaPath: r56M8DarkOnlyFig, tokensArg: r56M8ModelessDef, runtimePath: r56M8LightRt });
+    assert.equal(r56M8c.shippedSummary.shippedDriftCount, 0, "R56 A2-M8c: modeless :root light-dark() paired only with dark Figma key must not fail light runtime check");
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");
     return 0;
