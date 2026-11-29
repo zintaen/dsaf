@@ -105,7 +105,7 @@ function findTokenFiles(root, maxDirs = 10_000, maxMatches = 500) {
   const ciFs = process.platform === "darwin" || process.platform === "win32";
   const isWithinRoot = (candidateReal) => {
     const r = relative(ciFs ? rootReal.toLowerCase() : rootReal, ciFs ? candidateReal.toLowerCase() : candidateReal);
-    return r === "" || (!r.startsWith("..") && !isAbsolute(r));
+    return r === "" || (r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r));
   };
   const seenDirs = new Set([ciFs ? rootReal.toLowerCase() : rootReal]);
   const queue = [root];
@@ -228,7 +228,7 @@ export function runDoctor(targetDir = ".", options = {}) {
   const ciFs = process.platform === "darwin" || process.platform === "win32";
   const isWithinRoot = (candidateReal) => {
     const r = relative(ciFs ? rootReal.toLowerCase() : rootReal, ciFs ? candidateReal.toLowerCase() : candidateReal);
-    return r === "" || (!r.startsWith("..") && !isAbsolute(r));
+    return r === "" || (r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r));
   };
 
   const isRegularFile = (p) => {
@@ -1033,6 +1033,21 @@ function runSelfTest() {
     const r48DocRes = runDoctor(r48Repo, { cachePath: cacheUp, offline: true });
     const r48Hygiene = r48DocRes.checks.find((c) => c.id === "waiver_and_floor_hygiene");
     assert.equal(r48Hygiene?.status, "OK", "R48 A1-M1: doctor Check 6 must ignore symlinks escaping target root");
+
+    // Round 56 (A1-L1: root-level intra-repo symlink target starting with '..' must NOT be falsely rejected):
+    const r56DotRepo = join(scratch, "r56-dotdot-repo");
+    mkdirSync(join(r56DotRepo, "..theme"), { recursive: true });
+    writeFileSync(join(r56DotRepo, "..tokens.css"), ":root { --surface: #ffffff; }\n");
+    symlinkSync(join(r56DotRepo, "..tokens.css"), join(r56DotRepo, "tokens.css"));
+    writeFileSync(join(r56DotRepo, "..theme/tokens.css"), ":root { --accent: #1d4ed8; }\n");
+    symlinkSync(join(r56DotRepo, "..theme"), join(r56DotRepo, "linked-theme"));
+    writeFileSync(join(r56DotRepo, "..bad.css"), ".bad:focus { outline: none; }\n");
+    symlinkSync(join(r56DotRepo, "..bad.css"), join(r56DotRepo, "bad.css"));
+    const r56TokMatches = findTokenFiles(r56DotRepo);
+    assert.ok(r56TokMatches.includes("tokens.css"), "R56 A1-L1: findTokenFiles must include symlink to root ..tokens.css");
+    assert.ok(r56TokMatches.includes("linked-theme/tokens.css"), "R56 A1-L1: findTokenFiles must traverse symlink to root ..theme");
+    const r56DocHygiene = runDoctor(r56DotRepo, { cachePath: cacheUp, offline: true }).checks.find((c) => c.id === "waiver_and_floor_hygiene");
+    assert.equal(r56DocHygiene?.status, "ACTION", "R56 A1-L1: runDoctor Check 6 must scan symlink to root ..bad.css");
 
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + update freshness)");
     return 0;

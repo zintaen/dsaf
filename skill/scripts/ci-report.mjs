@@ -739,6 +739,7 @@ function isHtmlAttrAssign(chars, quoteIdx) {
   let lastGt = -1;
   let genericDepth = 0;
   let dirBrack = 0;
+  let tagParen = 0;
   let lastSig = "";
   const parenStack = [];
   for (let k = 0; k < tail.length; k++) {
@@ -805,6 +806,19 @@ function isHtmlAttrAssign(chars, quoteIdx) {
       lastSig = "(";
     } else if (c === ")" && brace > 0) {
       lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+    } else if (brace === 0 && dirBrack === 0 && lastLt > lastGt && c === "(") {
+      tagParen++;
+      lastSig = "(";
+    } else if (brace === 0 && dirBrack === 0 && lastLt > lastGt && c === ")") {
+      if (tagParen > 0) {
+        tagParen--;
+      } else {
+        lastLt = -1;
+        genericDepth = 0;
+        dirBrack = 0;
+        tagParen = 0;
+      }
+      lastSig = ")";
     } else if (
       c === "[" &&
       brace === 0 &&
@@ -835,6 +849,7 @@ function isHtmlAttrAssign(chars, quoteIdx) {
           lastLt = k;
           genericDepth = 0;
           dirBrack = 0;
+          tagParen = 0;
         }
         lastSig = "<";
       }
@@ -844,16 +859,32 @@ function isHtmlAttrAssign(chars, quoteIdx) {
         else lastGt = k;
       }
       lastSig = ">";
-    } else if (brace === 0 && dirBrack === 0 && lastLt > lastGt && (c === ";" || (c === "=" && tail[k + 1] === ">" && genericDepth === 0) || (c === "," && genericDepth === 0))) {
+    } else if (
+      brace === 0 &&
+      dirBrack === 0 &&
+      lastLt > lastGt &&
+      (c === ";" ||
+        (c === "=" && tail[k + 1] === ">" && genericDepth === 0) ||
+        (c === "," && genericDepth === 0) ||
+        (c === "&" && tail[k + 1] === "&") ||
+        (c === "|" && tail[k + 1] === "|") ||
+        (c === "=" && tail[k + 1] === "=" && (k === 0 || tail[k - 1] !== "=")) ||
+        (c === "!" && tail[k + 1] === "=") ||
+        (c === "?" && /\s/.test(tail[k - 1] || "") && /\s/.test(tail[k + 1] || "")))
+    ) {
       lastLt = -1;
       genericDepth = 0;
       dirBrack = 0;
+      tagParen = 0;
       lastSig = c === "=" && tail[k + 1] === ">" ? "=>" : c;
     } else if (!/\s/.test(c)) {
       lastSig = c === ">" && k > 0 && tail[k - 1] === "=" ? "=>" : c;
     }
   }
-  return brace === 0 && lastLt !== -1 && lastLt > lastGt;
+  if (!(brace === 0 && lastLt !== -1 && lastLt > lastGt)) return false;
+  const assignLine = tail.slice(tail.lastIndexOf("\n") + 1).trim();
+  if (/^(?:export\s+)?(?:const|let|var|return)\s+[A-Za-z_$][\w$]*\s*=$/.test(assignLine)) return false;
+  return true;
 }
 
 function findOpenHtmlAttrQuote(candBody) {
@@ -1296,7 +1327,7 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
                     ? findScriptCloseRaw(rawSrc, bodyStartPos)
                     : findStyleCloseRaw(rawSrc, bodyStartPos, isScssRaw);
                 rawTagCloseEnd = closeInfo ? closeInfo.closeEnd : -1;
-              } else if (!VOID_HTML_TAGS.has(tagRes.tag)) ctxStack.push({ kind: "markup", tag: tagRes.tag });
+              } else if (!(/^[a-z]/.test(win[1] || "") && VOID_HTML_TAGS.has(tagRes.tag))) ctxStack.push({ kind: "markup", tag: tagRes.tag });
             }
             i += tagRes.end;
             lastSig = ">";
@@ -1331,16 +1362,18 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
         const okTpl =
           ch !== "`" ||
           (() => {
-            const prev24 = chars.slice(Math.max(0, i - 24), i).join("");
-            const prev4 = prev24.slice(-4);
+            const tplWin = chars.slice(Math.max(0, i - 8192), i).join("");
+            if (!/\s$/.test(tplWin.slice(-4))) return true;
+            const cleanEnd = skipWsAndBlockCommentsBack(tplWin, tplWin.length - 1, 0, true);
+            const cleanTail = cleanEnd >= 0 ? tplWin.slice(Math.max(0, cleanEnd - 32), cleanEnd + 1) : "";
             if (
-              /(?:[=([,{:?+&|!~;<]|=>|\b(?:return|throw|case|yield|await|of|in|typeof|void|delete|default|else|do))\s*$/.test(prev24) ||
-              !/\s$/.test(prev4)
+              /(?:[=([,{:?+&|!~;<]|=>|\b(?:return|throw|case|yield|await|of|in|typeof|void|delete|default|else|do))$/.test(
+                cleanTail
+              )
             ) {
               return true;
             }
-            const tplWin = chars.slice(Math.max(0, i - 8192), i).join("");
-            return endsWithGenericTaggedTemplate(tplWin, tplWin.length);
+            return endsWithGenericTaggedTemplate(tplWin, cleanEnd + 1);
           })();
         if (!isContract && okTpl) {
           quote = ch;
@@ -1383,7 +1416,7 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
                     ? findScriptCloseRaw(rawSrc, bodyStartPos)
                     : findStyleCloseRaw(rawSrc, bodyStartPos, isScssRaw);
                 rawTagCloseEnd = closeInfo ? closeInfo.closeEnd : -1;
-              } else if (!VOID_HTML_TAGS.has(tagRes.tag)) ctxStack.push({ kind: "markup", tag: tagRes.tag });
+              } else if (!(/^[a-z]/.test(win[1] || "") && VOID_HTML_TAGS.has(tagRes.tag))) ctxStack.push({ kind: "markup", tag: tagRes.tag });
             }
             i += tagRes.end;
             lastSig = ">";
@@ -1860,12 +1893,13 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
             isHtmlAttrUrlSlash ||
             s[j + 1] === "*" ||
             s[j + 1] === "/" ||
-            isEnclosedHtmlComment ||
-            (sawHtmlCommentStart &&
-              !sawHtmlCommentEnd &&
-              remCommentEnd !== -1 &&
-              remCommentEnd < lineEnd &&
-              !s.slice(j + 1, remCommentEnd).includes("<!--"))
+            (!isUnambiguousJsRegexStart &&
+              (isEnclosedHtmlComment ||
+                (sawHtmlCommentStart &&
+                  !sawHtmlCommentEnd &&
+                  remCommentEnd !== -1 &&
+                  remCommentEnd < lineEnd &&
+                  !s.slice(j + 1, remCommentEnd).includes("<!--"))))
           ) {
             closed = false;
             break;
@@ -2254,18 +2288,22 @@ export function isValidJsObjKeyPos(str, idx) {
 
 export function canStartJsTemplateLiteral(src, backtickIdx, prevContextSrc = null, openMarkupOverride = null) {
   const s = String(src || "");
-  const lsIdx = s.lastIndexOf("\n", backtickIdx - 1) + 1;
-  const lPfx = s.slice(lsIdx, backtickIdx);
+  const ctx =
+    prevContextSrc !== null ? String(prevContextSrc) : s.slice(Math.max(0, backtickIdx - 4096), backtickIdx);
+  if (openMarkupOverride !== null ? openMarkupOverride : isInsideOpenMarkupChildren(ctx)) return false;
+  const cleanCtxEnd = skipWsAndBlockCommentsBack(ctx, ctx.length - 1, 0, true) + 1;
+  const effCtx = ctx.slice(0, cleanCtxEnd);
+  const effLsIdx = effCtx.lastIndexOf("\n") + 1;
+  const lPfx = effCtx.slice(effLsIdx);
+  const rawLsIdx = s.lastIndexOf("\n", backtickIdx - 1) + 1;
+  const rawLinePfx = s.slice(rawLsIdx, backtickIdx);
   const isJsOpPfx =
     /(?:[=([,{:?+&|!~;<]|=>|\b(?:return|throw|case|yield|await|of|in|typeof|void|delete|default|else|do))\s*$/.test(
       lPfx
     );
-  const isGenericTpl = !isJsOpPfx && endsWithGenericTaggedTemplate(s, backtickIdx);
-  const ctx =
-    prevContextSrc !== null ? String(prevContextSrc) : s.slice(Math.max(0, backtickIdx - 4096), backtickIdx);
-  if (openMarkupOverride !== null ? openMarkupOverride : isInsideOpenMarkupChildren(ctx)) return false;
+  const isGenericTpl = !isJsOpPfx && endsWithGenericTaggedTemplate(effCtx, effCtx.length);
   if (lPfx.trim() === "") {
-    const before = ctx.trimEnd();
+    const before = effCtx.trimEnd();
     if (before === "") return true;
     if (isGenericTpl) return true;
     return /(?:[=([,{:?+&|!~;<]|=>|\b(?:return|throw|case|yield|await|of|in|typeof|void|delete|default|else|do))$/.test(
@@ -2276,10 +2314,9 @@ export function canStartJsTemplateLiteral(src, backtickIdx, prevContextSrc = nul
   const tagM = /(?:(?:^|[^\w$<>])[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*|\))([ \t]*)$/.exec(lPfx);
   if (!tagM) return false;
   if (/(?:^|[^\w$])(?:if|else|for|while|with|do|try|finally)\s*$/.test(lPfx)) return false;
-  if (tagM[1].length === 0) return true;
-  const beforeTag = lPfx.slice(0, lPfx.length - (tagM[0].length - (tagM[0].startsWith(".") ? 0 : 0)));
+  if (tagM[1].length === 0 && cleanCtxEnd === ctx.length && rawLinePfx.length === rawLinePfx.trimEnd().length) return true;
   const strippedTag = lPfx.replace(/(?:[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*|\))[ \t]*$/, "").trimEnd();
-  const checkPfx = strippedTag === "" ? ctx.trimEnd() : strippedTag;
+  const checkPfx = strippedTag === "" ? effCtx.trimEnd() : strippedTag;
   return /(?:[=([,{:?+&|!~;<]|=>|\b(?:return|throw|case|yield|await|of|in|typeof|void|delete|default|else|do))$/.test(
     checkPfx
   );
@@ -2365,7 +2402,7 @@ function isInsideOpenMarkupChildren(ctx) {
               lastSig = ">";
               continue;
             }
-            if (!VOID_HTML_TAGS.has(tagRes.tag)) ctxStack.push({ kind: "markup", tag: tagRes.tag });
+            if (!(/^[a-z]/.test(s[i + 1] || "") && VOID_HTML_TAGS.has(tagRes.tag))) ctxStack.push({ kind: "markup", tag: tagRes.tag });
           }
           i = tagRes.end;
           lastSig = ">";
@@ -2393,11 +2430,20 @@ function isInsideOpenMarkupChildren(ctx) {
       if (
         !isContract &&
         (ch !== "`" ||
-          /(?:[=([,{:?+&|!~;<]|=>|\b(?:return|throw|case|yield|await|of|in|typeof|void|delete|default|else|do))\s*$/.test(
-            s.slice(Math.max(0, i - 24), i)
-          ) ||
-          !/\s$/.test(s.slice(Math.max(0, i - 4), i)) ||
-          endsWithGenericTaggedTemplate(s, i))
+          (() => {
+            const tplWin = s.slice(Math.max(0, i - 8192), i);
+            if (!/\s$/.test(tplWin.slice(-4))) return true;
+            const cleanEnd = skipWsAndBlockCommentsBack(tplWin, tplWin.length - 1, 0, true);
+            const cleanTail = cleanEnd >= 0 ? tplWin.slice(Math.max(0, cleanEnd - 32), cleanEnd + 1) : "";
+            if (
+              /(?:[=([,{:?+&|!~;<]|=>|\b(?:return|throw|case|yield|await|of|in|typeof|void|delete|default|else|do))$/.test(
+                cleanTail
+              )
+            ) {
+              return true;
+            }
+            return endsWithGenericTaggedTemplate(tplWin, cleanEnd + 1);
+          })())
       ) {
         quote = ch;
       }
@@ -2451,7 +2497,7 @@ function isInsideOpenMarkupChildren(ctx) {
               lastSig = ">";
               continue;
             }
-            if (!VOID_HTML_TAGS.has(tagRes.tag)) ctxStack.push({ kind: "markup", tag: tagRes.tag });
+            if (!(/^[a-z]/.test(s[i + 1] || "") && VOID_HTML_TAGS.has(tagRes.tag))) ctxStack.push({ kind: "markup", tag: tagRes.tag });
           }
           i = tagRes.end;
           lastSig = ">";
@@ -2833,6 +2879,17 @@ export function findHardcodedColorFunctions(src) {
 
 export function isTokenizedColorFn(fnText) {
   return /\bvar\(\s*--/i.test(fnText);
+}
+
+export function isTokenizedTwArbitraryColor(tok) {
+  const bm = /\[([^\]]+)\]/.exec(String(tok || ""));
+  if (!bm) return false;
+  const inner = bm[1]
+    .replace(/^(?:color|background-color|background|border-color|outline-color|fill|stroke|accent-color|caret-color):/i, "")
+    .trim();
+  if (!inner || inner.startsWith("#")) return false;
+  const normFn = inner.replace(/var\([^)]*\)|env\([^)]*\)|_/gi, (m) => (m === "_" ? " " : m));
+  return isTokenizedColorFn(normFn);
 }
 
 function stripTrailingBlockCommentsForJsx(str) {
@@ -7674,6 +7731,42 @@ function runSelfTest() {
 
     const r55GenTagged = "const q = gql<User> `\n  return <div>\n`;\n// <div className=\"transition-all\" />\n";
     assert.doesNotMatch(stripCommentsPreservingLines(r55GenTagged), /transition-all/, "R55 #18: generic tagged template with space before backtick must not open JSX <div>");
+
+    // R56 A4-H1: PascalCase <Link>/<Input> are NOT HTML void tags
+    const r56Link = '<Link href="/x">/* text <div className="transition-all" /> */</Link>\n';
+    assert.match(stripCommentsPreservingLines(r56Link), /transition-all/, "R56 A4-H1: PascalCase <Link> must push onto JSX stack");
+    const r56InputOpenClose = '<Input>/* text <div className="transition-all" /> */</Input>\n';
+    assert.match(stripCommentsPreservingLines(r56InputOpenClose), /transition-all/, "R56 A4-H1: non-self-closing <Input>...</Input> must push onto JSX stack");
+    const r56InputSelfClose = '<Input placeholder="hi" /> /* real js comment <div className="transition-all" /> */\nconst z = 1;\n';
+    assert.doesNotMatch(stripCommentsPreservingLines(r56InputSelfClose), /transition-all/, "R56 A4-H1: self-closing <Input /> leaves JS comment active");
+
+    // R56 A4-H2: single/multiline block comments before template literal & >=24-char block comment in JSX expr
+    const r56Tpl1 = "const a = /* c */ `hello ${/* x */ 1} // keep`;\n// strip_me\n";
+    const r56Tpl1Out = stripCommentsPreservingLines(r56Tpl1);
+    assert.match(r56Tpl1Out, /\/\/ keep/, "R56 A4-H2 #1: /* c */ before backtick must allow template literal");
+    assert.doesNotMatch(r56Tpl1Out, /strip_me/, "R56 A4-H2 #1: trailing line comment must still be stripped");
+    const r56Tpl2 = "const b = /* multi\n   line */ `world // keep2`;\n// strip_me2\n";
+    assert.match(stripCommentsPreservingLines(r56Tpl2), /\/\/ keep2/, "R56 A4-H2 #2: multiline block comment before backtick must allow template literal");
+    assert.doesNotMatch(stripCommentsPreservingLines(r56Tpl2), /strip_me2/, "R56 A4-H2 #2: line comment after multiline-commented template must strip");
+    const r56JsxLongComment = "const c = <div>{ /* comment longer than 24 chars */ `keep3 // inner` }</div>; // strip3\n";
+    assert.match(stripCommentsPreservingLines(r56JsxLongComment), /keep3 \/\/ inner/, "R56 A4-H2 #3: long block comment inside JSX expr before template");
+    assert.doesNotMatch(stripCommentsPreservingLines(r56JsxLongComment), /strip3/, "R56 A4-H2 #3: tail comment after JSX expr");
+
+    // R56 A4-M3: comparison before `<len)` and escaped quotes must not fake HTML attr assignment
+    const r56M3 = 'if (i <len) foo(\\"ok\\");\nconst s = "a // keep4";\n// strip4\n';
+    assert.match(stripCommentsPreservingLines(r56M3), /a \/\/ keep4/, "R56 A4-M3: `if (i <len) foo(\\\"ok\\\")` must not misdetect HTML attr");
+    assert.doesNotMatch(stripCommentsPreservingLines(r56M3), /strip4/, "R56 A4-M3: trailing comment after string must still strip");
+
+    // R56 A4-M4: JS regex `/<!--/` before `// -->` must not trigger HTML comment mode
+    const r56M4 = 'const re = /<!--/;\nconst keep5 = 42; // --> strip5\n';
+    const r56M4Out = stripCommentsPreservingLines(r56M4);
+    assert.match(r56M4Out, /const keep5 = 42;/, "R56 A4-M4: regex /<!--/ must not leave HTML comment open across // -->");
+    assert.doesNotMatch(r56M4Out, /strip5/, "R56 A4-M4: JS line comment after /<!--/ must be stripped");
+
+    // R56 isTokenizedTwArbitraryColor
+    assert.equal(isTokenizedTwArbitraryColor("bg-[hsl(var(--primary))]"), true);
+    assert.equal(isTokenizedTwArbitraryColor("text-[color-mix(in_srgb,var(--a),transparent)]"), true);
+    assert.equal(isTokenizedTwArbitraryColor("bg-[#ff00aa]"), false);
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");
     return 0;

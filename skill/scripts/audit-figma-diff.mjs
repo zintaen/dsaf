@@ -499,17 +499,18 @@ function normalizeValue(val, mode = null) {
           const okHex = okColorFuncToHex(formatted);
           if (okHex) return okHex;
         }
+        const isNoneComp = (c) => typeof c === "string" && /^none$/i.test(c.trim());
         if (cs === "hsl" || cs === "hsla") {
-          const c0 = val.components[0] === "none" ? 0 : val.components[0];
-          const c1 = val.components[1] === "none" ? 0 : val.components[1];
-          const c2 = val.components[2] === "none" ? 0 : val.components[2];
+          const c0 = isNoneComp(val.components[0]) ? 0 : val.components[0];
+          const c1 = isNoneComp(val.components[1]) ? 0 : val.components[1];
+          const c2 = isNoneComp(val.components[2]) ? 0 : val.components[2];
           if ([c0, c1, c2].every((n) => typeof n === "number" && Number.isFinite(n))) {
             const hslHex = hslFuncToHex(normalizeCssNumberString(`hsl(${c0} ${c1}% ${c2}%${a})`));
             if (hslHex) return hslHex;
           }
         }
         const objA = hasVisibleAlpha ? roundedObjA : 1;
-        const nNums = val.components.slice(0, 3).map((c) => (c === "none" ? 0 : c));
+        const nNums = val.components.slice(0, 3).map((c) => (isNoneComp(c) ? 0 : c));
         if (nNums.every((n) => typeof n === "number" && Number.isFinite(n))) {
           if (CSS_COLOR_FN_SPACES.has(cs)) {
             const inGamut = colorSpaceInSrgbGamutToRgba(cs, nNums[0], nNums[1], nNums[2], objA);
@@ -2834,7 +2835,6 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
       const bareRest = rest.slice(definedPrefix.length + 1);
       const bareModeCanon = `${mode}.${bareRest}`;
       if (!strippedLookup.has(bareModeCanon)) strippedLookup.set(bareModeCanon, { key: dKey, value: dVal });
-      if (!strippedLookup.has(bareRest)) strippedLookup.set(bareRest, { key: dKey, value: dVal });
     }
   }
 
@@ -2977,7 +2977,10 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
         shippedCanonMap
       );
     const seenDefined = new Set();
-    for (const pair of allResolvedPairs) {
+    const shippedPairs = [...allResolvedPairs].sort(
+      (a, b) => Number(isDarkModeKey(a.figmaKey)) - Number(isDarkModeKey(b.figmaKey))
+    );
+    for (const pair of shippedPairs) {
       const ck = canonKey(pair.definedKey);
       if (pair.fromDarkCss || (isDarkModeKey(ck) && !shippedNorm.has(ck))) continue;
       if (seenDefined.has(ck)) continue;
@@ -3014,15 +3017,23 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
       }
       if (!hit) {
         shippedSummary.definedNotShipped.push({ key: pair.figmaKey, definedValue: pair.value });
-      } else if (valuesMatch(pair.value, hit.value)) {
-        shippedSummary.shippedMatchedCount++;
       } else {
-        shippedSummary.shippedDrift.push({
-          key: pair.figmaKey,
-          cssVar: hit.cssVar,
-          definedValue: pair.value,
-          shippedValue: hit.value,
-        });
+        const cmpShippedMode =
+          isDarkModeKey(ck) || isDarkModeKey(pair.figmaKey)
+            ? "dark"
+            : /^light\./i.test(ck) || /^light\./i.test(pair.figmaKey)
+            ? "light"
+            : null;
+        if (valuesMatch(pair.value, hit.value, cmpShippedMode)) {
+          shippedSummary.shippedMatchedCount++;
+        } else {
+          shippedSummary.shippedDrift.push({
+            key: pair.figmaKey,
+            cssVar: hit.cssVar,
+            definedValue: pair.value,
+            shippedValue: hit.value,
+          });
+        }
       }
     }
     shippedSummary.shippedDriftCount = shippedSummary.shippedDrift.length;
@@ -5017,6 +5028,44 @@ function runSelfTest() {
     assert.equal(valuesMatch(r55TransObj, "300ms cubic-bezier(0.4, 0, 0.2, 1)"), false, "R55 #16: mismatched transition duration must fail");
     assert.equal(valuesMatch(r55TransObj, "200ms cubic-bezier(0.4, 0, 0.2, 1) 50ms"), false, "R55 #16: non-zero delay mismatch must fail");
     assert.equal(valuesMatch(r55TransObj, "200ms ease"), false, "R55 #16: mismatched timing function must fail");
+
+    // Round 56 (A2-H5 dark strippedLookup hijack, A2-M8 3-vertex cmpShippedMode/light-dark order, A2-L3 case-insensitive none):
+    assert.equal(valuesMatch({ colorSpace: "hsl", components: ["NONE", 0, 50] }, "#808080"), true, "R56 A2-L3: hsl NONE component");
+    assert.equal(valuesMatch({ colorSpace: "srgb-linear", components: [0.5, "NONE", 0.5] }, "#bc00bc"), true, "R56 A2-L3: srgb-linear NONE component");
+
+    const r56Dir = join(scratch, "r56-h5-m8");
+    mkdirSync(join(r56Dir, "tokens"), { recursive: true });
+    writeFileSync(
+      join(r56Dir, "tokens/dark.tokens.json"),
+      JSON.stringify({ acme: { color: { bg: { $type: "color", $value: "#0f172a" }, fg: { $type: "color", $value: "#f8fafc" } } } })
+    );
+    writeFileSync(
+      join(r56Dir, "tokens/light.tokens.json"),
+      JSON.stringify({ acme: { color: { bg: { $type: "color", $value: "#ffffff" }, fg: { $type: "color", $value: "#111111" } } } })
+    );
+    const r56FigmaPath = join(r56Dir, "figma.json");
+    writeFileSync(r56FigmaPath, JSON.stringify({ variables: { "color.bg": "#ffffff", "color.fg": "#111111" } }));
+    const r56H5Res = compareVertices({ figmaPath: r56FigmaPath, tokensArg: join(r56Dir, "tokens") });
+    assert.equal(r56H5Res.summary.triangulationCoveragePct, 100, "R56 A2-H5: un-moded Figma tokens must match light.* not dark.*");
+    assert.equal(r56H5Res.valueDrift.length, 0, "R56 A2-H5: dark.acme.* must not hijack un-moded strippedLookup");
+
+    const r56M8DarkDef = join(r56Dir, "m8-dark-ld.json");
+    writeFileSync(r56M8DarkDef, JSON.stringify({ dark: { surface: { $type: "color", $value: "light-dark(#ffffff, #0f172a)" } } }));
+    const r56M8DarkFig = join(r56Dir, "m8-dark-fig.json");
+    writeFileSync(r56M8DarkFig, JSON.stringify({ variables: { "dark.surface": "#0f172a" } }));
+    const r56M8DarkRt = join(r56Dir, "m8-dark-rt.json");
+    writeFileSync(r56M8DarkRt, JSON.stringify({ files: [{ computedVars: { "--dark-surface": "#0f172a" } }] }));
+    const r56M8a = compareVertices({ figmaPath: r56M8DarkFig, tokensArg: r56M8DarkDef, runtimePath: r56M8DarkRt });
+    assert.equal(r56M8a.shippedSummary.shippedDriftCount, 0, "R56 A2-M8a: 3-vertex shipped check must pass cmpMode='dark' for light-dark()");
+
+    const r56M8CssDef = join(r56Dir, "m8-css-ld.css");
+    writeFileSync(r56M8CssDef, ":root { --surface: light-dark(#ffffff, #000000); }\n");
+    const r56M8CssFig = join(r56Dir, "m8-css-fig.json");
+    writeFileSync(r56M8CssFig, JSON.stringify({ variables: { "light.surface": "#ffffff", "dark.surface": "#000000" } }));
+    const r56M8CssRt = join(r56Dir, "m8-css-rt.json");
+    writeFileSync(r56M8CssRt, JSON.stringify({ files: [{ computedVars: { "--surface": "#ff0000" } }] }));
+    const r56M8b = compareVertices({ figmaPath: r56M8CssFig, tokensArg: r56M8CssDef, runtimePath: r56M8CssRt });
+    assert.equal(r56M8b.shippedSummary.shippedDrift[0]?.key, "light.surface", "R56 A2-M8b: light-dark runtime drift must attribute to light.surface, not dark.surface");
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");
     return 0;

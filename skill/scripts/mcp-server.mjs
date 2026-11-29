@@ -1282,18 +1282,20 @@ export function createFrameReader(onMessage, onError) {
               isLooseIncompleteHeaderBlock(headerSlice))));
       let isHeaderBlockWithSep = false;
       if (hasSep && hdrEnd <= MAX_HEADER_BYTES) {
-        if (detectedMode === "content-length") {
-          isHeaderBlockWithSep = true;
-        } else {
-          const hdrLines = headerSlice.split("\n").map((l) => l.replace(/\r$/, ""));
-          const firstLine = hdrLines[0] || "";
-          const startsWithCoreHeader = /^Content-(?:Length|Type)[ \t]*:/i.test(firstLine);
-          const hasCoreHeaderLine = /(?:^|\n)Content-(?:Length|Type)[ \t]*:/im.test(headerSlice.replace(/\r/g, ""));
-          const hasJsonBodyLine = hdrLines.some((l) => /^[ \t]*[\[{]/.test(l));
-          isHeaderBlockWithSep =
-            startsWithCoreHeader ||
-            (!hasJsonBodyLine && hasCoreHeaderLine) ||
-            (isValidCompleteHeaderBlock(headerSlice) && hasCoreHeaderLine);
+        const hdrLines = headerSlice.split("\n").map((l) => l.replace(/\r$/, ""));
+        const hasJsonBodyLine = hdrLines.some((l) => /^[ \t]*[\[{]/.test(l));
+        if (!hasJsonBodyLine) {
+          if (detectedMode === "content-length") {
+            isHeaderBlockWithSep = true;
+          } else {
+            const firstLine = hdrLines[0] || "";
+            const startsWithCoreHeader = /^Content-(?:Length|Type)[ \t]*:/i.test(firstLine);
+            const hasCoreHeaderLine = /(?:^|\n)Content-(?:Length|Type)[ \t]*:/im.test(headerSlice.replace(/\r/g, ""));
+            isHeaderBlockWithSep =
+              startsWithCoreHeader ||
+              hasCoreHeaderLine ||
+              (isValidCompleteHeaderBlock(headerSlice) && hasCoreHeaderLine);
+          }
         }
       }
       const looksLikeHeader = hasSep && hdrEnd <= MAX_HEADER_BYTES ? isHeaderBlockWithSep : hasPartialHeader;
@@ -2999,6 +3001,40 @@ function runSelfTest() {
         assert.ok(r55Errs.length >= 1, `R55 #6 (${deliveryMode}): malformed >16KB line emits error`);
         assert.ok(r55Errs.every((e) => e.mode === "ndjson"), "R55 #6: active NDJSON session must stay in ndjson mode");
         assert.deepEqual(r55Ids, [1, 2], "R55 #6: subsequent valid NDJSON message must still dispatch");
+      }
+
+      // Round 56 (A1-M1: coalesced dangling Content-Type/Length + NDJSON line + valid Content-Length frame must preserve valid frame):
+      {
+        const body2 = '{"jsonrpc":"2.0","id":2,"method":"ping"}';
+        const cl2 = `Content-Length: ${Buffer.byteLength(body2)}\r\n\r\n${body2}`;
+        const body9 = '{"jsonrpc":"2.0","id":9,"method":"ping"}';
+        const cl9 = `Content-Length: ${Buffer.byteLength(body9)}\r\n\r\n${body9}`;
+        const r56Stream =
+          'Content-Type: application/json\r\n{"jsonrpc":"2.0","id":1,"method":"ping"}\n' +
+          cl2;
+        const m1 = [], e1 = [];
+        createFrameReader((msg) => m1.push(msg.id), (err) => e1.push(err.message))(r56Stream);
+        assert.deepEqual(m1, [1, 2], "R56 A1-M1: 1-chunk coalesced dangling header + NDJSON + CL must deliver both messages");
+        assert.equal(e1.length, 1);
+
+        const splitAt = r56Stream.indexOf("Content-Length:");
+        const m2 = [], e2 = [];
+        const r2 = createFrameReader((msg) => m2.push(msg.id), (err) => e2.push(err.message));
+        r2(r56Stream.slice(0, splitAt));
+        r2(r56Stream.slice(splitAt));
+        assert.deepEqual(m2, [1, 2], "R56 A1-M1: 2-chunk delivery must match 1-chunk delivery");
+
+        const mCl = [], eCl = [];
+        const rCl = createFrameReader((msg) => mCl.push(msg.id), (err) => eCl.push(err.message));
+        rCl(cl9);
+        rCl(r56Stream);
+        assert.deepEqual(mCl, [9, 1, 2], "R56 A1-M1: established content-length mode must also preserve dangling + NDJSON + valid CL");
+
+        const mResync = [], eResync = [];
+        const rResync = createFrameReader((msg) => mResync.push(msg.id), (err) => eResync.push(err.message));
+        rResync('Content-Length: 10\r\nContent-Length: 999\r\n\r\n');
+        rResync(r56Stream);
+        assert.deepEqual(mResync, [2], "R56 A1-M1: after awaitingHeaderResync, valid CL id:2 must NOT be swallowed");
       }
     }
 

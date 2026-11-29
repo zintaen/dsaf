@@ -1105,17 +1105,19 @@ function canonFilePath(rawPath) {
 async function resolveStorybookUrls(storybookArg, maxStories) {
   let baseUrl = null;
   let indexData = null;
+  const isPlainObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
   if (/^https?:\/\//i.test(storybookArg)) {
     const parsedUrl = new URL(storybookArg);
     parsedUrl.search = "";
     parsedUrl.hash = "";
     const clean = parsedUrl.toString().replace(/\/$/, "");
-    for (const suffix of clean.endsWith(".json") ? [""] : ["/index.json", "/stories.json"]) {
+    for (const suffix of /\.json$/i.test(clean) ? [""] : ["/index.json", "/stories.json"]) {
       const probe = `${clean}${suffix}`;
       const res = await fetch(probe).catch(() => null);
       if (res && res.ok) {
-        indexData = await res.json().catch(() => null);
-        if (indexData) {
+        const fetchedJson = await res.json().catch(() => null);
+        if (isPlainObj(fetchedJson)) {
+          indexData = fetchedJson;
           baseUrl = clean.replace(/\/[^/]+\.json$/i, "");
           break;
         }
@@ -1124,19 +1126,23 @@ async function resolveStorybookUrls(storybookArg, maxStories) {
     if (!indexData) return [storybookArg];
   } else {
     const absJson = /^file:/i.test(storybookArg) ? fileURLToPath(new URL(storybookArg)) : resolve(storybookArg);
-    indexData = JSON.parse(readFileSync(absJson, "utf8"));
+    const parsedJson = JSON.parse(readFileSync(absJson, "utf8"));
+    if (!isPlainObj(parsedJson)) {
+      throw new Error(`Invalid Storybook index JSON in ${absJson}: expected a JSON object.`);
+    }
+    indexData = parsedJson;
     const siblingIframe = join(dirname(absJson), "iframe.html");
-    if (!existsSync(siblingIframe)) {
+    if (!existsSync(siblingIframe) || !statSync(siblingIframe).isFile()) {
       throw new Error(`Local Storybook index requires sibling iframe.html next to ${absJson}`);
     }
     baseUrl = pathToFileURL(dirname(absJson)).href;
   }
   const entries = Object.values(indexData.entries || indexData.stories || {}).filter(
-    (e) => e && typeof e === "object" && (e.type || "story") === "story"
+    (e) => e && typeof e === "object" && (e.type || "story") === "story" && typeof e.id === "string" && e.id.trim().length > 0
   );
   const picked = entries.slice(0, maxStories);
   if (!baseUrl) return picked.map((e) => e.id);
-  return picked.map((e) => `${baseUrl}/iframe.html?id=${encodeURIComponent(e.id)}&viewMode=story`);
+  return picked.map((e) => `${baseUrl}/iframe.html?id=${encodeURIComponent(e.id.trim())}&viewMode=story`);
 }
 
 export function collectHtmlFiles(targets) {
@@ -1698,10 +1704,12 @@ async function auditShellContract(page) {
     const toolbar = document.querySelector("[data-ux-shell-toolbar]");
     if (!toolbar) return { present: false, failures: ["Missing [data-ux-shell-toolbar] canonical preview toolbar"] };
     const failures = [];
+    const ambition = document.documentElement.getAttribute("data-uxs-ambition") || "L3";
     for (const g of ["view", "viewport", "theme", "state", "pins"]) {
       if (!toolbar.querySelector(`[data-uxs-group="${g}"]`)) failures.push(`Missing toolbar group: data-uxs-group="${g}"`);
     }
-    for (const v of ["before", "track-a", "compare"]) {
+    const reqViews = ambition === "L3" ? ["before", "track-a", "track-b", "compare"] : ["before", "track-a", "compare"];
+    for (const v of reqViews) {
       if (!toolbar.querySelector(`[data-view="${v}"]`)) failures.push(`Missing view button: data-view="${v}"`);
     }
     const sel = document.getElementById("uxs-state-select");
@@ -1711,7 +1719,6 @@ async function auditShellContract(page) {
     }
     if (!document.querySelector('[data-pane="before"]')) failures.push("Missing [data-pane='before']");
     if (!document.querySelector('[data-pane="track-a"]')) failures.push("Missing [data-pane='track-a']");
-    const ambition = document.documentElement.getAttribute("data-uxs-ambition") || "L3";
     if (ambition === "L3" && !document.querySelector('[data-pane="track-b"]')) failures.push("Ambition L3 requires [data-pane='track-b']");
     return { present: true, ambition, failures };
   });
@@ -1720,7 +1727,10 @@ async function auditShellContract(page) {
   const views = check.ambition === "L3" ? ["before", "track-a", "track-b", "compare"] : ["before", "track-a", "compare"];
   for (const v of views) {
     const btn = await page.$(`[data-view="${v}"]`);
-    if (!btn) continue;
+    if (!btn) {
+      check.failures.push(`Missing view button during click check: [data-view="${v}"]`);
+      continue;
+    }
     await btn.click();
     const active = await page.evaluate(() => document.documentElement.getAttribute("data-uxs-view"));
     if (active !== v) check.failures.push(`Clicking [data-view="${v}"] set data-uxs-view="${active}"`);
@@ -4723,6 +4733,46 @@ async function runSelfTest() {
       0.1,
       "R55 #17: trailing excess animationDuration (0.8s) must be ignored when animationName has length 1"
     );
+
+    // Round 56 (A3-M4 --cdp conflict, A3-M5 resolveStorybookUrls hardening, A3-L2 upfront --screenshot-diff decode, A3-L3 schemeless --cdp):
+    for (const badCdpArgs of [
+      ["--cdp", "9222", "https://example.com"],
+      ["--cdp", "9222", "--storybook", "https://sb.example.com"],
+      ["--cdp", "http:127.0.0.1:9222"],
+    ]) {
+      const r56CdpCli = spawnSync(process.execPath, [rtSelfPath, ...badCdpArgs], { encoding: "utf8" });
+      assert.equal(r56CdpCli.status, 2, `R56 A3-M4/L3: '${badCdpArgs.join(" ")}' must exit 2`);
+    }
+
+    const r56SbDir = join(scratch, "r56-sb");
+    mkdirSync(r56SbDir, { recursive: true });
+    const r56NullSb = join(r56SbDir, "null.json");
+    writeFileSync(r56NullSb, "null\n");
+    await assert.rejects(resolveStorybookUrls(r56NullSb, 10), /expected a JSON object/i, "R56 A3-M5: null Storybook JSON must reject cleanly");
+
+    const r56BadIframeSb = join(r56SbDir, "valid.json");
+    writeFileSync(r56BadIframeSb, JSON.stringify({ entries: { a: { id: "btn--primary", type: "story" }, b: { type: "story" } } }));
+    mkdirSync(join(r56SbDir, "iframe.html"));
+    await assert.rejects(resolveStorybookUrls(r56BadIframeSb, 10), /sibling iframe\.html/i, "R56 A3-M5: directory iframe.html must reject");
+    rmSync(join(r56SbDir, "iframe.html"), { recursive: true, force: true });
+    writeFileSync(join(r56SbDir, "iframe.html"), "<html><body></body></html>");
+    const r56ResolvedSb = await resolveStorybookUrls(r56BadIframeSb, 10);
+    assert.equal(r56ResolvedSb.length, 1, "R56 A3-M5: entries missing string id must be filtered out");
+    assert.match(r56ResolvedSb[0], /id=btn--primary&viewMode=story/);
+
+    const r56BadDiffPng = join(scratch, "r56-not-png.png");
+    writeFileSync(r56BadDiffPng, "not a png");
+    const r56Page = join(scratch, "r56-page.html");
+    writeFileSync(r56Page, "<!doctype html><html><body><h1>Hi</h1></body></html>");
+    const r56ShotOutDir = join(scratch, "r56-never-shot-dir");
+    const r56ShotOut = join(r56ShotOutDir, "shot.png");
+    const r56DiffRes = spawnSync(
+      process.execPath,
+      [rtSelfPath, r56Page, "--screenshot", r56ShotOut, "--screenshot-diff", r56BadDiffPng],
+      { encoding: "utf8" }
+    );
+    assert.equal(r56DiffRes.status, 2, "R56 A3-L2: invalid --screenshot-diff baseline must fail upfront with exit 2");
+    assert.equal(existsSync(r56ShotOutDir), false, "R56 A3-L2: failed upfront diff decode must not create screenshot dir");
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -4850,6 +4900,7 @@ async function main() {
   let targets;
   let urlsOrFiles;
   let axePath;
+  let preDecodedDiffImg = null;
   const validateUrlOrDataTarget = (rawTarget, label) => {
     if (/^data:/i.test(rawTarget)) {
       if (!/^data:[^,]*,/i.test(rawTarget)) {
@@ -4905,12 +4956,18 @@ async function main() {
     validateWiringTarget(args.wiringBefore, "Wiring baseline");
     validateWiringTarget(args.wiringAfter, "Wiring after");
     if (args.cdp) {
+      if (args.targets.length > 0 || args.storybook) {
+        throw new Error("Cannot combine '--cdp' with target URLs/files or '--storybook'.");
+      }
       if (/^\d+$/.test(args.cdp)) {
         const port = Number.parseInt(args.cdp, 10);
         if (!Number.isInteger(port) || port < 1 || port > 65535) {
           throw new Error(`Invalid --cdp port '${args.cdp}'. Expected integer 1..65535.`);
         }
       } else {
+        if (!/^(?:https?|wss?):\/\//i.test(args.cdp)) {
+          throw new Error(`Invalid --cdp endpoint '${args.cdp}'. Expected http(s):// or ws(s):// URL with hostname.`);
+        }
         let cdpUrl;
         try {
           cdpUrl = new URL(args.cdp);
@@ -4933,6 +4990,7 @@ async function main() {
       if (!existsSync(absDiff) || !statSync(absDiff).isFile()) {
         throw new Error(`Screenshot baseline file not found: ${absDiff}`);
       }
+      preDecodedDiffImg = decodePngRgba(readFileSync(absDiff));
     }
     if (args.screenshot && args.screenshotDiff && canonFilePath(args.screenshot) === canonFilePath(args.screenshotDiff)) {
       throw new Error("--screenshot and --screenshot-diff cannot resolve to the same file.");
@@ -5032,7 +5090,6 @@ async function main() {
     console.error("Error: Options '--screenshot' and '--screenshot-diff' require a single resolved target.");
     process.exit(2);
   }
-  const preReadDiffBuf = args.screenshotDiff ? readFileSync(resolve(args.screenshotDiff)) : null;
 
   const searchPaths = [...targets, args.wiringBefore, args.wiringAfter].filter(Boolean);
   const { chromium } = loadPlaywright(searchPaths);
@@ -5207,7 +5264,7 @@ async function main() {
             if (toggledPins && pinsBtn) await pinsBtn.click().catch(() => {});
           }
           const absBase = resolve(args.screenshotDiff);
-          const baseImg = decodePngRgba(preReadDiffBuf || readFileSync(absBase));
+          const baseImg = preDecodedDiffImg || decodePngRgba(readFileSync(absBase));
           const curImg = decodePngRgba(curBuf);
           const diff = computeImagePixelDiffRatio(baseImg, curImg);
           report.screenshotDiff = {

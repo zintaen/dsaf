@@ -36,6 +36,7 @@ import {
   isDirectCliEntry,
   isRealOpenTagAttrPos as ciIsRealOpenTagAttrPos,
   isTokenizedColorFn,
+  isTokenizedTwArbitraryColor,
   isValidJsObjKeyPos,
   maskCssQuotedStringsPreservingLines,
   maskProseAndDocStringsPreservingLines,
@@ -664,8 +665,15 @@ function parseColorMixStopZeroAlpha(rawStop) {
       rem.push(tok);
     }
   }
-  if (pct === null && rem.length >= 2 && /^(?:calc|min|max|clamp|var|env)\s*\(/i.test(rem[rem.length - 1])) {
-    pct = "dynamic";
+  const DYN_PCT_RE = /^(?:calc|min|max|clamp|var|env)\s*\(/i;
+  if (pct === null && rem.length >= 2) {
+    if (DYN_PCT_RE.test(rem[rem.length - 1])) {
+      pct = "dynamic";
+      rem.pop();
+    } else if (DYN_PCT_RE.test(rem[0])) {
+      pct = "dynamic";
+      rem.shift();
+    }
   }
   return { colorPart: rem.join(" ").trim(), pct };
 }
@@ -716,12 +724,12 @@ function evalZeroAlphaInMode(rawExpr, depth = 0, mode = "light") {
 
 export function hasZeroAlphaColor(raw) {
   const s = String(raw || "");
-  const mixLdRe = /\b(?:color-mix|light-dark)\s*\(/gi;
+  const fnRe = /\b(?:var|env|color-mix|light-dark)\s*\(/gi;
   const out = [];
   let i = 0;
   while (i < s.length) {
-    mixLdRe.lastIndex = i;
-    const m = mixLdRe.exec(s);
+    fnRe.lastIndex = i;
+    const m = fnRe.exec(s);
     if (!m) {
       out.push(s.slice(i));
       break;
@@ -747,9 +755,12 @@ export function hasZeroAlphaColor(raw) {
       }
       j++;
     }
-    const callText = s.slice(m.index, j);
-    if (evalZeroAlphaInMode(callText, 0, "light") || evalZeroAlphaInMode(callText, 0, "dark")) {
-      return true;
+    const fnName = m[0].replace(/\s*\($/, "").toLowerCase();
+    if (fnName === "color-mix" || fnName === "light-dark") {
+      const callText = s.slice(m.index, j);
+      if (evalZeroAlphaInMode(callText, 0, "light") || evalZeroAlphaInMode(callText, 0, "dark")) {
+        return true;
+      }
     }
     out.push(" var(--_) ");
     i = j;
@@ -2003,8 +2014,9 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
       if (ev.relScope !== null && ev.relScope !== rep.relScope) return false;
       if (ev.focusKind === rep.focusKind) return true;
       if (rep.focusKind === "focus" && ev.focusKind === "focus-visible") return true;
+      if (rep.focusKind === "focus-visible" && ev.focusKind === "focus") return true;
       if (ev.focusKind === null) return true;
-      return ev.focusKind === "focus" && ev.isImportant && !rep.isImportant;
+      return false;
     };
     const evsAll = rbEvents.filter(sameMetaAnyCond);
     const beatsCond = (a, b) => {
@@ -2023,7 +2035,8 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
     const setterCoversRep = (ev) =>
       ev.focusKind === rep.focusKind ||
       ev.focusKind === null ||
-      (rep.focusKind === "focus" && ev.focusKind === "focus-visible");
+      (rep.focusKind === "focus" && ev.focusKind === "focus-visible") ||
+      (rep.focusKind === "focus-visible" && ev.focusKind === "focus");
     const reqSides = rb.family === "border" ? BORDER_SIDE_MAP[rb.side] || BORDER_SIDE_MAP[""] : [null];
     const extraKillConds = [];
     for (const kEv of evsAll) {
@@ -2085,8 +2098,9 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
       if (ev.relScope !== null && ev.relScope !== rep.relScope) return false;
       if (ev.focusKind === rep.focusKind) return true;
       if (rep.focusKind === "focus" && ev.focusKind === "focus-visible") return true;
+      if (rep.focusKind === "focus-visible" && ev.focusKind === "focus") return true;
       if (ev.focusKind === null) return true;
-      return ev.focusKind === "focus" && ev.isImportant && !rep.isImportant;
+      return false;
     };
     const focusRank = (fk) => (fk === "focus-visible" ? 2 : fk === "focus" ? 1 : 0);
     const beats = (a, b) => {
@@ -2104,7 +2118,8 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
     const setterCoversRep = (ev) =>
       ev.focusKind === rep.focusKind ||
       ev.focusKind === null ||
-      (rep.focusKind === "focus" && ev.focusKind === "focus-visible");
+      (rep.focusKind === "focus" && ev.focusKind === "focus-visible") ||
+      (rep.focusKind === "focus-visible" && ev.focusKind === "focus");
     const isKillUnrestored = (evsList, killFlag, setFlag, sideKey = null) => {
       const sideOk = (ev) => !sideKey || (BORDER_SIDE_MAP[ev.side] || BORDER_SIDE_MAP[""]).includes(sideKey);
       const killers = evsList.filter((ev) => ev.family === rb.family && ev[killFlag] && sideOk(ev));
@@ -2390,6 +2405,7 @@ export function extractClassAttributes(src, options = {}) {
         let tq = null;
         let lastSig = "{";
         const parenStack = [];
+        const tplStack = [];
         let j = exprStart;
         quasi += "  ";
         while (j < s.length && bd > 0) {
@@ -2397,6 +2413,15 @@ export function extractClassAttributes(src, options = {}) {
           if (tq) {
             if (tc === "\\" && j + 1 < s.length) {
               quasi += s[j + 1] === "\n" ? " \n" : "  ";
+              j += 2;
+              continue;
+            }
+            if (tq === "`" && tc === "$" && j + 1 < s.length && s[j + 1] === "{") {
+              tplStack.push({ bd, lastSig });
+              bd = 1;
+              tq = null;
+              lastSig = "{";
+              quasi += "  ";
               j += 2;
               continue;
             }
@@ -2417,8 +2442,19 @@ export function extractClassAttributes(src, options = {}) {
           }
           if (tc === '"' || tc === "'" || tc === "`") tq = tc;
           else if (tc === "{") { bd++; lastSig = "{"; }
-          else if (tc === "}") { bd--; lastSig = "}"; }
-          else if (tc === "(") {
+          else if (tc === "}") {
+            bd--;
+            if (bd === 0 && tplStack.length > 0) {
+              const prevTpl = tplStack.pop();
+              bd = prevTpl.bd;
+              lastSig = "}";
+              tq = "`";
+              quasi += " ";
+              j++;
+              continue;
+            }
+            lastSig = "}";
+          } else if (tc === "(") {
             parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(s.slice(Math.max(exprStart, j - 16), j)));
             lastSig = "(";
           } else if (tc === ")") {
@@ -9111,7 +9147,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             const prevEndsCont =
               beforeNl.length > 0 &&
               (/(?:&&|\|\||\?\?)$/.test(beforeNl) || (/[?:+]$/.test(beforeNl) && !/\+\+$/.test(beforeNl)));
-            if (!prevEndsCont && (!/^(?:\?\.|&&|\|\||\?\?|[?:+])/.test(nextSlice) || nextSlice === "?.")) break;
+            if (beforeNl.length > 0 && !prevEndsCont && (!/^(?:\?\.|&&|\|\||\?\?|[?:+])/.test(nextSlice) || nextSlice === "?.")) break;
           } else if (!/\s/.test(ch)) lastSig = ch;
           j++;
         }
@@ -9171,7 +9207,9 @@ export function scanUiContent(raw, filePath, options = {}) {
               interpDepth++;
             } else {
               const hdr = cssStr.slice(hStart, i);
-              if (hdr.includes("#")) maskRangePreservingLines(chars, hStart, i);
+              if (hdr.includes("#") || /^\s*@(?:supports|container)\b/i.test(hdr)) {
+                maskRangePreservingLines(chars, hStart, i);
+              }
               hStart = i + 1;
             }
           } else if (c === ";") {
@@ -9243,6 +9281,7 @@ export function scanUiContent(raw, filePath, options = {}) {
       });
     }
     for (const m of twSurface.matchAll(twArbColorRe)) {
+      if (isTokenizedTwArbitraryColor(m[1])) continue;
       findings.push({
         file: filePath,
         line: offsetToLine(twSurface, m.index),
@@ -9425,18 +9464,30 @@ export function runHookStdin(rawStdin, options = {}) {
     return {};
   }
   const optTier = String(options.tier || "floor").toLowerCase();
-  const blocking = res.active.filter((f) =>
-    optTier === "all" ? f.tier === "floor" || f.tier === "reflex" : optTier === "reflex" ? f.tier === "reflex" : f.tier === "floor"
-  );
+  const includeUnusedIgnores = Boolean(options.reportUnusedIgnores);
+  const blocking = res.active.filter((f) => {
+    if (includeUnusedIgnores && f.ruleId === "dsaf/unused-ignore") return true;
+    return optTier === "all" ? f.tier === "floor" || f.tier === "reflex" : optTier === "reflex" ? f.tier === "reflex" : f.tier === "floor";
+  });
   if (blocking.length === 0) return {};
 
   const lines = blocking.slice(0, 10).map((f) => `- [${f.tier.toUpperCase()}] ${f.ruleId} (line ${f.line}): ${f.message}`);
   const more = blocking.length > 10 ? `\n  (+${blocking.length - 10} more)` : "";
   const hasFloor = blocking.some((f) => f.tier === "floor");
+  const hasReflex = blocking.some((f) => f.tier === "reflex");
   const advice = hasFloor
     ? "Fix Floor violations before finishing (Floor rules cannot be waived)."
-    : "Resolve or document Reflex warnings with concrete dsaf-ignore rationale.";
-  const tierLabel = optTier === "all" ? "Floor/Reflex" : optTier === "reflex" ? "Reflex" : "Floor";
+    : hasReflex
+    ? "Resolve or document Reflex warnings with concrete dsaf-ignore rationale."
+    : "Remove obsolete dsaf-ignore directives to keep waivers honest.";
+  const tierLabel =
+    hasFloor || hasReflex
+      ? optTier === "all"
+        ? "Floor/Reflex"
+        : optTier === "reflex"
+        ? "Reflex"
+        : "Floor"
+      : "Unused-Ignore";
   const additionalMsg = `DSAF edit-time ${tierLabel} check on ${basename(filePath)}: ${blocking.length} finding(s).\n${lines.join("\n")}${more}\n${advice}`;
   const fmtOpt = options.format ? String(options.format).trim().toLowerCase() : null;
   const isCursorPayload =
@@ -12608,6 +12659,85 @@ function runSelfTest() {
       const hitRules = scanUiContent(`<button className="${tok}">Go</button>\n`, "App.tsx", { tier: "all" }).active.map((f) => f.ruleId);
       assert.ok(hitRules.includes(expRule), `R55 #8: uppercase/mixed-case ${tok} must emit ${expRule}`);
     }
+
+    // R56 A2-H4: outline removal + focus:*-transparent / focus:border-none + width-only focus-visible:* must flag Floor
+    for (const cls of [
+      "outline-none focus:ring-transparent focus-visible:ring-2",
+      "outline-none dark:focus:ring-transparent dark:focus-visible:ring-2",
+      "outline-none focus:border-none focus-visible:border-2",
+      "outline-none focus:border-transparent focus-visible:border-2",
+      "focus:outline-transparent focus-visible:outline-2",
+      "outline-none focus:inset-ring-transparent focus-visible:inset-ring-2",
+    ]) {
+      const r56H4 = scanUiContent(`<button className="${cls}">Go</button>\n`, "App.tsx", { tier: "floor" }).active.map((f) => f.ruleId);
+      assert.ok(r56H4.includes("dsaf/no-outline-none-naked"), `R56 A2-H4: '${cls}' must emit dsaf/no-outline-none-naked`);
+    }
+    assert.ok(
+      !scanUiContent('<button className="outline-none focus:ring-0 focus-visible:ring-2">Go</button>\n', "App.tsx", { tier: "floor" }).active.some((f) => f.ruleId === "dsaf/no-outline-none-naked"),
+      "R56 A2-H4 negative: outline-none focus:ring-0 focus-visible:ring-2 has visible width upgrade and must stay clean",
+    );
+
+    // R56 A2-M1: nested ${...} interpolations inside styled/css template literals
+    assert.ok(
+      scanUiContent("const C = styled.div`color: ${a ? `${x}` : y}; background: #123456;`;\n", "Card.tsx", { tier: "all" }).active.some((f) => f.ruleId === "dsaf/hardcoded-color"),
+      "R56 A2-M1 #1: nested backtick inside ${...} must still detect #123456 after closing outer ${...}",
+    );
+    assert.ok(
+      scanUiContent("const S = css`gap: ${`1${x}px`}; width: 100vw;`;\n", "Card.tsx", { tier: "all" }).active.some((f) => f.ruleId === "dsaf/no-100vw"),
+      "R56 A2-M1 #2: template interpolation must not break outer css`` scan",
+    );
+    assert.ok(
+      scanUiContent("const U = styled.span`border: ${`${`1px`}`} solid currentColor; color: #ff00aa;`;\n", "Card.tsx", { tier: "all" }).active.some((f) => f.ruleId === "dsaf/hardcoded-color"),
+      "R56 A2-M1 #3: deeply nested templates must restore CSS context cleanly",
+    );
+
+    // R56 A2-M2: outer var()/env() fallbacks ignored while inner var() inside color-mix stays intact
+    for (const [label, cssText, expectFloor] of [
+      ["var fallback transparent", ".a:focus { outline: 2px solid var(--ring, transparent); }\n", false],
+      ["color-mix var args", ".b:focus { outline: 2px solid color-mix(in srgb, var(--c1) 50%, var(--c2)); }\n", false],
+      ["color-mix dynamic calc stop", ".c:focus { outline: 2px solid color-mix(in srgb, red calc(50% - 50%), blue); }\n", false],
+      ["color-mix zero alpha + transparent", ".d:focus { outline: 2px solid color-mix(in srgb, red 0%, rgba(0, 0, 0, 0)); }\n", true],
+    ]) {
+      const hasFloor = scanUiContent(cssText, "styles.css", { tier: "floor" }).active.some((f) => f.ruleId === "dsaf/no-outline-none-naked");
+      assert.equal(hasFloor, expectFloor, `R56 A2-M2 (${label}) mismatch`);
+    }
+
+    // R56 A2-M3: @supports / @container preludes masked before color/length scan
+    assert.ok(
+      !scanUiContent("@supports (color: #123456) {\n  .a { color: inherit; }\n}\n@container (min-width: 100vw) {\n  .b { color: inherit; }\n}\n", "styles.css", { tier: "all" }).active.some(
+        (f) => f.ruleId === "dsaf/hardcoded-color" || f.ruleId === "dsaf/no-100vw",
+      ),
+      "R56 A2-M3: @supports/@container query preludes must not emit color or 100vw hits",
+    );
+
+    // R56 A2-M4: multiline custom property value in JSX style object
+    const r56M4Rules = scanUiContent("export const Vars = () => <div style={{\n  '--brand':\n    '#ff00aa',\n  color: '#00aa11',\n}} />;\n", "App.tsx", { tier: "all" }).active;
+    assert.equal(r56M4Rules.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 1, "R56 A2-M4: multiline '--brand' custom prop def must be skipped while real color: '#00aa11' is flagged");
+
+    // R56 A2-M5: tokenized Tailwind arbitrary colors must not trigger dsaf/tailwind-arbitrary
+    assert.ok(
+      !scanUiContent('<button className="bg-[hsl(var(--primary))] text-[oklch(var(--fg))] border-[color-mix(in_srgb,var(--a),transparent)]">Ok</button>\n', "App.tsx", { tier: "all" }).active.some(
+        (f) => f.ruleId === "dsaf/tailwind-arbitrary",
+      ),
+      "R56 A2-M5: tokenized arbitrary colors must not trigger dsaf/tailwind-arbitrary",
+    );
+
+    // R56 A2-L4: runHookStdin with reportUnusedIgnores emits dsaf/unused-ignore
+    const r56L4File = join(scratch, "r56-l4-unused.tsx");
+    writeFileSync(r56L4File, "/* dsaf-ignore dsaf/no-100vw -- stale */\nexport const App = () => <div>ok</div>;\n");
+    const r56L4Out = runHookStdin(
+      JSON.stringify({ tool_name: "Write", tool_input: { file_path: r56L4File } }),
+      { reportUnusedIgnores: true },
+    );
+    assert.match(JSON.stringify(r56L4Out), /dsaf\/unused-ignore/, "R56 A2-L4: runHookStdin({ reportUnusedIgnores: true }) must surface dsaf/unused-ignore");
+
+    // R56 A4-H1: PascalCase <Link> pushes onto JSX child stack so literal /* inside children does not comment out attributes
+    assert.ok(
+      scanUiContent('export const Nav = () => <Link href="/x">before /* literal text <span className="transition-all" /></Link>;\n', "Nav.tsx", { tier: "all" }).active.some(
+        (f) => f.ruleId === "dsaf/no-transition-all",
+      ),
+      "R56 A4-H1: PascalCase <Link> children must not let literal /* comment out nested JSX attributes",
+    );
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");
     return 0;

@@ -35,6 +35,7 @@ import {
   isDirectCliEntry,
   isRealOpenTagAttrPos,
   isTokenizedColorFn,
+  isTokenizedTwArbitraryColor,
   isValidJsObjKeyPos,
   maskCssQuotedStringsInTemplatePreservingLines,
   maskCssQuotedStringsPreservingLines,
@@ -269,14 +270,24 @@ export function resolveDtcgExtends(root, issuesOut = null) {
     seenIssueKeys.add(key);
     issuesOut.push({ type, path, target });
   };
+  const getOwnGroupType = (obj) =>
+    obj && typeof obj === "object" && !Array.isArray(obj)
+      ? Object.prototype.hasOwnProperty.call(obj, "$type") && typeof obj.$type === "string"
+        ? obj.$type
+        : Object.prototype.hasOwnProperty.call(obj, "type") && typeof obj.type === "string"
+        ? obj.type
+        : null
+      : null;
   const resolveGroupPath = (segs, stack, callerPathSegs = []) => {
     const resolveRawPath = (candSegs) => {
       let cur = root;
       let curResolved = false;
       let inheritedCur = null;
+      let inheritedType = getOwnGroupType(cur);
       for (let sIdx = 0; sIdx < candSegs.length; sIdx++) {
         const seg = candSegs[sIdx];
         if (!cur || typeof cur !== "object" || Array.isArray(cur)) return null;
+        inheritedType = getOwnGroupType(cur) ?? inheritedType;
         if (stack.has(cur)) {
           const localChild = lookupGroupSegTarget(cur, seg);
           const ownInherited = partialInherited.get(cur) || null;
@@ -284,6 +295,7 @@ export function resolveDtcgExtends(root, issuesOut = null) {
             inheritedCur && ownInherited && typeof inheritedCur === "object" && typeof ownInherited === "object"
               ? mergeResolvedDtcgGroups(inheritedCur, ownInherited)
               : ownInherited || inheritedCur;
+          inheritedType = getOwnGroupType(effectiveInheritedParent) ?? inheritedType;
           const inheritedChild = effectiveInheritedParent ? lookupGroupSegTarget(effectiveInheritedParent, seg) : null;
           if (localChild && stack.has(localChild)) {
             cur = localChild;
@@ -328,13 +340,14 @@ export function resolveDtcgExtends(root, issuesOut = null) {
           continue;
         }
         const resolvedCur = curResolved ? cur : resolveGroup(cur, stack, candSegs.slice(0, sIdx));
+        inheritedType = getOwnGroupType(resolvedCur) ?? inheritedType;
         inheritedCur = null;
         cur = lookupGroupSegTarget(resolvedCur, seg);
-        curResolved = true;
+        curResolved = !cur || typeof cur !== "object" || Array.isArray(cur) || typeof cur.$extends !== "string";
         if (cur === null) return null;
       }
       if (!cur || typeof cur !== "object" || Array.isArray(cur)) return null;
-      return { node: curResolved || stack.has(cur) ? cur : resolveGroup(cur, stack, candSegs), segs: candSegs };
+      return { node: curResolved || stack.has(cur) ? cur : resolveGroup(cur, stack, candSegs), segs: candSegs, inheritedType };
     };
     const callerMode =
       callerPathSegs.length > 0 && /^(?:light|dark)$/i.test(callerPathSegs[0]) ? callerPathSegs[0] : null;
@@ -370,6 +383,9 @@ export function resolveDtcgExtends(root, issuesOut = null) {
           recordExtendsIssue("circular_extends", groupPath, node.$extends);
         } else {
           resolvedBase = resolveGroup(hit.node, stack, hit.segs);
+          if (hit.inheritedType && resolvedBase && typeof resolvedBase === "object" && !Array.isArray(resolvedBase) && !getOwnGroupType(resolvedBase) && !isTokenLeafObject(resolvedBase)) {
+            resolvedBase = { $type: hit.inheritedType, ...resolvedBase };
+          }
           partialInherited.set(node, resolvedBase);
         }
       }
@@ -3324,7 +3340,7 @@ function blankJsCustomPropEntriesPreservingLines(src, scanOptions = null, markup
         const prevEndsCont =
           beforeNl.length > 0 &&
           (/(?:&&|\|\||\?\?)$/.test(beforeNl) || (/[?:+]$/.test(beforeNl) && !/\+\+$/.test(beforeNl)));
-        if (!prevEndsCont && (!/^(?:\?\.|&&|\|\||\?\?|[?:+])/.test(nextSlice) || nextSlice === "?.")) break;
+        if (beforeNl.length > 0 && !prevEndsCont && (!/^(?:\?\.|&&|\|\||\?\?|[?:+])/.test(nextSlice) || nextSlice === "?.")) break;
       } else if (!/\s/.test(c)) {
         lastSig = c;
       }
@@ -4168,10 +4184,11 @@ export function scanTarget(targetPath, options = {}) {
           (iss) => (iss.file ? iss.file === pf.relTf : dtcgFileByPath.get(iss.path) === pf.relTf)
         );
         const combinedMissingTypesForFile = (combinedDtcg?.missingTypeIssues || []).filter((iss) => filePathSet.has(iss.path));
+        const missingTypePathSet = new Set(combinedMissingTypesForFile.map((iss) => iss.path));
         dtcgReports.push({
           file: pf.relTf,
           tokenCount: fileLocal.tokenCount,
-          typedCount: fileLocal.typedCount,
+          typedCount: fileToks.filter((t) => !missingTypePathSet.has(t.path)).length,
           describedCount: fileLocal.describedCount,
           aliasCount: fileLocal.aliasCount,
           componentScopedCount: fileLocal.componentScopedCount,
@@ -4280,6 +4297,32 @@ export function scanTarget(targetPath, options = {}) {
     } else {
       rawMarkupCtx = scanMarkupContexts(commentFreeRaw, markupOpts);
       rawCssInJsRanges = extractCssInJsTemplateRanges(commentFreeRaw, rawMarkupCtx);
+      for (const tr of rawCssInJsRanges) {
+        const cleanTplCss = stripCssCommentsInTemplatePreservingLines(commentFreeRaw.slice(tr.start, tr.end));
+        const maskedQuotesTpl = maskCssQuotedStringsInTemplatePreservingLines(cleanTplCss);
+        const tplChars = maskedQuotesTpl.split("");
+        for (let ti = 0; ti < maskedQuotesTpl.length; ti++) {
+          if (maskedQuotesTpl[ti] === "\\" && ti + 1 < maskedQuotesTpl.length) {
+            ti++;
+            continue;
+          }
+          if (maskedQuotesTpl[ti] === "$" && maskedQuotesTpl[ti + 1] === "{") {
+            const endE = findBalIdx(maskedQuotesTpl, ti + 1, "{", "}");
+            if (endE !== -1) {
+              maskRangePreservingLines(tplChars, ti, endE + 1);
+              ti = endE;
+            }
+          }
+        }
+        const maskedTplDefs = extractStyleQueryVarsAndMaskPreludes(tplChars.join(""), usedVars);
+        for (const m of maskedTplDefs.matchAll(/(?<![a-zA-Z0-9_.&-])--([a-zA-Z0-9_-]+)\s*:(?!:)/g)) {
+          const name = `--${m[1]}`;
+          if (!isFrameworkInternalVar(name)) {
+            definedVars.add(name);
+            if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, line: offsetToLine(commentFreeRaw, tr.start + m.index) });
+          }
+        }
+      }
       for (const blk of extractRealStyleBlocks(commentFreeRaw, rawMarkupCtx, markupOpts)) {
         rawStyleRanges.push([blk.bodyStart, blk.bodyEnd]);
         const maskedStyleInner = extractStyleQueryVarsAndMaskPreludes(maskCssQuotedStringsPreservingLines(blk.text), usedVars);
@@ -4540,7 +4583,7 @@ export function scanTarget(targetPath, options = {}) {
 
     let fileOffGrid = 0;
     const scanCssSpacingSlice = (sliceText, baseOffset) => {
-      const maskedSlice = maskCssQuotedStringsPreservingLines(sliceText);
+      const maskedSlice = extractStyleQueryVarsAndMaskPreludes(maskCssQuotedStringsPreservingLines(sliceText), usedVars);
       for (const m of maskedSlice.matchAll(/(?<![a-zA-Z0-9_$:-])([a-zA-Z-]+)\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/g)) {
         if (!SPACING_RADIUS_CSS_PROP_RE.test(m[1])) continue;
         for (const pxm of stripCssVarNames(m[2]).matchAll(PX_VALUE_RE)) {
@@ -4603,7 +4646,7 @@ export function scanTarget(targetPath, options = {}) {
             k = endB;
           }
         }
-        const maskedTpl = maskCssQuotedStringsPreservingLines(tplChars.join(""));
+        const maskedTpl = extractStyleQueryVarsAndMaskPreludes(maskCssQuotedStringsPreservingLines(tplChars.join("")), usedVars);
         for (const m of maskedTpl.matchAll(/(?<![a-zA-Z0-9_$:-])([a-zA-Z-]+)\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/g)) {
           if (!SPACING_RADIUS_CSS_PROP_RE.test(m[1])) continue;
           const valStart = m.index + m[0].length - m[2].length;
@@ -4780,14 +4823,17 @@ export function scanTarget(targetPath, options = {}) {
     }
     offGridSpacingHits += fileOffGrid;
 
-    const fileTwArbColors = (twScanSurface.match(twArbColorRe) || []).length;
+    const fileTwArbColorHits = [...twScanSurface.matchAll(twArbColorRe)].filter(
+      (m) => !isTokenizedTwArbitraryColor(m[1]),
+    );
+    const fileTwArbColors = fileTwArbColorHits.length;
     const fileTwArbSpacing = (twScanSurface.match(twArbSpaceRe) || []).length;
     const fileTwPrimColors = (twScanSurface.match(twPrimColorRe) || []).length;
     twArbitraryColors += fileTwArbColors;
     twArbitrarySpacing += fileTwArbSpacing;
     twPrimitiveColors += fileTwPrimColors;
 
-    for (const m of twScanSurface.matchAll(twArbColorRe)) {
+    for (const m of fileTwArbColorHits) {
       fileCiFindings.push({
         file: rel,
         line: offsetToLine(twScanSurface, m.index),
@@ -6383,7 +6429,7 @@ function runSelfTest() {
       [
         'const E = styled.div`&::after { content: "${x ? "#ff00aa" : "var(--a)"}"; }`;',
         'const G = styled.div`&::after { content: "x ${y ? \'a"b\' : \'c\'}"; color: #112233; }`;',
-        'const B = styled.div`--custom: #ff00aa !important; color: var(--fg);`;',
+        'const B = styled.div`--custom: #ff00aa !important; color: var(--custom);`;',
         'export const Str = () => <div title=\'Use "--x": val\' style={{ color: "#778899", padding: "13px" }} />;',
       ].join("\n")
     );
@@ -6937,7 +6983,7 @@ function runSelfTest() {
 
     const r39SpacingDir = join(scratch, "r39-spacing");
     mkdirSync(r39SpacingDir, { recursive: true });
-    writeFileSync(join(r39SpacingDir, "a.css"), "@supports (padding: 13px) { .a { gap: 4px; } }\n");
+    writeFileSync(join(r39SpacingDir, "a.css"), "@supports (gap: 13px) { .a { padding: 13px; gap: 4px; } }\n");
     writeFileSync(
       join(r39SpacingDir, "Card.tsx"),
       [
@@ -6947,7 +6993,7 @@ function runSelfTest() {
       ].join("\n") + "\n"
     );
     const r39SpRes = scanTarget(r39SpacingDir);
-    assert.equal(r39SpRes.drift.offGridSpacingHits, 2, "R39 A2-L1/L2: must detect @supports (padding: 13px) and styled.div `${isBig ? 13 : 8}px`");
+    assert.equal(r39SpRes.drift.offGridSpacingHits, 2, "R39/R56: must mask @supports prelude while detecting body padding: 13px and styled.div `${isBig ? 13 : 8}px`");
 
     // Round 40 (R39-A2-M6 $extensions.mode-only tokens + R39-A2-L8 leading-dot fractional px like .5px):
     const r40ExtOnlyDoc = {
@@ -7577,6 +7623,95 @@ function runSelfTest() {
     assert.equal(r55TsxCaseScan.drift.offGridSpacingHits, 1, "R55 #7/#8: uppercase 13PX in TSX style must count off-grid spacing");
     assert.equal(r55TsxCaseScan.drift.tailwind.arbitraryColors, 2, "R55 #8: uppercase OKLCH/[Color:...] must count twArbitraryColors=2");
     assert.equal(r55TsxCaseScan.drift.tailwind.arbitrarySpacing, 1, "R55 #8: uppercase p-[13PX] must count twArbitrarySpacing=1");
+
+    // R56 A2-M4: multiline custom property value in JSX style object
+    const r56M4Dir = join(scratch, "r56-m4-multiline-var");
+    mkdirSync(r56M4Dir, { recursive: true });
+    writeFileSync(
+      join(r56M4Dir, "App.tsx"),
+      "export const Vars = () => <div style={{\n  '--brand':\n    '#ff00aa',\n  color: '#00aa11',\n}} />;\n",
+    );
+    const r56M4Scan = scanTarget(r56M4Dir);
+    assert.equal(r56M4Scan.drift.hardcodedColorHits, 1, "R56 A2-M4: multiline '--brand' custom prop skips while real color property counts 1");
+
+    // R56 A2-M5: tokenized Tailwind arbitrary colors must count token refs and not drift
+    const r56M5Dir = join(scratch, "r56-m5-tw-tokenized");
+    mkdirSync(r56M5Dir, { recursive: true });
+    writeFileSync(
+      join(r56M5Dir, "App.tsx"),
+      '<button className="bg-[hsl(var(--primary))] text-[oklch(var(--fg))] border-[color-mix(in_srgb,var(--a),transparent)]">Ok</button>\n',
+    );
+    const r56M5Scan = scanTarget(r56M5Dir);
+    assert.ok(r56M5Scan.drift.colorTokenRefs >= 1, "R56 A2-M5: tokenized arbitrary color must increment colorTokenRefs");
+    assert.equal(r56M5Scan.drift.tailwind.arbitraryColors, 0, "R56 A2-M5: tokenized arbitrary colors must not count twArbitraryColors");
+    assert.equal(r56M5Scan.drift.tokenCompliancePct, 100, "R56 A2-M5: tokenized arbitrary colors preserve tokenCompliancePct === 100");
+    assert.equal(
+      r56M5Scan.ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length,
+      0,
+      "R56 A2-M5: tokenized arbitrary colors must not emit dsaf/tailwind-arbitrary CI finding",
+    );
+
+    // R56 A2-M6: subgroup $extends inherits ancestor $type through extension chain
+    const r56M6Dir = join(scratch, "r56-m6-extends-type");
+    mkdirSync(r56M6Dir, { recursive: true });
+    writeFileSync(
+      join(r56M6Dir, "tokens.json"),
+      JSON.stringify({
+        color: {
+          $type: "color",
+          base: { bg: { $value: "#ffffff" }, fg: { $value: "#111111" } },
+        },
+        dark: {
+          color: { $extends: "{color.base}", accent: { $value: "#222222" } },
+        },
+      }),
+    );
+    const r56M6Scan = scanTarget(r56M6Dir);
+    assert.equal(r56M6Scan.dtcg.blockingIssues.length, 0, "R56 A2-M6: subgroup $extends chain must inherit ancestor $type without blocking issues");
+    assert.equal(r56M6Scan.dtcg.missingTypeIssues.length, 0, "R56 A2-M6: extended group siblings must inherit ancestor $type");
+    assert.equal(r56M6Scan.dtcg.typedCount, r56M6Scan.dtcg.tokenCount, "R56 A2-M6: all tokens including extended group inherit $type");
+
+    // R56 A2-M7: @supports / @container spacing preludes masked out of off-grid spacing scan
+    const r56M7Dir = join(scratch, "r56-m7-supports-spacing");
+    mkdirSync(r56M7Dir, { recursive: true });
+    writeFileSync(
+      join(r56M7Dir, "styles.css"),
+      "@supports (gap: 13px) {\n  .a { gap: 16px; }\n}\n@container (min-width: 391px) {\n  .b { padding: 16px; }\n}\n",
+    );
+    writeFileSync(
+      join(r56M7Dir, "Card.tsx"),
+      "import styled from 'styled-components';\nexport const Card = styled.div`\n  @supports (gap: 13px) { gap: 16px; }\n  @container (min-width: 391px) { padding: 16px; }\n`;\n",
+    );
+    const r56M7Scan = scanTarget(r56M7Dir);
+    assert.equal(r56M7Scan.drift.offGridSpacingHits, 0, "R56 A2-M7: @supports/@container preludes in CSS and styled-components must not emit off-grid spacing hits");
+
+    // R56 A2-L1: cross-file alias typedCount reflects combined merged resolution
+    const r56L1Dir = join(scratch, "r56-l1-crossfile-type");
+    mkdirSync(r56L1Dir, { recursive: true });
+    writeFileSync(
+      join(r56L1Dir, "tokens.base.json"),
+      JSON.stringify({ color: { $type: "color", primary: { $value: "#111111" } } }),
+    );
+    writeFileSync(
+      join(r56L1Dir, "tokens.semantic.json"),
+      JSON.stringify({ btn: { bg: { $value: "{color.primary}" } } }),
+    );
+    const r56L1Scan = scanTarget(r56L1Dir);
+    assert.equal(r56L1Scan.dtcg.tokenCount, 2, "R56 A2-L1: 2 total tokens across files");
+    assert.equal(r56L1Scan.dtcg.typedCount, 2, "R56 A2-L1: cross-file alias token inherits $type in combined typedCount");
+    assert.equal(r56L1Scan.dtcg.missingTypeIssues.length, 0, "R56 A2-L1: no missingTypeIssues when combined alias resolves $type");
+
+    // R56 A2-L2: createGlobalStyle custom properties register in definedVars & orphan checks; ${...} interpolations do not
+    const r56L2Dir = join(scratch, "r56-l2-global-style");
+    mkdirSync(r56L2Dir, { recursive: true });
+    writeFileSync(
+      join(r56L2Dir, "global.tsx"),
+      "import { createGlobalStyle, styled } from 'styled-components';\nexport const Global = createGlobalStyle`\n  :root { --brand-used: #111111; --brand-orphan: #222222; }\n  body { color: var(--brand-used); }\n`;\nexport const Fake = styled.div`content: \"${x ? '--fake: 1' : ''}\"; color: var(--brand-used);`;\n",
+    );
+    const r56L2Scan = scanTarget(r56L2Dir);
+    assert.equal(r56L2Scan.drift.definedCssVariables, 2, "R56 A2-L2: createGlobalStyle --brand-used/--brand-orphan register without counting ${...} --fake");
+    assert.equal(r56L2Scan.drift.semanticOrphanCount, 1, "R56 A2-L2: only --brand-orphan counts as orphan (not ${...} --fake)");
+    assert.ok(!r56L2Scan.drift.semanticOrphansSample.includes("--fake"), "R56 A2-L2 negative: ${...} interpolation must not emit --fake orphan");
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");
     return 0;

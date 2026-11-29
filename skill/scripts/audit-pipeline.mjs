@@ -18,7 +18,7 @@ import { scanTarget } from "./audit-tokens.mjs";
 import { compareVertices, renderMarkdown as renderFigmaMarkdown } from "./audit-figma-diff.mjs";
 import { checkTarget, discoverExternalDsCss } from "./dsaf-hook.mjs";
 import { assertWritableOutputDir, assertWritableOutputFile, CI_REPORT_VERSION, escMdCell, exitAfterStdoutFlush, formatGithubAnnotations, formatMdCodeSpan, formatSarif, isDirectCliEntry } from "./ci-report.mjs";
-import { parseArgs as parseRuntimeArgs } from "./audit-runtime.mjs";
+import { expandRouteTargets, parseArgs as parseRuntimeArgs } from "./audit-runtime.mjs";
 import { generatePersonas } from "./generate-personas.mjs";
 import { renderHtmlReport } from "./generate-html-report.mjs";
 import { diffScorecards } from "./audit-diff.mjs";
@@ -373,6 +373,7 @@ export function runAuditPipeline(opts = {}) {
     if (String(opts.routes).split(",").some((s) => !s.trim())) {
       throw new Error(`Parameter '--routes' must contain non-empty comma-separated route paths (got '${opts.routes}').`);
     }
+    expandRouteTargets([trimmedUrl], opts.routes);
   }
   if (trimmedUrl) {
     if (/^data:/i.test(trimmedUrl)) {
@@ -495,6 +496,12 @@ export function runAuditPipeline(opts = {}) {
       if (!existsSync(siblingIframe) || !statSync(siblingIframe).isFile()) {
         throw new Error(`Local Storybook index requires sibling iframe.html next to ${absSb}`);
       }
+      const storyEntries = Object.values(sbParsed.entries || sbParsed.stories || {}).filter(
+        (e) => e && typeof e === "object" && (e.type || "story") === "story" && typeof e.id === "string" && e.id.trim().length > 0
+      );
+      if (!trimmedUrl && storyEntries.length === 0) {
+        throw new Error(`Local Storybook index contains no story entries: ${absSb}`);
+      }
     }
   }
   if (trimmedCdp) {
@@ -505,6 +512,9 @@ export function runAuditPipeline(opts = {}) {
         throw new Error(`Invalid --cdp port: ${opts.cdp}`);
       }
     } else {
+      if (!/^(?:https?|wss?):\/\//i.test(rawCdp)) {
+        throw new Error(`Invalid --cdp endpoint (must start with http(s):// or ws(s)://): ${opts.cdp}`);
+      }
       let cu;
       try {
         cu = new URL(rawCdp);
@@ -1753,6 +1763,35 @@ function runSelfTest() {
         const resConflict = spawnSync(process.execPath, [pipeSelfPath, r43PipeDir, ...badFlags], { encoding: "utf8" });
         assert.equal(resConflict.status, 2, `R44 A3-L10: conflicting flags (${badFlags.join(" ")}) must exit 2`);
       }
+
+      // Round 56 (A3-M7 & A3-L3: upfront routes origin check, empty storybook stories, and malformed --cdp scheme before --out creation):
+      const r56BadOut1 = join(scratch, "r56-never-out-1");
+      assert.throws(
+        () => runAuditPipeline({ target: r43PipeDir, url: "https://example.com", routes: "https://evil.com/x", outDir: r56BadOut1 }),
+        /escapes target origin/i,
+        "R56 A3-M7: cross-origin --routes must fail upfront"
+      );
+      assert.equal(existsSync(r56BadOut1), false, "R56 A3-M7: failed --routes must not create --out");
+
+      const r56SbEmptyDir = join(scratch, "r56-sb-empty");
+      mkdirSync(r56SbEmptyDir, { recursive: true });
+      writeFileSync(join(r56SbEmptyDir, "index.json"), JSON.stringify({ entries: {} }));
+      writeFileSync(join(r56SbEmptyDir, "iframe.html"), "<html><body></body></html>");
+      const r56BadOut2 = join(scratch, "r56-never-out-2");
+      assert.throws(
+        () => runAuditPipeline({ target: r43PipeDir, storybook: join(r56SbEmptyDir, "index.json"), outDir: r56BadOut2 }),
+        /no story entries/i,
+        "R56 A3-M7: local Storybook with 0 stories must fail upfront"
+      );
+      assert.equal(existsSync(r56BadOut2), false, "R56 A3-M7: failed empty --storybook must not create --out");
+
+      const r56BadOut3 = join(scratch, "r56-never-out-3");
+      assert.throws(
+        () => runAuditPipeline({ target: r43PipeDir, cdp: "http:127.0.0.1:9222", outDir: r56BadOut3 }),
+        /http\(s\):\/\/ or ws\(s\):\/\//i,
+        "R56 A3-L3: schemeless http: --cdp must fail upfront"
+      );
+      assert.equal(existsSync(r56BadOut3), false, "R56 A3-L3: failed --cdp must not create --out");
     }
 
     console.log("AUDIT_PIPELINE_SELF_TEST_PASSED (recon + scoped tokens + personas + html + figma-diff + SARIF)");
