@@ -129,10 +129,11 @@ function isW3cDimensionObj(obj) {
 function hasNestedTokenDescendant(obj) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
   for (const [k, v] of Object.entries(obj)) {
-    if (k.startsWith("$") || k === "extensions") continue;
+    if ((k.startsWith("$") && k !== "$root") || k === "extensions") continue;
     if (v && typeof v === "object" && !Array.isArray(v)) {
       if (
         Object.prototype.hasOwnProperty.call(v, "$value") ||
+        typeof v.$ref === "string" ||
         (Object.prototype.hasOwnProperty.call(v, "value") && !isW3cDimensionObj(v)) ||
         (Boolean(getNodeExtModes(v)) && !hasNonMetaObjectChild(v)) ||
         hasNestedTokenDescendant(v)
@@ -518,12 +519,15 @@ function flattenTokensFromExpanded(expandedSource, extendsIssues = []) {
     const siblingHasToken = Object.entries(node).some(
       ([k, v]) =>
         k !== "value" &&
-        !k.startsWith("$") &&
+        (!k.startsWith("$") || k === "$root") &&
+        k !== "extensions" &&
         v &&
         typeof v === "object" &&
         !Array.isArray(v) &&
         (Object.prototype.hasOwnProperty.call(v, "$value") ||
+          typeof v.$ref === "string" ||
           (Object.prototype.hasOwnProperty.call(v, "value") && !isW3cDimensionObj(v)) ||
+          (Boolean(getNodeExtModes(v)) && !hasNonMetaObjectChild(v)) ||
           hasNestedTokenDescendant(v))
     );
     const hasLegacyLeafVal =
@@ -534,7 +538,9 @@ function flattenTokensFromExpanded(expandedSource, extendsIssues = []) {
         Array.isArray(rawLegacyVal) ||
         isW3cDimensionObj(rawLegacyVal) ||
         (!Object.prototype.hasOwnProperty.call(rawLegacyVal, "$value") &&
+          typeof rawLegacyVal.$ref !== "string" &&
           !Object.prototype.hasOwnProperty.call(rawLegacyVal, "value") &&
+          !(Boolean(getNodeExtModes(rawLegacyVal)) && !hasNonMetaObjectChild(rawLegacyVal)) &&
           !hasNestedTokenDescendant(rawLegacyVal)));
     const hasValue = hasDollarVal || hasLegacyLeafVal;
     const hasRef = Object.prototype.hasOwnProperty.call(node, "$ref");
@@ -3936,10 +3942,12 @@ export function scanTarget(targetPath, options = {}) {
             rel
           ) ||
           /(?:^|\/)(?:auth|oauth|oa|jwt|csrf|session|access|refresh|api|secret|bearer)\/.+\.json$/i.test(rel);
+        const isTokenRootDir = /^(?:tokens|design-tokens)$/i.test(basename(resolved));
         if (
           lower.endsWith(".json") &&
           (/\.tokens\.json$/.test(lower) ||
             /(?:^|[._-])tokens?(?:[._-][^/]*)?\.json$/.test(lower) ||
+            isTokenRootDir ||
             /(^|\/)(?:tokens|design-tokens)\/(?:.+\/)?[^/]+\.json$/i.test(rel)) &&
           !isAuthTokenJson &&
           !/(?:^|\/)(?:package|tsconfig[^/]*|.*schema.*|meta)\.json$/i.test(lower)
@@ -4159,11 +4167,11 @@ export function scanTarget(targetPath, options = {}) {
   const findTokenOrigin = (tokPath) => {
     if (leafOriginByPath.has(tokPath)) return leafOriginByPath.get(tokPath);
     const segs = String(tokPath || "").split(".");
-    for (let i = segs.length - 1; i >= 1; i--) {
+    for (let i = segs.length; i >= 1; i--) {
       const pref = segs.slice(0, i).join(".");
       if (extendsOriginByGroup.has(pref)) return extendsOriginByGroup.get(pref);
     }
-    for (let i = segs.length - 1; i >= 1; i--) {
+    for (let i = segs.length; i >= 1; i--) {
       const pref = segs.slice(0, i).join(".");
       if (groupOriginByPath.has(pref)) return groupOriginByPath.get(pref);
     }
@@ -8140,6 +8148,47 @@ function runSelfTest() {
       const r62RootAudit = scanTarget(r62RootDir);
       assert.equal(r62RootAudit.filesScanned.tokenJson, 1, "R62 #9: scanTarget directory scan must discover $root-only DTCG file");
       assert.equal(r62RootAudit.dtcg.tokenCount, 1, "R62 #9: scanTarget directory scan must audit $root-only DTCG tokens");
+    }
+
+    // R63 #7 ($root + value sibling, singleValueGroup.value.$root, metric.value.$ref), #9 (direct tokens/ root dir), #11 (findTokenOrigin i=segs.length):
+    {
+      const r63ShapesDir = join(scratch, "r63-shapes");
+      mkdirSync(r63ShapesDir, { recursive: true });
+      writeFileSync(
+        join(r63ShapesDir, "tokens.json"),
+        JSON.stringify({
+          palette: { brand: { $type: "color", $value: "#1d4ed8" } },
+          card: { value: 12, primary: { $root: { $type: "color", $value: "#2563eb" } } },
+          singleValueGroup: { value: { $root: { $type: "color", $value: "#0f172a" } } },
+          metric: { value: { $ref: "#/palette/brand/$value" } },
+        })
+      );
+      const r63ShapesRes = scanTarget(r63ShapesDir);
+      assert.equal(r63ShapesRes.dtcg.tokenCount, 4, "R63 #7: card.primary.$root, singleValueGroup.value.$root, and metric.value.$ref must all count");
+      assert.equal(r63ShapesRes.dtcg.aliasCount, 1, "R63 #7: metric.value.$ref must resolve as alias");
+      assert.equal(r63ShapesRes.dtcg.blockingIssues.length, 0);
+
+      const r63TokRoot = join(scratch, "r63-dir", "tokens");
+      mkdirSync(r63TokRoot, { recursive: true });
+      writeFileSync(join(r63TokRoot, "colors.json"), JSON.stringify({ color: { brand: { $type: "color", $value: "#1d4ed8" } } }));
+      const r63DirRes = scanTarget(r63TokRoot);
+      assert.equal(r63DirRes.filesScanned.tokenJson, 1, "R63 #9: direct tokens/ target must discover plain colors.json");
+      assert.equal(r63DirRes.dtcg.tokenCount, 1);
+
+      const r63OriginDir = join(scratch, "r63-origin");
+      mkdirSync(r63OriginDir, { recursive: true });
+      writeFileSync(
+        join(r63OriginDir, "base.tokens.json"),
+        JSON.stringify({ card: { $root: { $type: "color", $value: "#ffffff" }, border: { $type: "color", $value: "#cccccc" } } })
+      );
+      writeFileSync(
+        join(r63OriginDir, "dark.tokens.json"),
+        JSON.stringify({ dark: { card: { $extends: "{card}", $root: { $value: "#111111" }, border: { $value: "#333333" } } } })
+      );
+      const r63OriginRes = scanTarget(r63OriginDir);
+      const darkReport = (r63OriginRes.dtcgFiles || []).find((f) => f.file === "dark.tokens.json");
+      assert.ok(darkReport, "R63 #11: dark.tokens.json report must exist");
+      assert.equal(darkReport.tokenCount, 2, "R63 #11: $extends-inherited $root token dark.card must attribute to dark.tokens.json");
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

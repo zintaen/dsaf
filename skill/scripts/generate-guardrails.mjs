@@ -5844,6 +5844,38 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
     styleAttrRe.lastIndex = matchEnd;
   }
 
+  const afterStyleAttrs = chars.join("");
+  const cssAttrRe = /(?<![:-\\w])css\\s*=\\s*(?=["'])/g;
+  let cm;
+  while ((cm = cssAttrRe.exec(afterStyleAttrs)) !== null) {
+    const valPos = cm.index + cm[0].length;
+    const tag = findContainingOpenTag(cm.index);
+    const sp = tag ? tag.attrStrSpans.find(([as]) => as === valPos) : null;
+    if (inJsStr(cm.index) || !sp || inPreSvg(cm.index)) {
+      cssAttrRe.lastIndex = cm.index + 3;
+      continue;
+    }
+    const matchEnd = sp[1];
+    const attrCss = afterStyleAttrs.slice(sp[0] + 1, sp[1] - 1);
+    const attrBaseLine = lineAtSrc(afterStyleAttrs, sp[0] + 1);
+    if (isSvelte && attrCss.includes("{")) {
+      collectSvelteQuotedWaivers(attrCss, attrBaseLine);
+      const strippedAttr = stripStaticCssInSvelteQuoted(attrCss);
+      const colorAttr = stripTokenBlocks(extractColorsFromSvelteQuoted(strippedAttr), false);
+      pushStyleChunk(maskCssNonColorHashes(maskCssUrls(colorAttr), false), attrBaseLine);
+      pushImpChunk(stripTokenBlocks(extractImportantFromSvelteQuoted(strippedAttr), false), attrBaseLine);
+    } else {
+      const staticCmts = [];
+      const noStaticCmts = stripComments(attrCss, true, false, false, false, (kd, s0, e0, t0) => staticCmts.push({ kind: kd, start: s0, end: e0, text: t0 }), 0);
+      if (staticCmts.length > 0) mergeWaivedFromCss(attrCss, staticCmts, attrBaseLine);
+      const cleanCssAttr = maskCssQuotedStrings(stripCssCustomPropDefs(stripTokenBlocks(noStaticCmts, false), false, false));
+      pushStyleChunk(maskCssNonColorHashes(maskCssUrls(cleanCssAttr), false), attrBaseLine);
+      pushImpChunk(cleanCssAttr, attrBaseLine);
+    }
+    maskRange(chars, cm.index, matchEnd);
+    cssAttrRe.lastIndex = matchEnd;
+  }
+
   return {
     styleSurface: styleChunks.map((c) => c.text).join("\\n"),
     styleChunks,
@@ -6356,9 +6388,181 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     }
   }
 
-  for (const m of s.matchAll(/(?<![a-zA-Z0-9_$.])(?:cn|clsx|classNames|classnames|cx|twMerge|twJoin|cva|tv)\\b/g)) {
+  const splitTwTopLevel = (str, startI, endI, sep = ",") => {
+    const parts = [];
+    let cur = startI;
+    let p = 0;
+    let b = 0;
+    let br = 0;
+    let q = null;
+    let ls = "";
+    const BT = String.fromCharCode(96);
+    for (let k = startI; k < endI; k++) {
+      const kc = str[k];
+      if (q) {
+        if (kc === "\\\\" && k + 1 < endI) { k++; continue; }
+        if (q === BT && kc === "$" && k + 1 < endI && str[k + 1] === "{") {
+          const se = findBalancedDelimEnd(str, k + 1, "{", "}");
+          if (se !== -1 && se < endI) { ls = "}"; k = se; continue; }
+        }
+        if (kc === q || (q !== BT && kc === "\\n")) { q = null; ls = kc; }
+        continue;
+      }
+      const reEnd = skipJsRegexLiteral(str, k, ls, startI);
+      if (reEnd !== -1 && reEnd <= endI) { ls = "/"; k = reEnd - 1; continue; }
+      if (kc === '"' || kc === "'" || kc === BT) q = kc;
+      else if (kc === "(") { p++; ls = kc; }
+      else if (kc === ")") { p = Math.max(0, p - 1); ls = kc; }
+      else if (kc === "[") { b++; ls = kc; }
+      else if (kc === "]") { b = Math.max(0, b - 1); ls = kc; }
+      else if (kc === "{") { br++; ls = kc; }
+      else if (kc === "}") { br = Math.max(0, br - 1); ls = kc; }
+      else if (sep === "," && kc === "," && p === 0 && b === 0 && br === 0) {
+        parts.push([cur, k]);
+        cur = k + 1;
+        ls = ",";
+      } else if (!/\\s/.test(kc)) {
+        ls = kc;
+      }
+    }
+    parts.push([cur, endI]);
+    return parts;
+  };
+  const findTwTopColon = (str, startI, endI) => {
+    let p = 0;
+    let b = 0;
+    let br = 0;
+    let q = null;
+    let ls = "";
+    const BT = String.fromCharCode(96);
+    for (let k = startI; k < endI; k++) {
+      const kc = str[k];
+      if (q) {
+        if (kc === "\\\\" && k + 1 < endI) { k++; continue; }
+        if (q === BT && kc === "$" && k + 1 < endI && str[k + 1] === "{") {
+          const se = findBalancedDelimEnd(str, k + 1, "{", "}");
+          if (se !== -1 && se < endI) { ls = "}"; k = se; continue; }
+        }
+        if (kc === q || (q !== BT && kc === "\\n")) { q = null; ls = kc; }
+        continue;
+      }
+      const reEnd = skipJsRegexLiteral(str, k, ls, startI);
+      if (reEnd !== -1 && reEnd <= endI) { ls = "/"; k = reEnd - 1; continue; }
+      if (kc === '"' || kc === "'" || kc === BT) q = kc;
+      else if (kc === "(") { p++; ls = kc; }
+      else if (kc === ")") { p = Math.max(0, p - 1); ls = kc; }
+      else if (kc === "[") { b++; ls = kc; }
+      else if (kc === "]") { b = Math.max(0, b - 1); ls = kc; }
+      else if (kc === "{") { br++; ls = kc; }
+      else if (kc === "}") { br = Math.max(0, br - 1); ls = kc; }
+      else if (kc === ":" && p === 0 && b === 0 && br === 0) {
+        return k;
+      } else if (!/\\s/.test(kc)) {
+        ls = kc;
+      }
+    }
+    return -1;
+  };
+  const scanCvaCompoundArr = (str, ns, ne, baseLn, absBase) => {
+    let cl = ns;
+    let cr = ne;
+    while (cl < cr && /\\s/.test(str[cl])) cl++;
+    while (cr > cl && /\\s/.test(str[cr - 1])) cr--;
+    if (cl >= cr) return;
+    if (str[cl] === "(" && findBalancedDelimEnd(str, cl, "(", ")") === cr - 1) {
+      scanCvaCompoundArr(str, cl + 1, cr - 1, baseLn, absBase);
+      return;
+    }
+    if (str[cl] === "[") {
+      const brEnd = findBalancedDelimEnd(str, cl, "[", "]");
+      if (brEnd !== -1 && (brEnd === cr - 1 || /^\\s*(?:as|satisfies)\\b/.test(str.slice(brEnd + 1, cr)))) {
+        cr = brEnd + 1;
+      }
+    }
+    if (str[cl] !== "[" || findBalancedDelimEnd(str, cl, "[", "]") !== cr - 1) return;
+    for (const [as0, ae0] of splitTwTopLevel(str, cl + 1, cr - 1, ",")) {
+      let al = as0;
+      let ar = ae0;
+      while (al < ar && /\\s/.test(str[al])) al++;
+      while (ar > al && /\\s/.test(str[ar - 1])) ar--;
+      if (al >= ar) continue;
+      if (str[al] === "{") {
+        const objEnd = findBalancedDelimEnd(str, al, "{", "}");
+        if (objEnd !== -1 && (objEnd === ar - 1 || /^\\s*(?:as|satisfies)\\b/.test(str.slice(objEnd + 1, ar)))) {
+          ar = objEnd + 1;
+        }
+      }
+      if (str[al] !== "{" || findBalancedDelimEnd(str, al, "{", "}") !== ar - 1) continue;
+      for (const [aes, aee] of splitTwTopLevel(str, al + 1, ar - 1, ",")) {
+        let aeL = aes;
+        let aeR = aee;
+        while (aeL < aeR && /\\s/.test(str[aeL])) aeL++;
+        while (aeR > aeL && /\\s/.test(str[aeR - 1])) aeR--;
+        if (aeL >= aeR || str.startsWith("...", aeL)) continue;
+        const acIdx = findTwTopColon(str, aeL, aeR);
+        if (acIdx === -1) continue;
+        const aKey = str.slice(aeL, acIdx).trim().replace(/^["']|["']$/g, "");
+        if (aKey === "class" || aKey === "className") {
+          scanCvaConfigVal(str, acIdx + 1, aeR, baseLn, false, absBase);
+        }
+      }
+    }
+  };
+  const scanCvaConfigVal = (str, ns, ne, baseLn, isTopConfig, absBase) => {
+    let l = ns;
+    let r = ne;
+    while (l < r && /\\s/.test(str[l])) l++;
+    while (r > l && /\\s/.test(str[r - 1])) r--;
+    if (l >= r) return;
+    if (str[l] === "(" && findBalancedDelimEnd(str, l, "(", ")") === r - 1) {
+      scanCvaConfigVal(str, l + 1, r - 1, baseLn, isTopConfig, absBase);
+      return;
+    }
+    if (str[l] === "{") {
+      const objEnd = findBalancedDelimEnd(str, l, "{", "}");
+      if (objEnd !== -1 && (objEnd === r - 1 || /^\\s*(?:as|satisfies)\\b/.test(str.slice(objEnd + 1, r)))) {
+        for (const [es, ee] of splitTwTopLevel(str, l + 1, objEnd, ",")) {
+          let eL = es;
+          let eR = ee;
+          while (eL < eR && /\\s/.test(str[eL])) eL++;
+          while (eR > eL && /\\s/.test(str[eR - 1])) eR--;
+          if (eL >= eR || str.startsWith("...", eL)) continue;
+          const cIdx = findTwTopColon(str, eL, eR);
+          if (cIdx === -1) continue;
+          const rawKey = str.slice(eL, cIdx).trim().replace(/^["']|["']$/g, "");
+          if (isTopConfig && rawKey === "defaultVariants") continue;
+          if (isTopConfig && (rawKey === "compoundVariants" || rawKey === "compoundSlots")) {
+            scanCvaCompoundArr(str, cIdx + 1, eR, baseLn, absBase);
+            continue;
+          }
+          scanCvaConfigVal(str, cIdx + 1, eR, baseLn, false, absBase);
+        }
+        return;
+      }
+    }
+    if (str[l] === "[") {
+      const arrEnd = findBalancedDelimEnd(str, l, "[", "]");
+      if (arrEnd !== -1 && (arrEnd === r - 1 || /^\\s*(?:as|satisfies)\\b/.test(str.slice(arrEnd + 1, r)))) {
+        for (const [es, ee] of splitTwTopLevel(str, l + 1, arrEnd, ",")) {
+          scanCvaConfigVal(str, es, ee, baseLn, false, absBase);
+        }
+        return;
+      }
+    }
+    maskRanges.push([absBase + l, absBase + r]);
+    const valBaseLine = baseLn + lineAtOff(str, l) - 1;
+    for (const ch of extractJsStringChunks(str.slice(l, r), false)) {
+      pushTwChunk(
+        String(ch.text || "").replace(/\\\\([\\\\nrtfv])/g, (m0, c0) => (c0 === "\\\\" ? m0 : "  ")),
+        valBaseLine + ch.lineDelta
+      );
+    }
+  };
+
+  for (const m of s.matchAll(/(?<![a-zA-Z0-9_$.])(cn|clsx|classNames|classnames|cx|twMerge|twJoin|cva|tv)\\b/g)) {
     if (inProse(m.index) || inJsStr(m.index)) continue;
     if (coveredRanges.some(([cs, ce]) => m.index >= cs && m.index < ce)) continue;
+    const helperName = m[1];
     let pos = m.index + m[0].length;
     while (pos < s.length && /\\s/.test(s[pos])) pos++;
     pos = skipOptionalTsGeneric(s, pos);
@@ -6369,9 +6573,25 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     const closeP = findBalancedParenEnd(s, openP);
     if (closeP !== -1) {
       coveredRanges.push([openP, closeP + 1]);
-      maskRanges.push([openP + 1, closeP]);
       const hBase = lineAtOff(s, openP + 1);
-      scanTwExprWithWaivers(s.slice(openP + 1, closeP), hBase);
+      if (helperName === "cva" || helperName === "tv") {
+        const innerRaw = s.slice(openP + 1, closeP);
+        const cmts = [];
+        const clean = stripComments(innerRaw, false, true, true, false, (kd, s0, e0, t0) => cmts.push({ kind: kd, start: s0, end: e0, text: t0 }), 0);
+        if (cmts.length > 0) deferredTwWaivers.push({ src: innerRaw, comments: cmts, baseLine: hBase });
+        const args = splitTwTopLevel(clean, 0, clean.length, ",");
+        if (helperName === "tv") {
+          if (args.length > 0) scanCvaConfigVal(clean, args[0][0], args[0][1], hBase, true, openP + 1);
+        } else {
+          if (args.length > 0) scanCvaConfigVal(clean, args[0][0], args[0][1], hBase, false, openP + 1);
+          for (const [as0, ae0] of args.slice(1)) {
+            scanCvaConfigVal(clean, as0, ae0, hBase, true, openP + 1);
+          }
+        }
+      } else {
+        maskRanges.push([openP + 1, closeP]);
+        scanTwExprWithWaivers(s.slice(openP + 1, closeP), hBase);
+      }
     }
   }
 
@@ -10544,6 +10764,48 @@ export const Logo = () => (
       const r62UrlOuterRes = runGate(checker, r62UrlOuterFile);
       assert.equal(r62UrlOuterRes.status, 1);
       assert.match(r62UrlOuterRes.stdout, /styleColors=1\b/, `R62 #5: outer rgb() alongside url() must still count styleColors=1: ${r62UrlOuterRes.stdout}`);
+
+      // R63 #3 (quoted css="..." attr) & #5 (cva/tv variants/defaultVariants/compoundVariants keys vs values):
+      const r63CssQuotedFail = join(r48Dir, "R63CssQuotedFail.tsx");
+      writeFileSync(r63CssQuotedFail, 'export const Q = () => <div css="color: #ff00aa; background: rgb(1, 2, 3) !important;" />;\n');
+      const r63CssFailRes = runGate(checker, r63CssQuotedFail);
+      assert.equal(r63CssFailRes.status, 1, `R63 #3: quoted css="..." hardcoded colors + !important must fail guardrails: ${r63CssFailRes.stdout}`);
+      assert.match(r63CssFailRes.stdout, /styleColors=2\b/, `R63 #3: expected styleColors=2: ${r63CssFailRes.stdout}`);
+      assert.match(r63CssFailRes.stdout, /important=1\b/, `R63 #3: expected important=1: ${r63CssFailRes.stdout}`);
+
+      const r63CvaTvClean = join(r48Dir, "R63CvaTvClean.tsx");
+      writeFileSync(
+        r63CvaTvClean,
+        [
+          'const btn = cva("px-2", {',
+          '  variants: { "w-[13px]": { "bg-[#ff00aa]": "px-2" } },',
+          '  defaultVariants: { "w-[13px]": "bg-[#ff00aa]" },',
+          '  compoundVariants: [{ tone: "bg-[#ff00aa]", class: "px-2" }],',
+          "});",
+          'const slotBtn = tv({',
+          '  base: "px-2",',
+          '  variants: { "w-[13px]": { "bg-[#ff00aa]": "px-2" } },',
+          '  defaultVariants: { "w-[13px]": "bg-[#ff00aa]" },',
+          '  compoundVariants: [{ tone: "bg-[#ff00aa]", className: "px-2" }],',
+          '}, { twMergeConfig: { theme: { spacing: ["13px"] } } });',
+        ].join("\n") + "\n"
+      );
+      assert.equal(runGate(checker, r63CvaTvClean).status, 0, "R63 #5: cva/tv variant keys, defaultVariants, and compoundVariants discriminators must stay clean");
+
+      const r63CvaTvBad = join(r48Dir, "R63CvaTvBad.tsx");
+      writeFileSync(
+        r63CvaTvBad,
+        [
+          'const btn = cva("p-[13px]", {',
+          '  variants: { size: { sm: "w-[13px]" } },',
+          '  compoundVariants: [{ size: "sm", class: "bg-[#ff00aa]" }],',
+          "});",
+          'const slotBtn = tv({ base: "m-[15px]", compoundVariants: [{ size: "sm", className: "bg-[#112233]" }] });',
+        ].join("\n") + "\n"
+      );
+      const r63CvaBadRes = runGate(checker, r63CvaTvBad);
+      assert.equal(r63CvaBadRes.status, 1, `R63 #5: real cva/tv arbitrary classes in base/variants/compoundVariants.class must fail: ${r63CvaBadRes.stdout}`);
+      assert.match(r63CvaBadRes.stdout, /twArbitrary=5\b/, `R63 #5: expected twArbitrary=5: ${r63CvaBadRes.stdout}`);
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

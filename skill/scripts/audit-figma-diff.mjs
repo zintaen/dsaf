@@ -1185,10 +1185,11 @@ function hasNonMetaObjectChild(node) {
 function hasNestedTokenDescendant(obj) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
   for (const [k, v] of Object.entries(obj)) {
-    if (k.startsWith("$") || k === "extensions") continue;
+    if ((k.startsWith("$") && k !== "$root") || k === "extensions") continue;
     if (v && typeof v === "object" && !Array.isArray(v)) {
       if (
         Object.prototype.hasOwnProperty.call(v, "$value") ||
+        typeof v.$ref === "string" ||
         (Object.prototype.hasOwnProperty.call(v, "value") && !isW3cDimensionObj(v)) ||
         (Boolean(getExtModes(v)) && !hasNonMetaObjectChild(v)) ||
         hasNestedTokenDescendant(v)
@@ -1224,12 +1225,15 @@ function flattenGenericTokens(node, prefix = [], out = new Map(), rawAliases = n
   const siblingHasToken = Object.entries(node).some(
     ([k, v]) =>
       k !== "value" &&
-      !k.startsWith("$") &&
+      (!k.startsWith("$") || k === "$root") &&
+      k !== "extensions" &&
       v &&
       typeof v === "object" &&
       !Array.isArray(v) &&
       (Object.prototype.hasOwnProperty.call(v, "$value") ||
+        typeof v.$ref === "string" ||
         (Object.prototype.hasOwnProperty.call(v, "value") && !isW3cDimensionObj(v)) ||
+        (Boolean(getExtModes(v)) && !hasNonMetaObjectChild(v)) ||
         hasNestedTokenDescendant(v))
   );
   const isUnwrappedStructuredLeaf =
@@ -1243,7 +1247,9 @@ function flattenGenericTokens(node, prefix = [], out = new Map(), rawAliases = n
       Array.isArray(rawLegacyVal) ||
       isW3cStructuredValueObj(rawLegacyVal) ||
       (!Object.prototype.hasOwnProperty.call(rawLegacyVal, "$value") &&
+        typeof rawLegacyVal.$ref !== "string" &&
         !Object.prototype.hasOwnProperty.call(rawLegacyVal, "value") &&
+        !(Boolean(getExtModes(rawLegacyVal)) && !hasNonMetaObjectChild(rawLegacyVal)) &&
         !hasNestedTokenDescendant(rawLegacyVal)));
   const hasVal = hasDollarVal || hasLegacyLeafVal || isUnwrappedStructuredLeaf;
   const hasRef = typeof node.$ref === "string";
@@ -2264,7 +2270,26 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
         !isRawTokenLeaf(existing) &&
         !isRawTokenLeaf(v)
       ) {
-        mergeRawTokenTrees(existing, v);
+        const exType = Object.prototype.hasOwnProperty.call(existing, "$type")
+          ? existing.$type
+          : typeof existing.type === "string"
+          ? existing.type
+          : null;
+        const inType = Object.prototype.hasOwnProperty.call(v, "$type")
+          ? v.$type
+          : typeof v.type === "string"
+          ? v.type
+          : null;
+        if (exType !== inType) {
+          delete existing.$type;
+          if (typeof existing.type === "string") delete existing.type;
+          const cleanV = { ...v };
+          delete cleanV.$type;
+          if (typeof cleanV.type === "string") delete cleanV.type;
+          mergeRawTokenTrees(existing, cleanV);
+        } else {
+          mergeRawTokenTrees(existing, v);
+        }
       } else if (!Object.prototype.hasOwnProperty.call(target, k)) {
         target[k] = v && typeof v === "object" && !Array.isArray(v) ? structuredClone(v) : v;
       }
@@ -2361,10 +2386,12 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
               /(?:^|[/_.-])(?:auth|oauth|oa|jwt|csrf|session|access|refresh|api|secret|bearer|snooze|reset|verify|invite)[/_.-]?tokens?(?:[._-][^/]*)?\.json$/i.test(rel) ||
               /(?:^|\/)(?:auth|oauth|oa|jwt|csrf|session|access|refresh|api|secret|bearer)\/.+\.json$/i.test(rel));
           if (isAuthTokenJson) continue;
+          const isTokenRootDir = /^(?:tokens|design-tokens)$/i.test(basename(resolve(dir)));
           if (
             low.endsWith(".json") &&
             (/\.tokens\.json$/.test(low) ||
               /(?:^|[._-])tokens?(?:[._-][^/]*)?\.json$/.test(low) ||
+              isTokenRootDir ||
               /(^|\/)(?:tokens|design-tokens)\/(?:.+\/)?[^/]+\.json$/i.test(rel)) &&
             !/(?:^|\/)(?:package|tsconfig[^/]*|.*schema.*|meta)\.json$/i.test(low)
           ) {
@@ -2568,7 +2595,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
       }
       return copy;
     };
-    const materializeInheritedTypes = (node, inheritedType = "") => {
+    const materializeInheritedTypes = (node, inheritedType = "", isRoot = true) => {
       if (!node || typeof node !== "object" || Array.isArray(node)) return node;
       const ownType = String(node.$type || (typeof node.type === "string" ? node.type : "") || "").trim();
       const effType = ownType || inheritedType;
@@ -2579,12 +2606,17 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
       }
       const hasExtends = typeof node.$extends === "string";
       const outNode = {};
+      if (!isRoot && !ownType && effType && !hasExtends) {
+        outNode.$type = effType;
+      }
       for (const [k, v] of Object.entries(node)) {
-        if ((k === "$type" || (k === "type" && typeof v === "string")) && !hasExtends) continue;
-        if (k === "$extensions" || k === "extensions" || k.startsWith("$")) {
+        if (isRoot && (k === "$type" || (k === "type" && typeof v === "string")) && !hasExtends) continue;
+        if (k === "$root" && v && typeof v === "object" && !Array.isArray(v)) {
+          outNode[k] = materializeInheritedTypes(v, effType, false);
+        } else if (k === "$extensions" || k === "extensions" || k.startsWith("$")) {
           outNode[k] = v && typeof v === "object" ? structuredClone(v) : v;
         } else if (v && typeof v === "object" && !Array.isArray(v)) {
-          outNode[k] = materializeInheritedTypes(v, effType);
+          outNode[k] = materializeInheritedTypes(v, effType, false);
         } else {
           outNode[k] = v;
         }
@@ -5797,6 +5829,58 @@ function runSelfTest() {
       const r62NoiseCmp = compareVertices({ figmaPath: r62NoiseFig, tokensArg: r62NoiseDir });
       assert.equal(r62NoiseCmp.summary.detectedPrefix, null, "R62 #11: unrelated CSS utility prefix must not false-detect when zero bare keys overlap");
       assert.equal(r62NoiseCmp.summary.codeOnlyCount, 2);
+    }
+
+    // R63 #7 ($root + value sibling, singleValueGroup.value.$root, metric.value.$ref), #9 (direct tokens/ root), #10 ($type preserved for $extends):
+    {
+      const r63ShapeTok = join(scratch, "r63-shapes.tokens.json");
+      const r63ShapeFig = join(scratch, "r63-shapes.fig.json");
+      writeFileSync(
+        r63ShapeTok,
+        JSON.stringify({
+          palette: { brand: { $type: "color", $value: "#1d4ed8" } },
+          card: { value: 12, primary: { $root: { $type: "color", $value: "#2563eb" } } },
+          singleValueGroup: { value: { $root: { $type: "color", $value: "#0f172a" } } },
+          metric: { value: { $ref: "#/palette/brand/$value" } },
+        })
+      );
+      writeFileSync(
+        r63ShapeFig,
+        JSON.stringify({
+          "palette.brand": "#1d4ed8",
+          "card.value": "12",
+          "card.primary": "#2563eb",
+          "singleValueGroup.value": "#0f172a",
+          "metric.value": "#1d4ed8",
+        })
+      );
+      const r63ShapeCmp = compareVertices({ figmaPath: r63ShapeFig, tokensArg: r63ShapeTok });
+      assert.equal(r63ShapeCmp.summary.matchedCount, 5, "R63 #7: $root sibling, singleValueGroup.value.$root, and metric.value.$ref must all match");
+      assert.equal(r63ShapeCmp.summary.designOnlyCount, 0);
+      assert.equal(r63ShapeCmp.summary.codeOnlyCount, 0);
+
+      const r63TokRoot = join(scratch, "r63-dir", "tokens");
+      const r63DirFig = join(scratch, "r63-dir.fig.json");
+      mkdirSync(r63TokRoot, { recursive: true });
+      writeFileSync(join(r63TokRoot, "colors.json"), JSON.stringify({ color: { brand: { $type: "color", $value: "#1d4ed8" } } }));
+      writeFileSync(r63DirFig, JSON.stringify({ "color.brand": "#1d4ed8" }));
+      const r63DirCmp = compareVertices({ figmaPath: r63DirFig, tokensArg: r63TokRoot });
+      assert.equal(r63DirCmp.summary.matchedCount, 1, "R63 #9: --tokens pointing directly at tokens/ must discover plain colors.json");
+      assert.equal(r63DirCmp.summary.codeOnlyCount, 0);
+
+      const r63ExtTok = join(scratch, "r63-extends-type.tokens.json");
+      const r63ExtFig = join(scratch, "r63-extends-type.fig.json");
+      writeFileSync(
+        r63ExtTok,
+        JSON.stringify({
+          typography: { $type: "fontWeight", bold: { $value: 700 } },
+          heading: { $extends: "{typography}", heavy: { $value: 900 } },
+        })
+      );
+      writeFileSync(r63ExtFig, JSON.stringify({ "typography.bold": "700", "heading.heavy": "900" }));
+      const r63ExtCmp = compareVertices({ figmaPath: r63ExtFig, tokensArg: r63ExtTok });
+      assert.equal(r63ExtCmp.summary.matchedCount, 2, "R63 #10: $extends target group must retain $type fontWeight instead of converting 900 to 900px");
+      assert.equal(r63ExtCmp.summary.valueDriftCount, 0);
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

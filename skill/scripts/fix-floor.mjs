@@ -3148,6 +3148,36 @@ function runSelfTest() {
       assert.match(readFileSync(r62HtmFile, "utf8"), /<VIDEO muted playsinline autoplay src="hero\.mp4"><\/VIDEO>/);
     }
 
+    // R63 #1 (preserve cva compoundVariants discriminators), #2 (fix TS generic helpers), #4 (fix uppercase HTML CLASS=):
+    {
+      const r63Dir = join(scratch, "r63-tests");
+      mkdirSync(r63Dir, { recursive: true });
+
+      const r63CvaOk = join(r63Dir, "cva-compound.tsx");
+      const r63CvaOrig =
+        'export const b = cva("px-2", { compoundVariants: [{ mode: "outline-none", size: "w-[100vw]", motion: "transition-all", class: "px-2" }] });\n';
+      writeFileSync(r63CvaOk, r63CvaOrig);
+      const r63CvaRes = applyFloorFixes(r63CvaOk, { dryRun: false });
+      assert.equal(r63CvaRes.beforeFloor, 0, "R63 #1: cva compoundVariants discriminators must not trigger Floor or edits");
+      assert.equal(r63CvaRes.patchesApplied, 0);
+      assert.equal(readFileSync(r63CvaOk, "utf8"), r63CvaOrig);
+
+      const r63GenFile = join(r63Dir, "gen-helpers.tsx");
+      writeFileSync(
+        r63GenFile,
+        'export const a = cva<Props>("outline-none transition-all w-[100vw]");\nexport const b = cn<string>("outline-none");\n'
+      );
+      const r63GenRes = applyFloorFixes(r63GenFile, { dryRun: false });
+      assert.equal(r63GenRes.beforeFloor, 4, "R63 #2: cva<Props> and cn<string> must detect 4 Floor issues");
+      assert.equal(r63GenRes.afterFloor, 0, "R63 #2: generic TW helpers must be cleanly remediated");
+
+      const r63HtmlFile = join(r63Dir, "upper.html");
+      writeFileSync(r63HtmlFile, '<button CLASS="outline-none transition-all w-[100vw]">Go</button>\n');
+      const r63HtmlRes = applyFloorFixes(r63HtmlFile, { dryRun: false });
+      assert.equal(r63HtmlRes.beforeFloor, 3, "R63 #4: uppercase HTML CLASS= must detect 3 Floor issues");
+      assert.equal(r63HtmlRes.afterFloor, 0, "R63 #4: uppercase HTML CLASS= must be cleanly remediated");
+    }
+
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");
     return 0;
   } finally {

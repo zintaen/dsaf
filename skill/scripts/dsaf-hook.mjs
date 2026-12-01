@@ -3117,6 +3117,46 @@ export function extractClassAttributes(src, options = {}) {
   const normalizeJsEscapedWsPreservingLen = (rawStr) =>
     String(rawStr || "").replace(/\\([\\nrtfv])/g, (m, ch) => (ch === "\\" ? m : "  "));
 
+  function skipOptionalTsGenericAt(idx) {
+    let gp = idx;
+    while (gp < s.length && /\s/.test(s[gp])) gp++;
+    if (s[gp] !== "<") return gp;
+    let angle = 1;
+    let gq = null;
+    let gParen = 0;
+    let gBrack = 0;
+    let gBrace = 0;
+    gp++;
+    while (gp < s.length && angle > 0) {
+      const gc = s[gp];
+      if (gq) {
+        if (gc === "\\" && gp + 1 < s.length) {
+          gp += 2;
+          continue;
+        }
+        if (gc === gq) gq = null;
+        gp++;
+        continue;
+      }
+      if (gc === '"' || gc === "'" || gc === "`") gq = gc;
+      else if (gc === "(") gParen++;
+      else if (gc === ")") gParen = Math.max(0, gParen - 1);
+      else if (gc === "[") gBrack++;
+      else if (gc === "]") gBrack = Math.max(0, gBrack - 1);
+      else if (gc === "{") gBrace++;
+      else if (gc === "}") gBrace = Math.max(0, gBrace - 1);
+      else if (gParen === 0 && gBrack === 0 && gBrace === 0) {
+        if (gc === "<") angle++;
+        else if (gc === ">" && s[gp - 1] !== "=") angle--;
+        else if (gc === ";") return -1;
+      }
+      gp++;
+    }
+    if (angle !== 0) return -1;
+    while (gp < s.length && /\s/.test(s[gp])) gp++;
+    return gp;
+  }
+
   const scanExpr = (start, end, isCond, results) => {
     let l = start;
     let r = end;
@@ -3440,10 +3480,10 @@ export function extractClassAttributes(src, options = {}) {
       }
       return;
     }
-    const helperMatch = /^(?:cn|clsx|cx|twMerge|twJoin|classNames|classnames)\s*\(/.exec(s.slice(l, r));
+    const helperMatch = /^(?:cn|clsx|cx|twMerge|twJoin|classNames|classnames)\b/.exec(s.slice(l, r));
     if (helperMatch) {
-      const openP = l + helperMatch[0].length - 1;
-      if (findBalancedDelimEnd(openP, "(", ")") === r - 1) {
+      const openP = skipOptionalTsGenericAt(l + helperMatch[0].length);
+      if (openP !== -1 && openP < r && s[openP] === "(" && findBalancedDelimEnd(openP, "(", ")") === r - 1) {
         for (const [ps, pe] of splitTopLevelSpan(openP + 1, r - 1, ",")) {
           scanExpr(ps, pe, isCond, results);
         }
@@ -3556,7 +3596,13 @@ export function extractClassAttributes(src, options = {}) {
     return false;
   };
 
-  for (const m of s.matchAll(/(?<![a-zA-Z0-9_-])class(?:Name|:list)?\s*=\s*/g)) {
+  const isHtmlOnly =
+    /\.html?$/i.test(String(options.filePath || "")) ||
+    Boolean(options.isMarkupSfc && !options.braceExprs && !options.mustacheExprs);
+  const classAttrRe = isHtmlOnly
+    ? /(?<![a-zA-Z0-9_-])class(?:Name|:list)?\s*=\s*/gi
+    : /(?<![a-zA-Z0-9_-])class(?:Name|:list)?\s*=\s*/g;
+  for (const m of s.matchAll(classAttrRe)) {
     if (m.index < cursor) continue;
     const tag = findInnermostOpenTag(m.index);
     if (!tag) continue;
@@ -3787,11 +3833,72 @@ export function extractClassAttributes(src, options = {}) {
       }
       return -1;
     };
-    const scanCvaVariantArg = (ns, ne, baseSib) => {
+    const scanCompoundArr = (ns, ne, baseSib) => {
+      let cl = ns;
+      let cr = ne;
+      while (true) {
+        while (cl < cr && /\s/.test(s[cl])) cl++;
+        while (cr > cl && /\s/.test(s[cr - 1])) cr--;
+        const nextCr = ciStripTrailingTsCastEnd(s, cl, cr, (s0, oi, oc, cc) => findBalancedDelimEnd(oi, oc, cc));
+        if (nextCr !== cr) {
+          cr = nextCr;
+          continue;
+        }
+        if (cl < cr && s[cl] === "(" && findBalancedDelimEnd(cl, "(", ")") === cr - 1) {
+          cl++;
+          cr--;
+          continue;
+        }
+        break;
+      }
+      if (cl >= cr || s[cl] !== "[" || findBalancedDelimEnd(cl, "[", "]") !== cr - 1) return;
+      for (const [as, ae] of splitTopLevelSpan(cl + 1, cr - 1, ",")) {
+        let al = as;
+        let ar = ae;
+        while (true) {
+          while (al < ar && /\s/.test(s[al])) al++;
+          while (ar > al && /\s/.test(s[ar - 1])) ar--;
+          const nextAr = ciStripTrailingTsCastEnd(s, al, ar, (s0, oi, oc, cc) => findBalancedDelimEnd(oi, oc, cc));
+          if (nextAr !== ar) {
+            ar = nextAr;
+            continue;
+          }
+          break;
+        }
+        if (al >= ar || s[al] !== "{" || findBalancedDelimEnd(al, "{", "}") !== ar - 1) continue;
+        for (const [aes, aee] of splitTopLevelSpan(al + 1, ar - 1, ",")) {
+          let aeL = aes;
+          let aeR = aee;
+          while (aeL < aeR && /\s/.test(s[aeL])) aeL++;
+          while (aeR > aeL && /\s/.test(s[aeR - 1])) aeR--;
+          if (aeL >= aeR || s.startsWith("...", aeL)) continue;
+          const acIdx = findTopLevelColonInSpan(aeL, aeR);
+          if (acIdx === -1) continue;
+          const aKey = s.slice(aeL, acIdx).trim().replace(/^["']|["']$/g, "");
+          if (aKey === "class" || aKey === "className") {
+            scanCvaVariantArg(acIdx + 1, aeR, baseSib, false);
+          }
+        }
+      }
+    };
+    const scanCvaVariantArg = (ns, ne, baseSib, isTopConfig = false) => {
       let l = ns;
       let r = ne;
-      while (l < r && /\s/.test(s[l])) l++;
-      while (r > l && /\s/.test(s[r - 1])) r--;
+      while (true) {
+        while (l < r && /\s/.test(s[l])) l++;
+        while (r > l && /\s/.test(s[r - 1])) r--;
+        const nextR = ciStripTrailingTsCastEnd(s, l, r, (s0, oi, oc, cc) => findBalancedDelimEnd(oi, oc, cc));
+        if (nextR !== r) {
+          r = nextR;
+          continue;
+        }
+        if (l < r && s[l] === "(" && findBalancedDelimEnd(l, "(", ")") === r - 1) {
+          l++;
+          r--;
+          continue;
+        }
+        break;
+      }
       if (l >= r) return;
       if (s[l] === "{" && findBalancedDelimEnd(l, "{", "}") === r - 1) {
         for (const [es, ee] of splitTopLevelSpan(l + 1, r - 1, ",")) {
@@ -3803,34 +3910,47 @@ export function extractClassAttributes(src, options = {}) {
           const cIdx = findTopLevelColonInSpan(eL, eR);
           if (cIdx === -1) continue;
           const rawKey = s.slice(eL, cIdx).trim().replace(/^["']|["']$/g, "");
-          if (rawKey === "defaultVariants") continue;
-          scanCvaVariantArg(cIdx + 1, eR, baseSib);
+          if (isTopConfig && rawKey === "defaultVariants") continue;
+          if (isTopConfig && (rawKey === "compoundVariants" || rawKey === "compoundSlots")) {
+            scanCompoundArr(cIdx + 1, eR, baseSib);
+            continue;
+          }
+          scanCvaVariantArg(cIdx + 1, eR, baseSib, false);
         }
         return;
       }
       if (s[l] === "[" && findBalancedDelimEnd(l, "[", "]") === r - 1) {
         for (const [es, ee] of splitTopLevelSpan(l + 1, r - 1, ",")) {
-          scanCvaVariantArg(es, ee, baseSib);
+          scanCvaVariantArg(es, ee, baseSib, false);
         }
         return;
       }
       emitExprLits(collectExprLits(l, r), baseSib);
     };
     let helperCursor = 0;
-    for (const hm of s.matchAll(/(?<![a-zA-Z0-9_$.])(?:cn|clsx|cx|twMerge|twJoin|classNames|classnames|cva|tv)\s*\(/g)) {
+    for (const hm of s.matchAll(/(?<![a-zA-Z0-9_$.])(cn|clsx|cx|twMerge|twJoin|classNames|classnames|cva|tv)\b/g)) {
       if (hm.index < helperCursor || insideAttr(hm.index) || isHelperBlockedPos(hm.index)) continue;
       if (/\bfunction\s+$/.test(s.slice(Math.max(0, hm.index - 20), hm.index))) continue;
-      const openP = hm.index + hm[0].length - 1;
+      const openP = skipOptionalTsGenericAt(hm.index + hm[0].length);
+      if (openP === -1 || s[openP] !== "(") continue;
       const closeP = findBalancedDelimEnd(openP, "(", ")");
       if (closeP === -1) continue;
       const args = splitTopLevelSpan(openP + 1, closeP, ",");
-      const isCva = /^cva\b/.test(hm[0]);
-      const isTv = /^tv\b/.test(hm[0]);
+      const isCva = hm[1] === "cva";
+      const isTv = hm[1] === "tv";
       if (isTv && args.length > 0) {
         let tl = args[0][0];
         let tr = args[0][1];
-        while (tl < tr && /\s/.test(s[tl])) tl++;
-        while (tr > tl && /\s/.test(s[tr - 1])) tr--;
+        while (true) {
+          while (tl < tr && /\s/.test(s[tl])) tl++;
+          while (tr > tl && /\s/.test(s[tr - 1])) tr--;
+          const nextTr = ciStripTrailingTsCastEnd(s, tl, tr, (s0, oi, oc, cc) => findBalancedDelimEnd(oi, oc, cc));
+          if (nextTr !== tr) {
+            tr = nextTr;
+            continue;
+          }
+          break;
+        }
         if (tl < tr && s[tl] === "{" && findBalancedDelimEnd(tl, "{", "}") === tr - 1) {
           const topEnts = [];
           for (const [es, ee] of splitTopLevelSpan(tl + 1, tr - 1, ",")) {
@@ -3849,39 +3969,12 @@ export function extractClassAttributes(src, options = {}) {
           const baseUncond = baseGroup.filter((x) => x.unconditional).map((x) => x.content).join(" ").trim();
           if (baseGroup.length > 0) emitExprLits(baseGroup, "");
           if (options.includeAllCvaArgs) {
-            const scanCompoundArr = (ns, ne) => {
-              let cl = ns;
-              let cr = ne;
-              while (cl < cr && /\s/.test(s[cl])) cl++;
-              while (cr > cl && /\s/.test(s[cr - 1])) cr--;
-              if (cl >= cr || s[cl] !== "[" || findBalancedDelimEnd(cl, "[", "]") !== cr - 1) return;
-              for (const [as, ae] of splitTopLevelSpan(cl + 1, cr - 1, ",")) {
-                let al = as;
-                let ar = ae;
-                while (al < ar && /\s/.test(s[al])) al++;
-                while (ar > al && /\s/.test(s[ar - 1])) ar--;
-                if (al >= ar || s[al] !== "{" || findBalancedDelimEnd(al, "{", "}") !== ar - 1) continue;
-                for (const [aes, aee] of splitTopLevelSpan(al + 1, ar - 1, ",")) {
-                  let aeL = aes;
-                  let aeR = aee;
-                  while (aeL < aeR && /\s/.test(s[aeL])) aeL++;
-                  while (aeR > aeL && /\s/.test(s[aeR - 1])) aeR--;
-                  if (aeL >= aeR || s.startsWith("...", aeL)) continue;
-                  const acIdx = findTopLevelColonInSpan(aeL, aeR);
-                  if (acIdx === -1) continue;
-                  const aKey = s.slice(aeL, acIdx).trim().replace(/^["']|["']$/g, "");
-                  if (aKey === "class" || aKey === "className") {
-                    scanCvaVariantArg(acIdx + 1, aeR, baseUncond);
-                  }
-                }
-              }
-            };
             for (const ent of topEnts) {
               if (ent.rawKey === "base" || ent.rawKey === "defaultVariants") continue;
               if (ent.rawKey === "compoundVariants" || ent.rawKey === "compoundSlots") {
-                scanCompoundArr(ent.cIdx + 1, ent.eR);
+                scanCompoundArr(ent.cIdx + 1, ent.eR, baseUncond);
               } else {
-                scanCvaVariantArg(ent.cIdx + 1, ent.eR, baseUncond);
+                scanCvaVariantArg(ent.cIdx + 1, ent.eR, baseUncond, false);
               }
             }
           }
@@ -3893,7 +3986,7 @@ export function extractClassAttributes(src, options = {}) {
         const baseUncond = baseGroup.filter((x) => x.unconditional).map((x) => x.content).join(" ").trim();
         if (baseGroup.length > 0) emitExprLits(baseGroup, "");
         for (const [as, ae] of args.slice(1)) {
-          scanCvaVariantArg(as, ae, baseUncond);
+          scanCvaVariantArg(as, ae, baseUncond, true);
         }
       } else {
         const argSlice = isCva ? args.slice(0, 1) : args;
@@ -3915,6 +4008,175 @@ export function extractClassAttributes(src, options = {}) {
 
 export function extractTailwindClassSpans(src, options = {}) {
   return extractClassAttributes(src, { ...options, includeHelpers: true });
+}
+
+function findBalancedSvelteExprEnd(srcStr, openIdx, openCh, closeCh) {
+  let depth = 1;
+  let q = null;
+  let lastSig = openCh;
+  const parenStack = [];
+  for (let k = openIdx + 1; k < srcStr.length; k++) {
+    const c = srcStr[k];
+    if (q) {
+      if (c === "\\" && k + 1 < srcStr.length) {
+        k++;
+        continue;
+      }
+      if (q === "`" && c === "$" && srcStr[k + 1] === "{") {
+        const se = findBalancedSvelteExprEnd(srcStr, k + 1, "{", "}");
+        if (se === -1) return -1;
+        k = se;
+        lastSig = "}";
+        continue;
+      }
+      if (c === q || (q !== "`" && c === "\n")) {
+        q = null;
+        lastSig = c;
+      }
+      continue;
+    }
+    if (c === "/" && srcStr[k + 1] === "*") {
+      const ce = srcStr.indexOf("*/", k + 2);
+      if (ce === -1) return -1;
+      k = ce + 1;
+      continue;
+    }
+    if (c === "/" && srcStr[k + 1] === "/") {
+      const nl = srcStr.indexOf("\n", k + 2);
+      if (nl === -1) return -1;
+      k = nl;
+      lastSig = "";
+      continue;
+    }
+    const reEnd = skipJsRegexInExpr(srcStr, k, lastSig, openIdx + 1);
+    if (reEnd !== -1) {
+      k = reEnd - 1;
+      lastSig = "/";
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") q = c;
+    else if (c === "(") {
+      parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(srcStr.slice(Math.max(0, k - 16), k)));
+      if (openCh === "(") depth++;
+      lastSig = "(";
+    } else if (c === ")") {
+      const isCtrl = parenStack.length > 0 && parenStack.pop();
+      if (closeCh === ")") {
+        depth--;
+        if (depth === 0) return k;
+      }
+      lastSig = isCtrl ? "control)" : ")";
+    } else if (c === openCh) {
+      depth++;
+      lastSig = c;
+    } else if (c === closeCh) {
+      depth--;
+      if (depth === 0) return k;
+      lastSig = c;
+    } else if (!/\s/.test(c)) {
+      lastSig = c;
+    }
+  }
+  return -1;
+}
+
+export function isStaticallyFalsySvelteExpr(rawExpr) {
+  const stripOuter = (str) => {
+    let s0 = String(str || "").trim();
+    while (s0) {
+      const cut = ciStripTrailingTsCastEnd(s0, 0, s0.length, (src0, oi, oc, cc) => findBalancedSvelteExprEnd(src0, oi, oc, cc));
+      if (cut !== s0.length) {
+        s0 = s0.slice(0, cut).trim();
+        continue;
+      }
+      if (s0.startsWith("(") && findBalancedSvelteExprEnd(s0, 0, "(", ")") === s0.length - 1) {
+        s0 = s0.slice(1, -1).trim();
+        continue;
+      }
+      break;
+    }
+    return s0;
+  };
+  const e = stripOuter(rawExpr);
+  if (!e) return false;
+  if (/^(?:false|null|undefined|0|""|''|``|!true|!1|!\s*\[\s*\])$/.test(e)) return true;
+  const topAnds = [];
+  let q = null;
+  let p = 0;
+  let b = 0;
+  let br = 0;
+  let qPos = -1;
+  let colPos = -1;
+  let td = 0;
+  let lastSig = "";
+  let partStart = 0;
+  for (let k = 0; k < e.length; k++) {
+    const c = e[k];
+    if (q) {
+      if (c === "\\" && k + 1 < e.length) {
+        k++;
+        continue;
+      }
+      if (q === "`" && c === "$" && e[k + 1] === "{") {
+        const se = findBalancedSvelteExprEnd(e, k + 1, "{", "}");
+        if (se === -1) break;
+        k = se;
+        continue;
+      }
+      if (c === q || (q !== "`" && c === "\n")) {
+        q = null;
+        lastSig = c;
+      }
+      continue;
+    }
+    const reEnd = skipJsRegexInExpr(e, k, lastSig, 0);
+    if (reEnd !== -1) {
+      k = reEnd - 1;
+      lastSig = "/";
+      continue;
+    }
+    if (c === '"' || c === "'" || c === "`") q = c;
+    else if (c === "(") {
+      p++;
+      lastSig = c;
+    } else if (c === ")") {
+      p = Math.max(0, p - 1);
+      lastSig = c;
+    } else if (c === "[") {
+      b++;
+      lastSig = c;
+    } else if (c === "]") {
+      b = Math.max(0, b - 1);
+      lastSig = c;
+    } else if (c === "{") {
+      br++;
+      lastSig = c;
+    } else if (c === "}") {
+      br = Math.max(0, br - 1);
+      lastSig = c;
+    } else if (p === 0 && b === 0 && br === 0) {
+      if (c === "?" && e[k + 1] !== "?" && e[k + 1] !== ".") {
+        if (qPos === -1) qPos = k;
+        td++;
+      } else if (c === ":" && td > 0) {
+        td--;
+        if (td === 0) colPos = k;
+      } else if (c === "&" && e[k + 1] === "&" && td === 0) {
+        topAnds.push(e.slice(partStart, k));
+        partStart = k + 2;
+        k++;
+      }
+      if (!/\s/.test(c)) lastSig = c;
+    } else if (!/\s/.test(c)) lastSig = c;
+  }
+  if (qPos !== -1 && colPos !== -1) {
+    return isStaticallyFalsySvelteExpr(e.slice(qPos + 1, colPos)) && isStaticallyFalsySvelteExpr(e.slice(colPos + 1));
+  }
+  if (topAnds.length > 0) {
+    topAnds.push(e.slice(partStart));
+    return topAnds.some((seg) => isStaticallyFalsySvelteExpr(seg));
+  }
+  return false;
 }
 
 export function buildTailwindScanSurfacePreservingLines(surface, isStyle = false, markupOpts = null, styleTagRanges = []) {
@@ -3954,6 +4216,7 @@ export function buildTailwindScanSurfacePreservingLines(surface, isStyle = false
     }
     if (opts.isMarkupSfc && opts.braceExprs) {
       for (const dir of extractSvelteClassDirectives(s, ctx)) {
+        if (isStaticallyFalsySvelteExpr(dir.rhs)) continue;
         if (dir.clsStart >= 0 && dir.cls) {
           copySlice(dir.clsStart, dir.clsStart + dir.cls.length);
         }
@@ -7415,82 +7678,6 @@ export function scanUiContent(raw, filePath, options = {}) {
       }
     }
     if (ext === ".svelte") {
-      const isStaticallyFalsySvelteExpr = (rawExpr) => {
-        const stripOuter = (str) => {
-          let s0 = String(str || "").trim();
-          while (s0) {
-            const cut = stripTrailingTsCastEnd(s0, 0, s0.length);
-            if (cut !== s0.length) {
-              s0 = s0.slice(0, cut).trim();
-              continue;
-            }
-            if (s0.startsWith("(") && findBal(s0, 0, "(", ")") === s0.length - 1) {
-              s0 = s0.slice(1, -1).trim();
-              continue;
-            }
-            break;
-          }
-          return s0;
-        };
-        const e = stripOuter(rawExpr);
-        if (!e) return false;
-        if (/^(?:false|null|undefined|0|""|''|``|!true|!1|!\s*\[\s*\])$/.test(e)) return true;
-        const topAnds = [];
-        let q = null;
-        let p = 0;
-        let b = 0;
-        let br = 0;
-        let qPos = -1;
-        let colPos = -1;
-        let td = 0;
-        let lastSig = "";
-        let partStart = 0;
-        for (let k = 0; k < e.length; k++) {
-          const c = e[k];
-          if (q) {
-            if (c === "\\" && k + 1 < e.length) { k++; continue; }
-            if (q === "`" && c === "$" && e[k + 1] === "{") {
-              const se = findBal(e, k + 1, "{", "}");
-              if (se === -1) break;
-              k = se;
-              continue;
-            }
-            if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
-            continue;
-          }
-          const reEnd = skipJsRegexInExpr(e, k, lastSig, 0);
-          if (reEnd !== -1) { k = reEnd - 1; lastSig = "/"; continue; }
-          if (c === '"' || c === "'" || c === "`") q = c;
-          else if (c === "(") { p++; lastSig = c; }
-          else if (c === ")") { p = Math.max(0, p - 1); lastSig = c; }
-          else if (c === "[") { b++; lastSig = c; }
-          else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
-          else if (c === "{") { br++; lastSig = c; }
-          else if (c === "}") { br = Math.max(0, br - 1); lastSig = c; }
-          else if (p === 0 && b === 0 && br === 0) {
-            if (c === "?" && e[k + 1] !== "?" && e[k + 1] !== ".") {
-              if (qPos === -1) qPos = k;
-              td++;
-            } else if (c === ":" && td > 0) {
-              td--;
-              if (td === 0) colPos = k;
-            } else if (c === "&" && e[k + 1] === "&" && td === 0) {
-              topAnds.push(e.slice(partStart, k));
-              partStart = k + 2;
-              k++;
-            }
-            if (!/\s/.test(c)) lastSig = c;
-          } else if (!/\s/.test(c)) lastSig = c;
-        }
-        if (qPos !== -1 && colPos !== -1) {
-          return isStaticallyFalsySvelteExpr(e.slice(qPos + 1, colPos)) && isStaticallyFalsySvelteExpr(e.slice(colPos + 1));
-        }
-        if (topAnds.length > 0) {
-          topAnds.push(e.slice(partStart));
-          return topAnds.some((seg) => isStaticallyFalsySvelteExpr(seg));
-        }
-        return false;
-      };
       const svelteClassDirsByTag = new Map();
       for (const dir of extractSvelteClassDirectives(nonStyleClean, markupCtx)) {
         if (isStaticallyFalsySvelteExpr(dir.rhs)) continue;
@@ -14089,6 +14276,54 @@ function runSelfTest() {
         scanUiContent("export const D = styled.div`/* @apply bg-[#ff00aa]; */ color: var(--fg);`;\n", "R62StyledCmtApply.tsx", { tier: "all" }).active.length,
         0,
         "R62 #4: commented @apply inside styled.div`` must stay ignored"
+      );
+
+      // R63 #1 (cva compoundVariants discriminators), #2 (TS generic helpers), #4 (uppercase HTML CLASS=), #6 (Svelte falsy directive):
+      assert.equal(
+        scanUiContent(
+          'const b = cva("px-2", { compoundVariants: [{ mode: "outline-none", size: "w-[100vw]", motion: "transition-all", tone: "bg-[#ff00aa]", class: "px-2" }] });\n',
+          "R63CvaCompoundOk.tsx",
+          { tier: "all" }
+        ).active.length,
+        0,
+        "R63 #1: cva compoundVariants discriminators must not be scanned as Tailwind classes"
+      );
+      const r63CvaCompBad = scanUiContent(
+        'const b = cva("px-2", { compoundVariants: [{ mode: "a", class: "outline-none bg-[#ff00aa]" }] });\n',
+        "R63CvaCompoundBad.tsx",
+        { tier: "all" }
+      );
+      assert.equal(r63CvaCompBad.counts.floor, 1, "R63 #1: cva compoundVariants.class outline-none must still fail Floor");
+      assert.equal(r63CvaCompBad.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 1);
+
+      for (const [label, snippet, expFloor] of [
+        ["cva<Props>", 'const a = cva<Props>("outline-none transition-all w-[100vw] bg-[#ff00aa]");\n', 3],
+        ["tv<Props>", 'const a = tv<Props>({ base: "outline-none bg-[#ff00aa]" });\n', 1],
+        ["cn<string>", 'const a = cn<string>("outline-none bg-[#ff00aa]");\n', 1],
+        ["JSX cn<string>", 'export const E = () => <div className={cn<string>("outline-none bg-[#ff00aa]")} />;\n', 1],
+      ]) {
+        const gRes = scanUiContent(snippet, "R63Gen.tsx", { tier: "all" });
+        assert.equal(gRes.counts.floor, expFloor, `R63 #2 (${label}): generic TW helper must catch Floor violations`);
+        assert.equal(gRes.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 1, `R63 #2 (${label}): must catch tailwind-arbitrary`);
+      }
+
+      const r63UpperHtml = scanUiContent(
+        '<button CLASS="outline-none transition-all w-[100vw] bg-[#ff00aa]">Go</button>\n',
+        "R63Upper.html",
+        { tier: "all" }
+      );
+      assert.equal(r63UpperHtml.counts.floor, 3, "R63 #4: uppercase HTML CLASS= must report 3 Floor violations");
+      assert.equal(r63UpperHtml.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 1);
+
+      assert.equal(
+        scanUiContent('<div class:bg-[#ff00aa]={false} class:w-[100vw]={0 && ok} />\n', "R63FalsyDir.svelte", { tier: "all" }).active.length,
+        0,
+        "R63 #6: statically falsy Svelte class directives must not trigger Reflex or Floor"
+      );
+      assert.equal(
+        scanUiContent('<div class:bg-[#ff00aa]={active} />\n', "R63LiveDir.svelte", { tier: "all" }).counts.reflex,
+        1,
+        "R63 #6: dynamic Svelte class directive must still trigger Reflex"
       );
     }
 

@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { assertWritableOutputFile, isDirectCliEntry, stripCommentsPreservingLines } from "./ci-report.mjs";
@@ -85,18 +85,18 @@ export function hasDesignTokenEvidence(raw) {
     if (!node || typeof node !== "object" || Array.isArray(node) || depth > 20) return false;
     const curType = typeof node.$type === "string" && node.$type.trim() ? node.$type.trim() : inheritedType;
     if (Object.prototype.hasOwnProperty.call(node, "$value")) return true;
-    if (typeof node.$extends === "string" && /^(?:\{[^{}\s]+\}|#\/[^\s]+)$/.test(node.$extends.trim())) return true;
+    if (typeof node.$extends === "string" && /^(?:\{[^{}]*[^\s{}][^{}]*\}|#\/\S.*)$/.test(node.$extends.trim())) return true;
     if (typeof node.$ref === "string" && node.$ref.trim().startsWith("#/") && curType && !isJsonSchemaDoc) return true;
     const extObj = node.$extensions;
     if (extObj && typeof extObj === "object" && !Array.isArray(extObj)) {
-      const modeMap =
-        (extObj.mode && typeof extObj.mode === "object" && !Array.isArray(extObj.mode) && extObj.mode) ||
-        (extObj.modes && typeof extObj.modes === "object" && !Array.isArray(extObj.modes) && extObj.modes) ||
-        (extObj["com.figma.modes"] &&
-          typeof extObj["com.figma.modes"] === "object" &&
-          !Array.isArray(extObj["com.figma.modes"]) &&
-          extObj["com.figma.modes"]) ||
-        null;
+      let modeMap = null;
+      for (const mk of ["mode", "modes", "com.figma.mode", "com.figma.modes", "org.designtokens.mode"]) {
+        const cand = extObj[mk];
+        if (cand && typeof cand === "object" && !Array.isArray(cand)) {
+          modeMap = cand;
+          break;
+        }
+      }
       if (modeMap) {
         const modeKeys = Object.keys(modeMap);
         if (modeKeys.length > 0 && (Boolean(curType) || modeKeys.some((mk) => /^(?:light|dark|default|high-contrast)$/i.test(mk)))) {
@@ -512,12 +512,16 @@ export function analyzeDirectory(inputDir) {
   const AUTH_OR_TEST_TOKEN_RE = /(\.test\.|\.spec\.|__tests__\/|(^|\/)(?:tests?|fixtures|__fixtures__)\/|\[[^\]]+\]|(^|\/)route\.(ts|js|tsx|jsx)$|(?:^|[/_.-])(?:auth|oauth|oa|jwt|csrf|session|access|refresh|api|secret|bearer|snooze|reset|verify|invite)[/_.-]?token|(?:^|\/)(?:auth|oauth|oa|jwt|csrf|session|access|refresh|api|secret|bearer)\/.+\.json$)/i;
   const TEST_OR_AUTH_UI_RE = /(\.test\.|\.spec\.|__tests__\/|(^|\/)(?:tests?|fixtures|__fixtures__)\/|(?:^|[/_.-])(?:auth|oauth|oa|jwt|csrf|session|access|refresh|api|secret|bearer|snooze|reset|verify|invite)[/_.-]?token)/i;
   const stories = relFiles.filter((r) => /\.stories\.(tsx|jsx|ts|js|mdx)$/.test(r) || /(^|\/)\.storybook\//.test(r));
+  const rootBaseName = basename(resolve(root));
+  const isTokenRootDir = /^(?:tokens|design-tokens)$/i.test(rootBaseName);
+  const isThemeOrTokenRootDir = /^(?:theme|themes|tokens|design-tokens)$/i.test(rootBaseName);
   const candidateTokenJsonFiles = relFiles.filter(
     (r) =>
       !AUTH_OR_TEST_TOKEN_RE.test(r) &&
       !/(^|\/)(?:tests?|fixtures|__fixtures__)\//i.test(r) &&
       (/\.tokens\.json$/i.test(r) ||
         /(?:^|[/_.-])tokens?(?:[._-][^/]*)?\.json$/i.test(r) ||
+        (isTokenRootDir && /\.json$/i.test(r)) ||
         /(^|\/)(?:tokens|design-tokens)\/(?:.+\/)?[^/]+\.json$/i.test(r)) &&
       !/(?:^|\/)(?:package|tsconfig[^/]*|.*schema.*|meta)\.json$/i.test(r)
   );
@@ -538,6 +542,8 @@ export function analyzeDirectory(inputDir) {
     if (AUTH_OR_TEST_TOKEN_RE.test(r)) return false;
     return (
       /(^|\/)(?:design[-_]?)?(?:tokens?|themes?|variables|palette)[^/]*\.(css|scss)$/i.test(r) ||
+      (isThemeOrTokenRootDir &&
+        (/^[^/]+\.(css|scss)$/i.test(r) || /^(?:index|tokens?|colors?|theme)\.(ts|js)$/i.test(r))) ||
       /(^|\/)(?:theme|themes|tokens|design-tokens)\/[^/]+\.(css|scss)$/i.test(r) ||
       /(^|\/)(?:theme|themes|tokens|design-tokens)\/(?:index|tokens?|colors?|theme)\.(ts|js)$/i.test(r)
     );
@@ -1466,6 +1472,36 @@ function runSelfTest() {
         })
       );
       assert.deepEqual(schemaCheck, { dtcg: false, valid: false }, "R62 #9: JSON Schema with $schema/$defs must still be rejected");
+    }
+
+    // R63 #8 (DTCG mode keys & spaced $extends) & #9 (direct tokens/ root dir discovery):
+    {
+      for (const [label, obj] of [
+        ["com.figma.mode", { button: { $extensions: { "com.figma.mode": { light: "#ffffff", dark: "#111111" } } } }],
+        ["org.designtokens.mode", { button: { $extensions: { "org.designtokens.mode": { light: "#ffffff", dark: "#111111" } } } }],
+        ["spaced $extends", { button: { $extends: "{Button Base}" } }],
+      ]) {
+        assert.deepEqual(
+          hasDesignTokenEvidence(JSON.stringify(obj)),
+          { dtcg: true, valid: true },
+          `R63 #8: hasDesignTokenEvidence must recognize ${label}`
+        );
+      }
+
+      const r63TokensRoot = join(scratch, "tokens");
+      mkdirSync(r63TokensRoot, { recursive: true });
+      writeFileSync(
+        join(r63TokensRoot, "colors.json"),
+        JSON.stringify({ color: { brand: { $type: "color", $value: "#1d4ed8" } } })
+      );
+      writeFileSync(
+        join(r63TokensRoot, "palette.css"),
+        ":root {\n" + Array.from({ length: 12 }, (_, idx) => `  --tok-${idx}: ${idx * 4}px;`).join("\n") + "\n}\n"
+      );
+      const r63RootRecon = analyzeDirectory(r63TokensRoot);
+      assert.equal(r63RootRecon.counts.tokenJsonFiles, 1, "R63 #9: direct tokens/ target must discover colors.json");
+      assert.equal(r63RootRecon.stack.hasDtcgTokens, true, "R63 #9: direct tokens/ target must report hasDtcgTokens=true");
+      assert.ok(r63RootRecon.counts.cssTokenFiles >= 1, "R63 #9: direct tokens/ target must discover palette.css");
     }
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");

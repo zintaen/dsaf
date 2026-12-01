@@ -202,8 +202,7 @@ function isTsNonNullBang(s, idx, minStart = 0) {
     const openParens = [];
     let matchedOpen = -1;
     let qF = null;
-    const tplBraces = [];
-    let braceDepthF = 0;
+    const ctxStackF = [];
     let lastSigF = "";
     let lastPoppedCtrl = false;
     let lastBangIsNonNull = false;
@@ -305,22 +304,139 @@ function isTsNonNullBang(s, idx, minStart = 0) {
     let fk = scanStart;
     while (fk <= q) {
       const fc = s[fk];
+      const topF = ctxStackF.length > 0 ? ctxStackF[ctxStackF.length - 1] : null;
       if (qF) {
-        if (fc === "\\" && fk + 1 <= q) {
+        if (topF?.kind !== "tag" && fc === "\\" && fk + 1 <= q) {
           fk += 2;
           continue;
         }
         if (qF === BT && fc === "$" && fk + 1 <= q && s[fk + 1] === "{") {
-          tplBraces.push(braceDepthF);
-          braceDepthF++;
+          ctxStackF.push({ kind: "brace", isTpl: true });
           qF = null;
           lastSigF = "{";
           fk += 2;
           continue;
         }
-        if (fc === qF || (qF !== BT && fc === "\n")) {
+        if (fc === qF || (qF !== BT && topF?.kind !== "tag" && fc === "\n")) {
           lastSigF = qF;
           qF = null;
+        }
+        fk++;
+        continue;
+      }
+      if (topF && topF.kind === "tag") {
+        if (fc === "/" && fk + 1 <= q && s[fk + 1] === "/") {
+          const eol = s.indexOf("\n", fk + 2);
+          fk = eol === -1 || eol > q ? q + 1 : eol + 1;
+          continue;
+        }
+        if (fc === "/" && fk + 1 <= q && s[fk + 1] === "*") {
+          const ce = s.indexOf("*/", fk + 2);
+          fk = ce === -1 || ce + 2 > q ? q + 1 : ce + 2;
+          continue;
+        }
+        if (fc === '"' || fc === "'") {
+          qF = fc;
+          topF.hasNonEmpty = true;
+          fk++;
+          continue;
+        }
+        if (fc === "{") {
+          topF.hasNonEmpty = true;
+          ctxStackF.push({ kind: "brace", isTpl: false });
+          lastSigF = "{";
+          fk++;
+          continue;
+        }
+        if (fc === "<") {
+          topF.gDepth++;
+          fk++;
+          continue;
+        }
+        if (fc === ";" || (fc === "," && topF.gDepth === 0) || (fc === "=" && fk + 1 <= q && s[fk + 1] === ">")) {
+          ctxStackF.pop();
+          lastSigF = fc === "=" ? "=>" : fc;
+          fk += fc === "=" ? 2 : 1;
+          continue;
+        }
+        if (fc === ">") {
+          if (topF.gDepth > 0) {
+            topF.gDepth--;
+            fk++;
+            continue;
+          }
+          let pEnd = fk - 1;
+          while (pEnd > topF.start && /\s/.test(s[pEnd])) pEnd--;
+          const isSelf = pEnd > topF.start && s[pEnd] === "/";
+          const isVoid = topF.isLower && VOID_HTML_TAGS.has(topF.name);
+          const tagInner = s.slice(topF.start + 1, fk);
+          const isGeneric =
+            /(?:^|\s)extends(?:\s|$)/.test(tagInner) ||
+            (!topF.hasNonEmpty && /^\s*\([^)]*\)\s*(?:=>|:)/.test(s.slice(fk + 1, Math.min(s.length, fk + 256))));
+          ctxStackF.pop();
+          if (!isSelf && !isVoid && topF.name !== "script" && topF.name !== "style" && !isGeneric) {
+            ctxStackF.push({ kind: "markup", tag: topF.name });
+          }
+          lastSigF = ">";
+          fk++;
+          continue;
+        }
+        if (!/\s/.test(fc) && fc !== "/") topF.hasNonEmpty = true;
+        fk++;
+        continue;
+      }
+      if (topF && topF.kind === "markup") {
+        if (fc === "{") {
+          ctxStackF.push({ kind: "brace", isTpl: false });
+          lastSigF = "{";
+          fk++;
+          continue;
+        }
+        if (fc === "<") {
+          if (s.startsWith("<!--", fk)) {
+            const ce = s.indexOf("-->", fk + 4);
+            fk = ce === -1 || ce + 3 > q ? q + 1 : ce + 3;
+            continue;
+          }
+          if (fk + 1 <= q && s[fk + 1] === "/") {
+            const cm = /^<\/([A-Za-z][A-Za-z0-9_.:-]*)?\s*>/.exec(s.slice(fk, Math.min(q + 1, fk + 80)));
+            if (cm) {
+              const ct = (cm[1] || "").toLowerCase();
+              if (!ct) {
+                ctxStackF.pop();
+              } else {
+                for (let mk = ctxStackF.length - 1; mk >= 0; mk--) {
+                  if (ctxStackF[mk].kind !== "markup") break;
+                  if (ctxStackF[mk].tag === ct) {
+                    ctxStackF.length = mk;
+                    break;
+                  }
+                }
+              }
+              fk += cm[0].length;
+              lastSigF = ">";
+              continue;
+            }
+          }
+          if (fk + 1 <= q && s[fk + 1] === ">") {
+            ctxStackF.push({ kind: "markup", tag: "" });
+            fk += 2;
+            lastSigF = ">";
+            continue;
+          }
+          const tm = /^<([A-Za-z][A-Za-z0-9_.:-]*)(?=[\s/>])/.exec(s.slice(fk, Math.min(q + 1, fk + 64)));
+          if (tm) {
+            ctxStackF.push({
+              kind: "tag",
+              name: tm[1].toLowerCase(),
+              start: fk,
+              isLower: /^[a-z]/.test(tm[1]),
+              hasNonEmpty: false,
+              gDepth: 0,
+            });
+            fk += tm[0].length;
+            continue;
+          }
         }
         fk++;
         continue;
@@ -346,22 +462,43 @@ function isTsNonNullBang(s, idx, minStart = 0) {
         fk++;
         continue;
       }
+      if (fc === "<" && isJsxStartAllowedAt(s, fk, lastSigF, scanStart)) {
+        if (fk + 1 <= q && s[fk + 1] === ">") {
+          ctxStackF.push({ kind: "markup", tag: "" });
+          fk += 2;
+          lastSigF = ">";
+          continue;
+        }
+        const tm = /^<([A-Za-z][A-Za-z0-9_.:-]*)(?=[\s/>])/.exec(s.slice(fk, Math.min(q + 1, fk + 64)));
+        if (tm) {
+          ctxStackF.push({
+            kind: "tag",
+            name: tm[1].toLowerCase(),
+            start: fk,
+            isLower: /^[a-z]/.test(tm[1]),
+            hasNonEmpty: false,
+            gDepth: 0,
+          });
+          fk += tm[0].length;
+          continue;
+        }
+      }
       if (fc === "{") {
-        braceDepthF++;
+        ctxStackF.push({ kind: "brace", isTpl: false });
         lastSigF = "{";
         fk++;
         continue;
       }
       if (fc === "}") {
-        if (tplBraces.length > 0 && braceDepthF - 1 === tplBraces[tplBraces.length - 1]) {
-          tplBraces.pop();
-          braceDepthF--;
-          qF = BT;
-          lastSigF = "}";
-          fk++;
-          continue;
+        if (topF && topF.kind === "brace") {
+          const pF = ctxStackF.pop();
+          if (pF.isTpl) {
+            qF = BT;
+            lastSigF = "}";
+            fk++;
+            continue;
+          }
         }
-        if (braceDepthF > 0) braceDepthF--;
         lastSigF = "}";
         fk++;
         continue;
@@ -584,7 +721,8 @@ export function findSvgBlockRanges(src, options = {}) {
             scan = ci ? ci.closeEnd : knownTag.end;
             continue;
           } else if (!knownTag.selfClosing && knownTag.tag === "script") {
-            const ci = findScriptCloseRaw(s, knownTag.end);
+            const allowScriptJsx = /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(s.slice(knownTag.start, knownTag.end));
+            const ci = findScriptCloseRaw(s, knownTag.end, allowScriptJsx);
             scan = ci ? ci.closeEnd : knownTag.end;
             continue;
           }
@@ -644,7 +782,8 @@ export function findSvgBlockRanges(src, options = {}) {
             continue;
           }
           if (!isSelf && innerTag === "script") {
-            const ci = findScriptCloseRaw(s, ti);
+            const allowScriptJsx = /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(s.slice(scan, ti));
+            const ci = findScriptCloseRaw(s, ti, allowScriptJsx);
             scan = ci ? ci.closeEnd : ti;
             continue;
           }
@@ -752,27 +891,53 @@ function isHtmlAttrAssign(chars, quoteIdx) {
   const near = chars.slice(Math.max(0, quoteIdx - 64), quoteIdx).join("");
   if (!/[A-Za-z0-9_:-]\s*=\s*$/.test(near)) return false;
   const tail = chars.slice(Math.max(0, quoteIdx - 2048), quoteIdx).join("");
-  let brace = 0;
+  const braceStack = [];
+  const markupStack = [];
   let q = null;
   let qIsJs = false;
-  const tplBraces = [];
   let lastLt = -1;
   let lastGt = -1;
+  let curTagName = "";
+  let curTagIsLower = false;
+  let curTagHasContent = false;
   let genericDepth = 0;
   let dirBrack = 0;
   let tagParen = 0;
   let lastSig = "";
   const parenStack = [];
+  const curMarkupBase = () => (braceStack.length > 0 ? braceStack[braceStack.length - 1].markupBase : 0);
+  const inMarkupProse = () => !(lastLt > lastGt) && markupStack.length > curMarkupBase();
+  const pushBraceFrame = (kind) => {
+    braceStack.push({
+      kind,
+      markupBase: markupStack.length,
+      savedLt: lastLt,
+      savedGt: lastGt,
+      savedTag: curTagName,
+      savedLower: curTagIsLower,
+      savedHas: curTagHasContent,
+      savedGen: genericDepth,
+      savedDir: dirBrack,
+      savedParen: tagParen,
+    });
+    lastLt = -1;
+    lastGt = -1;
+    curTagName = "";
+    curTagIsLower = false;
+    curTagHasContent = false;
+    genericDepth = 0;
+    dirBrack = 0;
+    tagParen = 0;
+  };
   for (let k = 0; k < tail.length; k++) {
     const c = tail[k];
     if (q) {
-      if ((brace > 0 || dirBrack > 0 || qIsJs) && c === "\\" && k + 1 < tail.length) {
+      if ((braceStack.length > 0 || dirBrack > 0 || qIsJs) && c === "\\" && k + 1 < tail.length) {
         k++;
         continue;
       }
       if (q === "`" && c === "$" && k + 1 < tail.length && tail[k + 1] === "{") {
-        tplBraces.push(brace);
-        brace++;
+        pushBraceFrame("tpl");
         q = null;
         qIsJs = false;
         lastSig = "{";
@@ -786,10 +951,60 @@ function isHtmlAttrAssign(chars, quoteIdx) {
       }
       continue;
     }
-    if (brace === 0 && c === "\n" && dirBrack > 0) {
+    if (braceStack.length === 0 && c === "\n" && dirBrack > 0) {
       dirBrack = 0;
     }
-    if (brace > 0 || !(lastLt > lastGt)) {
+    if (inMarkupProse()) {
+      if (c === "{") {
+        pushBraceFrame("child");
+        lastSig = "{";
+      } else if (c === "<") {
+        if (tail.startsWith("<!--", k)) {
+          const ce = tail.indexOf("-->", k + 4);
+          k = ce === -1 ? tail.length : ce + 2;
+          lastSig = ">";
+        } else if (tail[k + 1] === "/") {
+          const cm = /^<\/([A-Za-z][A-Za-z0-9_.:-]*)?\s*>/.exec(tail.slice(k, Math.min(tail.length, k + 80)));
+          if (cm) {
+            const ct = (cm[1] || "").toLowerCase();
+            const minBase = curMarkupBase();
+            if (!ct) {
+              if (markupStack.length > minBase) markupStack.pop();
+            } else {
+              for (let mk = markupStack.length - 1; mk >= minBase; mk--) {
+                if (markupStack[mk] === ct) {
+                  markupStack.length = mk;
+                  break;
+                }
+              }
+            }
+            k += cm[0].length - 1;
+            lastSig = ">";
+          }
+        } else if (tail[k + 1] === ">") {
+          markupStack.push("");
+          k++;
+          lastSig = ">";
+        } else if (/[A-Za-z]/.test(tail[k + 1] || "")) {
+          const tm = /^<([A-Za-z][A-Za-z0-9_.:-]*)(?=[\s/>])/.exec(tail.slice(k, Math.min(tail.length, k + 64)));
+          if (tm) {
+            lastLt = k;
+            curTagName = tm[1].toLowerCase();
+            curTagIsLower = /^[a-z]/.test(tm[1]);
+            curTagHasContent = false;
+            genericDepth = 0;
+            dirBrack = 0;
+            tagParen = 0;
+            lastSig = "<";
+          }
+        }
+      }
+      continue;
+    }
+    if (lastLt > lastGt && k > lastLt + curTagName.length + 1 && !/[\s/>]/.test(c)) {
+      curTagHasContent = true;
+    }
+    if (braceStack.length > 0 || !(lastLt > lastGt)) {
       if (c === "/" && tail[k + 1] === "*") {
         const ce = tail.indexOf("*/", k + 2);
         k = ce === -1 ? tail.length : ce + 1;
@@ -809,7 +1024,7 @@ function isHtmlAttrAssign(chars, quoteIdx) {
       }
     }
     if (c === '"' || c === "'" || c === "`") {
-      if (brace > 0) {
+      if (braceStack.length > 0) {
         q = c;
         qIsJs = true;
       } else if (lastLt > lastGt && (c === '"' || c === "'")) {
@@ -833,32 +1048,44 @@ function isHtmlAttrAssign(chars, quoteIdx) {
       }
       lastSig = c;
     } else if (c === "{") {
-      if (brace > 0 || lastLt > lastGt) brace++;
+      if (braceStack.length > 0 || lastLt > lastGt || markupStack.length > 0) {
+        pushBraceFrame(lastLt > lastGt ? "attr" : markupStack.length > curMarkupBase() ? "child" : "js");
+      }
       lastSig = "{";
     } else if (c === "}") {
-      if (tplBraces.length > 0 && brace - 1 === tplBraces[tplBraces.length - 1]) {
-        tplBraces.pop();
-        brace--;
-        q = "`";
-        qIsJs = true;
-        lastSig = "}";
-      } else if (brace > 0) {
-        brace--;
-        lastSig = "}";
+      if (braceStack.length > 0) {
+        const bf = braceStack.pop();
+        markupStack.length = bf.markupBase;
+        lastLt = bf.savedLt;
+        lastGt = bf.savedGt;
+        curTagName = bf.savedTag;
+        curTagIsLower = bf.savedLower;
+        curTagHasContent = bf.savedHas;
+        genericDepth = bf.savedGen;
+        dirBrack = bf.savedDir;
+        tagParen = bf.savedParen;
+        if (bf.kind === "tpl") {
+          q = "`";
+          qIsJs = true;
+        }
       }
-    } else if (c === "(" && (brace > 0 || !(lastLt > lastGt))) {
+      lastSig = "}";
+    } else if (c === "(" && (braceStack.length > 0 || !(lastLt > lastGt))) {
       parenStack.push(isCtrlParenBefore(tail.slice(Math.max(0, k - 32), k)));
       lastSig = "(";
-    } else if (c === ")" && (brace > 0 || !(lastLt > lastGt))) {
+    } else if (c === ")" && (braceStack.length > 0 || !(lastLt > lastGt))) {
       lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
-    } else if (brace === 0 && dirBrack === 0 && lastLt > lastGt && c === "(") {
+    } else if (dirBrack === 0 && lastLt > lastGt && c === "(") {
       tagParen++;
       lastSig = "(";
-    } else if (brace === 0 && dirBrack === 0 && lastLt > lastGt && c === ")") {
+    } else if (dirBrack === 0 && lastLt > lastGt && c === ")") {
       if (tagParen > 0) {
         tagParen--;
       } else {
         lastLt = -1;
+        curTagName = "";
+        curTagIsLower = false;
+        curTagHasContent = false;
         genericDepth = 0;
         dirBrack = 0;
         tagParen = 0;
@@ -866,19 +1093,30 @@ function isHtmlAttrAssign(chars, quoteIdx) {
       lastSig = ")";
     } else if (
       c === "[" &&
-      brace === 0 &&
       lastLt > lastGt &&
       genericDepth === 0 &&
       canOpenTagDirectiveBracket(true, dirBrack, tail.slice(lastLt + 1, k))
     ) {
       dirBrack++;
       lastSig = "[";
-    } else if (c === "]" && brace === 0 && dirBrack > 0) {
+    } else if (c === "]" && dirBrack > 0) {
       dirBrack--;
       lastSig = "]";
-    } else if (c === "<" && brace === 0) {
+    } else if (c === "<") {
       if (dirBrack > 0) {
         lastSig = "<";
+      } else if (!(lastLt > lastGt) && tail[k + 1] === ">" && isJsxStartAllowedAt(tail, k, lastSig, 0)) {
+        markupStack.push("");
+        k++;
+        lastSig = ">";
+      } else if (!(lastLt > lastGt) && tail[k + 1] === "/") {
+        const cm = /^<\/([A-Za-z][A-Za-z0-9_.:-]*)?\s*>/.exec(tail.slice(k, Math.min(tail.length, k + 80)));
+        if (cm) {
+          k += cm[0].length - 1;
+          lastSig = ">";
+        } else {
+          lastSig = "<";
+        }
       } else {
         const immediatePrevCh = k > 0 ? tail[k - 1] : "";
         let pIdx = k - 1;
@@ -894,21 +1132,42 @@ function isHtmlAttrAssign(chars, quoteIdx) {
         ) {
           genericDepth++;
         } else if (!blockedByOperand && /[A-Za-z]/.test(tail[k + 1] || "")) {
+          const tm = /^<([A-Za-z][A-Za-z0-9_.:-]*)/.exec(tail.slice(k, Math.min(tail.length, k + 64)));
           lastLt = k;
+          curTagName = tm ? tm[1].toLowerCase() : "";
+          curTagIsLower = /^[a-z]/.test(tail[k + 1] || "");
+          curTagHasContent = false;
           genericDepth = 0;
           dirBrack = 0;
           tagParen = 0;
         }
         lastSig = "<";
       }
-    } else if (c === ">" && brace === 0 && !(k > 0 && tail[k - 1] === "=")) {
+    } else if (c === ">" && !(k > 0 && tail[k - 1] === "=")) {
       if (dirBrack === 0) {
         if (genericDepth > 0) genericDepth--;
-        else lastGt = k;
+        else {
+          if (lastLt > lastGt && curTagName) {
+            let pEnd = k - 1;
+            while (pEnd > lastLt && /\s/.test(tail[pEnd])) pEnd--;
+            const isSelf = pEnd > lastLt && tail[pEnd] === "/";
+            const isVoid = curTagIsLower && VOID_HTML_TAGS.has(curTagName);
+            const tagInner = tail.slice(lastLt + 1, k);
+            const isGeneric =
+              /(?:^|\s)extends(?:\s|$)/.test(tagInner) ||
+              (!curTagHasContent && /^\s*\([^)]*\)\s*(?:=>|:)/.test(tail.slice(k + 1, Math.min(tail.length, k + 256))));
+            if (!isSelf && !isVoid && curTagName !== "script" && curTagName !== "style" && !isGeneric) {
+              markupStack.push(curTagName);
+            }
+          }
+          lastGt = k;
+          curTagName = "";
+          curTagIsLower = false;
+          curTagHasContent = false;
+        }
       }
       lastSig = ">";
     } else if (
-      brace === 0 &&
       dirBrack === 0 &&
       genericDepth === 0 &&
       lastLt > lastGt &&
@@ -922,6 +1181,9 @@ function isHtmlAttrAssign(chars, quoteIdx) {
         (c === "?" && /\s/.test(tail[k - 1] || "") && /\s/.test(tail[k + 1] || "")))
     ) {
       lastLt = -1;
+      curTagName = "";
+      curTagIsLower = false;
+      curTagHasContent = false;
       genericDepth = 0;
       dirBrack = 0;
       tagParen = 0;
@@ -930,7 +1192,7 @@ function isHtmlAttrAssign(chars, quoteIdx) {
       lastSig = c === ">" && k > 0 && tail[k - 1] === "=" ? "=>" : c;
     }
   }
-  if (!(brace === 0 && lastLt !== -1 && lastLt > lastGt)) return false;
+  if (!(lastLt !== -1 && lastLt > lastGt)) return false;
   const assignLine = tail.slice(tail.lastIndexOf("\n") + 1).trim();
   if (/^(?:export\s+)?(?:const|let|var|return)\s+[A-Za-z_$][\w$]*\s*=$/.test(assignLine)) return false;
   return true;
@@ -1417,9 +1679,10 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
   };
   const enterScriptOrStyleTag = (tagRes, openTagText, bodyStartPos) => {
     if (tagRes.tag === "script" && /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(openTagText)) {
-      const closeInfo = findScriptCloseRaw(rawSrc, bodyStartPos);
+      const closeInfo = findScriptCloseRaw(rawSrc, bodyStartPos, true);
       ctxStack.push({
         kind: "script_jsx",
+        bodyStart: bodyStartPos,
         closeStart: closeInfo ? closeInfo.closeStart : -1,
         closeEnd: closeInfo ? closeInfo.closeEnd : -1,
       });
@@ -1592,8 +1855,9 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
         i++;
         continue;
       }
+      const effMinStart = sjInfo ? sjInfo.frame.bodyStart : 0;
       if (ch === "/") {
-        const lbStart = Math.max(0, i - 8192);
+        const lbStart = Math.max(effMinStart, i - 8192);
         const win = chars.slice(lbStart, Math.min(pos, i + 4096)).join("");
         const reEnd = skipJsRegexInExpr(win, i - lbStart, lastSig, 0);
         if (reEnd !== -1 && lbStart + reEnd <= pos) {
@@ -1606,13 +1870,13 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
         const kwBefore =
           ch === "'" &&
           /(?:^|[^\w$])(return|case|default|throw|typeof|void|delete|in|of|new|yield|await|else|do|export|import|from)\s*$/.test(
-            chars.slice(Math.max(0, i - 24), i).join("")
+            chars.slice(Math.max(effMinStart, i - 24), i).join("")
           );
         const isContract =
           !kwBefore && ch === "'" && i > 0 && /[A-Za-z0-9]/.test(chars[i - 1]) && i + 1 < pos && /[A-Za-z]/.test(chars[i + 1]);
         const okTpl =
           ch !== "`" ||
-          canStartBacktickAfterJsContext(rawSrc, i, chars.slice(Math.max(0, i - 8192), i).join(""));
+          canStartBacktickAfterJsContext(rawSrc, i, chars.slice(Math.max(effMinStart, i - 8192), i).join(""));
         if (!isContract && okTpl) {
           quote = ch;
         }
@@ -1639,13 +1903,13 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
         }
         lastSig = "}";
       } else if (effAllowJsx && ch === "<") {
-        const preSlice = chars.slice(Math.max(0, i - 512), i).join("");
+        const preSlice = chars.slice(Math.max(effMinStart, i - 512), i).join("");
         if (isJsxStartAllowedAt(preSlice, preSlice.length, lastSig, 0)) {
           const win = chars.slice(i, pos).join("");
           const tagRes = parseMarkupOpenTagCore(win, 0, effBraceExprs, effIsMarkupSfc, {
             fullSrc: rawSrc,
             fullOffset: i,
-            preCtx: chars.slice(Math.max(0, i - 32), i).join(""),
+            preCtx: chars.slice(Math.max(effMinStart, i - 32), i).join(""),
           });
           if (tagRes && i + tagRes.end <= pos) {
             let enteredScriptJsx = false;
@@ -1699,6 +1963,18 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
   const tokens = collectTokens ? [] : null;
   const stringSpans = wantStringSpans ? [] : null;
   let i = 0;
+  let jsBoundaryStart = 0;
+  const scriptBodyStarts = new Set();
+  if (optObj.isMarkupSfc || /\.astro$/i.test(String(optObj.filePath || ""))) {
+    const fmOpenM = /^(?:\uFEFF)?[ \t\r\n]*---(?=[ \t]*(?:\r?\n|$))/.exec(s);
+    if (fmOpenM) {
+      const afterOpenLine = s.indexOf("\n", fmOpenM[0].length);
+      if (afterOpenLine !== -1 && findAstroFrontmatterEnd(s, afterOpenLine + 1)) {
+        i = afterOpenLine + 1;
+        jsBoundaryStart = i;
+      }
+    }
+  }
   let quote = null;
   let quoteMultiline = false;
   let quoteSpanStart = -1;
@@ -1707,6 +1983,10 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
   const parenStack = [];
   const isInOpenMarkupAt = createOpenMarkupCursor(s, chars, optObj);
   while (i < s.length) {
+    if (!quote && scriptBodyStarts.has(i)) {
+      jsBoundaryStart = i;
+      lastSig = "";
+    }
     const ch = s[i];
     const next = i + 1 < s.length ? s[i + 1] : "";
     if (quote) {
@@ -1890,7 +2170,7 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
       continue;
     }
     if (ch === "`") {
-      if (canStartJsTemplateLiteral(s, i, chars.slice(Math.max(0, i - 8192), i).join(""), isInOpenMarkupAt(i))) {
+      if (canStartJsTemplateLiteral(s, i, chars.slice(Math.max(jsBoundaryStart, i - 8192), i).join(""), isInOpenMarkupAt(i))) {
         quote = ch;
         quoteMultiline = true;
         quoteSpanStart = wantStringSpans ? i : -1;
@@ -1924,6 +2204,26 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
       maskRangePreservingLines(chars, i, stop);
       i = stop;
       continue;
+    }
+    if (optObj.isMarkupSfc && ch === "<" && /^<script(?=[\s/>])/i.test(s.slice(i, i + 10)) && isInOpenMarkupAt(i)) {
+      const scTag = parseMarkupOpenTagCore(
+        s,
+        i,
+        optObj.braceExprs !== undefined ? Boolean(optObj.braceExprs) : false,
+        true
+      );
+      const isRealRawScript =
+        Boolean(scTag && !scTag.selfClosing) &&
+        (optObj.braceExprs || optObj.mustacheExprs ? scTag.rawTag === "script" : scTag.tag === "script");
+      if (isRealRawScript) {
+        if (scTag.exprSpans.length === 0) {
+          i = scTag.end;
+          jsBoundaryStart = scTag.end;
+          lastSig = "";
+          continue;
+        }
+        scriptBodyStarts.add(scTag.end);
+      }
     }
     if ((ch === "u" || ch === "U") && /^url\(/i.test(s.slice(i, i + 4)) && (i === 0 || /[:\s,([\n]/.test(s[i - 1]))) {
       const beforeUrl = s.slice(Math.max(0, i - 16), i);
@@ -2013,17 +2313,17 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
       }
     }
     const isPostfixIncDec =
-      (lastSig === "+" || lastSig === "-") && /(?:\+\+|--)\s*$/.test(s.slice(Math.max(0, i - 16), i));
+      (lastSig === "+" || lastSig === "-") && /(?:\+\+|--)\s*$/.test(s.slice(Math.max(jsBoundaryStart, i - 16), i));
     const isCssColorAlpha =
       lastSig === "%" &&
       (/(?:rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color|color-mix)\s*\([^;{}]*$/i.test(s.slice(Math.max(0, i - 64), i)) ||
         /\d(?:\.\d+)?%\s*$/.test(s.slice(Math.max(0, i - 32), i)));
-    const tsBangWinStart = Math.max(0, i - 8256);
+    const tsBangWinStart = Math.max(jsBoundaryStart, i - 8256);
     const isTsBang = lastSig === "!" && isTsNonNullBang(chars.slice(tsBangWinStart, i).join(""), i - tsBangWinStart, 0);
     const cleanLookback = (() => {
       let kwEnd = i - 1;
-      while (kwEnd >= 0 && /\s/.test(chars[kwEnd])) kwEnd--;
-      return kwEnd >= 0 ? chars.slice(Math.max(0, kwEnd - 32), kwEnd + 1).join("") : "";
+      while (kwEnd >= jsBoundaryStart && /\s/.test(chars[kwEnd])) kwEnd--;
+      return kwEnd >= jsBoundaryStart ? chars.slice(Math.max(jsBoundaryStart, kwEnd - 32), kwEnd + 1).join("") : "";
     })();
     const isUnambiguousJsRegexStart =
       lastSig === "control)" ||
@@ -3570,7 +3870,7 @@ function isCssTaggedTemplateAt(s, btIdx, minStart) {
     }
   }
   const head = s.slice(Math.max(minStart, gk - 64), gk + 1);
-  return /(?:^|[^A-Za-z0-9_$.])(?:styled(?:\.[a-zA-Z0-9_$]+)?|css|createGlobalStyle)$/.test(head);
+  return /(?:^|[^A-Za-z0-9_$.])(?:styled(?:\.[a-zA-Z0-9_$]+)?|css|createGlobalStyle|keyframes)$/.test(head);
 }
 
 function copyStringLiteralsPreservingLines(s, start, end, copySpan, opts = {}) {
@@ -3776,13 +4076,14 @@ export function maskCssQuotedStringsPreservingLines(src, fillChar = " ") {
  * JSX `style={{ ... }}` / Vue `:style="..."` string literals, and `styled`/`css` template literals
  * excluding `${...}` JS expressions) while preserving exact character offsets and newlines.
  */
-export function findScriptCloseRaw(src, bodyStart) {
+export function findScriptCloseRaw(src, bodyStart, allowJsx = false) {
   const s = String(src || "");
   let i = bodyStart;
   let q = null;
   let lastSig = "";
-  const tplExprStack = [];
+  const ctxStack = [];
   const parenStack = [];
+  const topFrame = () => (ctxStack.length > 0 ? ctxStack[ctxStack.length - 1] : null);
   while (i < s.length) {
     const ch = s[i];
     const next = s[i + 1];
@@ -3792,7 +4093,7 @@ export function findScriptCloseRaw(src, bodyStart) {
         continue;
       }
       if (q === "`" && ch === "$" && next === "{") {
-        tplExprStack.push(0);
+        ctxStack.push({ kind: "brace", isTpl: true });
         q = null;
         lastSig = "{";
         i += 2;
@@ -3801,6 +4102,64 @@ export function findScriptCloseRaw(src, bodyStart) {
       if (ch === q || (q !== "`" && ch === "\n")) {
         q = null;
         lastSig = ch;
+      }
+      i++;
+      continue;
+    }
+    const top = topFrame();
+    if (allowJsx && top && top.kind === "markup") {
+      if (ch === "<" && next === "/") {
+        const sm = /^<\/script\s*>/i.exec(s.slice(i, i + 20));
+        if (sm) return { closeStart: i, closeEnd: i + sm[0].length };
+        const cm = /^<\/([A-Za-z][A-Za-z0-9_.:-]*)?\s*>/.exec(s.slice(i, i + 80));
+        if (cm) {
+          const ct = (cm[1] || "").toLowerCase();
+          if (!ct) {
+            ctxStack.pop();
+          } else {
+            for (let k = ctxStack.length - 1; k >= 0; k--) {
+              if (ctxStack[k].kind !== "markup") break;
+              if (ctxStack[k].tag === ct) {
+                ctxStack.length = k;
+                break;
+              }
+            }
+          }
+          i += cm[0].length;
+          lastSig = ">";
+          continue;
+        }
+      }
+      if (ch === "<" && s.startsWith("<!--", i)) {
+        const ce = s.indexOf("-->", i + 4);
+        if (ce === -1) return null;
+        i = ce + 3;
+        lastSig = ">";
+        continue;
+      }
+      if (ch === "{") {
+        ctxStack.push({ kind: "brace", isTpl: false });
+        lastSig = "{";
+        i++;
+        continue;
+      }
+      if (ch === "<") {
+        if (next === ">") {
+          ctxStack.push({ kind: "markup", tag: "" });
+          i += 2;
+          lastSig = ">";
+          continue;
+        }
+        const tagObj = parseMarkupOpenTagCore(s, i, true, false);
+        if (tagObj) {
+          const isVoidHtml = /^[a-z]/.test(s[i + 1] || "") && VOID_HTML_TAGS.has(tagObj.tag);
+          if (!tagObj.selfClosing && !isVoidHtml) {
+            ctxStack.push({ kind: "markup", tag: tagObj.tag });
+          }
+          i = tagObj.end;
+          lastSig = ">";
+          continue;
+        }
       }
       i++;
       continue;
@@ -3844,20 +4203,19 @@ export function findScriptCloseRaw(src, bodyStart) {
       continue;
     }
     if (ch === "{") {
-      if (tplExprStack.length > 0) tplExprStack[tplExprStack.length - 1]++;
+      ctxStack.push({ kind: "brace", isTpl: false });
       lastSig = "{";
       i++;
       continue;
     }
     if (ch === "}") {
-      if (tplExprStack.length > 0) {
-        if (tplExprStack[tplExprStack.length - 1] === 0) {
-          tplExprStack.pop();
+      if (top && top.kind === "brace") {
+        const popped = ctxStack.pop();
+        if (popped.isTpl) {
           q = "`";
           i++;
           continue;
         }
-        tplExprStack[tplExprStack.length - 1]--;
       }
       lastSig = "}";
       i++;
@@ -3866,6 +4224,28 @@ export function findScriptCloseRaw(src, bodyStart) {
     if (ch === "<" && next === "/") {
       const cm = /^<\/script\s*>/i.exec(s.slice(i, i + 20));
       if (cm) return { closeStart: i, closeEnd: i + cm[0].length };
+    }
+    if (allowJsx && ch === "<" && isJsxStartAllowedAt(s, i, lastSig, bodyStart)) {
+      if (next === ">") {
+        ctxStack.push({ kind: "markup", tag: "" });
+        i += 2;
+        lastSig = ">";
+        continue;
+      }
+      const tagObj = parseMarkupOpenTagCore(s, i, true, false, {
+        fullSrc: s,
+        fullOffset: i,
+        preCtx: s.slice(Math.max(bodyStart, i - 32), i),
+      });
+      if (tagObj) {
+        const isVoidHtml = /^[a-z]/.test(s[i + 1] || "") && VOID_HTML_TAGS.has(tagObj.tag);
+        if (!tagObj.selfClosing && !isVoidHtml) {
+          ctxStack.push({ kind: "markup", tag: tagObj.tag });
+        }
+        i = tagObj.end;
+        lastSig = ">";
+        continue;
+      }
     }
     if (!/\s/.test(ch)) {
       lastSig = ch === ">" && i > bodyStart && s[i - 1] === "=" ? "=>" : ch;
@@ -5056,6 +5436,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
   let inUnquotedAttrVal = false;
   let unquotedStart = -1;
   let nonExpr = "";
+  let hasExtendsTypeArg = false;
   const attrValueSpans = [];
   const exprSpans = [];
   let brack = 0;
@@ -5097,6 +5478,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
       const be = findBalancedDelimEndSimple(s, j, "{", "}", allowGenerics);
       if (be === -1) return null;
       if (!inSfcBracket) {
+        if (/(?:^|\s)extends\s+$/.test(nonExpr)) hasExtendsTypeArg = true;
         exprSpans.push({ start: j, end: be + 1, innerStart: j + 1, innerEnd: be });
       }
       nonExpr += " ";
@@ -5171,7 +5553,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
       awaitingAttrVal = true;
     }
     if (c === ">" && !inSfcBracket) {
-      if (/(?:^|\s)extends\s+(?![=/>\s])/.test(nonExpr)) return null;
+      if (hasExtendsTypeArg || /(?:^|\s)extends\s+(?![=/>\s])/.test(nonExpr)) return null;
       const trimNonExpr = nonExpr.trim();
       const isTsModifierGeneric =
         allowGenerics &&
@@ -5325,7 +5707,7 @@ export function scanMarkupContexts(src, options = {}) {
             if (!tagObj.selfClosing && !isVoidHtml) {
               if (tagObj.tag === "script") {
                 const allowScriptJsx = /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(s.slice(tagObj.start, tagObj.end));
-                const closeInfo = findScriptCloseRaw(s, tagObj.end);
+                const closeInfo = findScriptCloseRaw(s, tagObj.end, allowScriptJsx);
                 const scrEnd = closeInfo && closeInfo.closeStart <= endIdx ? closeInfo.closeStart : endIdx;
                 scanJsRange(tagObj.end, scrEnd, "", allowScriptJsx);
                 i = closeInfo && closeInfo.closeEnd <= endIdx ? closeInfo.closeEnd : tagObj.end;
@@ -5432,7 +5814,7 @@ export function scanMarkupContexts(src, options = {}) {
             if (!tagObj.selfClosing && !isVoidHtml) {
               if (tagObj.tag === "script") {
                 const allowScriptJsx = /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(s.slice(tagObj.start, tagObj.end));
-                const closeInfo = findScriptCloseRaw(s, tagObj.end);
+                const closeInfo = findScriptCloseRaw(s, tagObj.end, allowScriptJsx);
                 const scrEnd = closeInfo && closeInfo.closeStart <= endIdx ? closeInfo.closeStart : endIdx;
                 scanJsRange(tagObj.end, scrEnd, "", allowScriptJsx);
                 i = closeInfo && closeInfo.closeEnd <= endIdx ? closeInfo.closeEnd : tagObj.end;
@@ -5546,7 +5928,7 @@ export function scanMarkupContexts(src, options = {}) {
           }
           if (!tagObj.selfClosing && tagObj.tag === "script") {
             const allowScriptJsx = /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(s.slice(tagObj.start, tagObj.end));
-            const closeInfo = findScriptCloseRaw(s, tagObj.end);
+            const closeInfo = findScriptCloseRaw(s, tagObj.end, allowScriptJsx);
             if (closeInfo) {
               scanJsRange(tagObj.end, closeInfo.closeStart, "", allowScriptJsx);
               i = closeInfo.closeEnd;
@@ -5844,7 +6226,11 @@ export function isBoilerplateReason(reason) {
 export function parseInlineIgnores(raw, options = {}) {
   const s = String(raw || "");
   const filePathStr = String(options?.filePath || "");
-  const allowJsxBraces = !/\.(?:css|scss|sass|less|html?|vue)$/i.test(filePathStr) && !isNonJsxTypeScriptPath(filePathStr);
+  const hasScriptJsxTag = /<script\b[^>]*\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(s);
+  const allowJsxBraces =
+    (!/\.(?:css|scss|sass|less|html?|vue)$/i.test(filePathStr) ||
+      (/\.(?:vue|html?)$/i.test(filePathStr) && hasScriptJsxTag)) &&
+    !isNonJsxTypeScriptPath(filePathStr);
   const directives = [];
   const lowerFp = filePathStr.toLowerCase();
   const isCssOnlyFile = /\.(?:css|scss|sass|less)$/i.test(lowerFp);
@@ -5996,9 +6382,7 @@ export function parseInlineIgnores(raw, options = {}) {
     const allContainers = [...singleLineContainers, ...multiLineContainers];
     const jsxChildBraceStarts =
       options?.markupCtx?.jsxChildBraceStarts ||
-      (allContainers.length > 0
-        ? scanMarkupContexts(cleaned, { isMarkupSfc: /\.(?:astro|svelte)$/i.test(filePathStr), braceExprs: true, filePath: filePathStr }).jsxChildBraceStarts
-        : new Set());
+      (allContainers.length > 0 ? scanMarkupContexts(cleaned, sfcScanOpts).jsxChildBraceStarts : new Set());
     const lineRanges = [];
     let lrStart = 0;
     for (let k = 0; k < s.length; k++) {
@@ -8873,6 +9257,99 @@ function runSelfTest() {
         extractImportantStyleSurfacePreservingLines('<div css="color: #ff00aa !important;" />\n', false, { filePath: "R62CssAttr.tsx" }),
         /#ff00aa\s*!important/,
         "R62 #1: extractImportantStyleSurfacePreservingLines must include quoted css='...' attribute"
+      );
+
+      // R63 #12 (<T extends { ... } = { ... }>), #13 (findScriptCloseRaw JSX prose), #14 (script/Astro --- lookback),
+      // #15 (isTsNonNullBang/isHtmlAttrAssign JSX prose backtick), #16 (Vue <script lang="tsx"> JSX ignore), #17 (nested keyframes``):
+      const r63ExtGenSrc = [
+        "export const id = <T extends { id: string } = { id: string }>(xs: T[]) => xs;",
+        "// strip-me-r63",
+        "const ok = <div>https://example.com</div>;",
+      ].join("\n");
+      const r63ExtGenOut = stripCommentsPreservingLines(r63ExtGenSrc, { filePath: "R63ExtGen.tsx" });
+      assert.doesNotMatch(r63ExtGenOut, /strip-me-r63/, "R63 #12: <T extends { id: string } = { id: string }> must not open JSX tag");
+      assert.match(r63ExtGenOut, /https:\/\/example\.com/, "R63 #12: trailing JSX child URL must remain intact");
+
+      const r63TsxScript = [
+        '<script setup lang="tsx">',
+        "// strip-me-tsx-r63",
+        "const View = () => <p>Press `Enter and don't worry</p>;",
+        "</script>",
+        '<template><div style="color: #ff00aa">ok</div></template>',
+      ].join("\n");
+      const r63Close = findScriptCloseRaw(r63TsxScript, r63TsxScript.indexOf("\n") + 1, true);
+      assert.ok(
+        r63Close && r63TsxScript.slice(r63Close.closeStart, r63Close.closeEnd) === "</script>",
+        "R63 #13: findScriptCloseRaw(..., true) must close at </script> past JSX prose backtick/apostrophe"
+      );
+      const r63TsxOut = stripCommentsPreservingLines(r63TsxScript, {
+        filePath: "R63Script.vue",
+        isMarkupSfc: true,
+        braceExprs: false,
+        mustacheExprs: true,
+      });
+      assert.doesNotMatch(r63TsxOut, /strip-me-tsx-r63/);
+      assert.match(r63TsxOut, /<template><div style="color: #ff00aa">ok<\/div><\/template>/);
+
+      const r63ScriptTpl = stripCommentsPreservingLines("<script>\n`/* keep-me-r63 */`\n</script>\n", {
+        filePath: "R63Tpl.html",
+        isMarkupSfc: true,
+        braceExprs: false,
+      });
+      assert.match(r63ScriptTpl, /\/\* keep-me-r63 \*\//, "R63 #14: leading template literal inside <script> must stay intact");
+
+      const r63TsxTpl = stripCommentsPreservingLines('<script setup lang="tsx">\n`/* keep-me-tsx-r63 */`\n</script>\n', {
+        filePath: "R63TsxTpl.vue",
+        isMarkupSfc: true,
+        braceExprs: false,
+        mustacheExprs: true,
+      });
+      assert.match(r63TsxTpl, /\/\* keep-me-tsx-r63 \*\//, "R63 #14: leading template literal inside <script lang='tsx'> must stay intact");
+
+      const r63AstroFm = stripCommentsPreservingLines("---\nconst ok = /foo 'bar'/.test(x);\n// strip-fm-r63\n---\n<div>hi</div>\n", {
+        filePath: "R63Fm.astro",
+        isMarkupSfc: true,
+        braceExprs: true,
+      });
+      assert.doesNotMatch(r63AstroFm, /strip-fm-r63/, "R63 #14: regex with quote right after Astro --- frontmatter must not trap rest of file");
+
+      const r63ProseBang = stripCommentsPreservingLines(
+        "const View = () => <p>Press `Enter</p>;\nif (ok)!\n/foo 'bar'/.test(x);\n// strip-after-bang\n",
+        { filePath: "R63ProseBang.tsx" }
+      );
+      assert.doesNotMatch(r63ProseBang, /strip-after-bang/, "R63 #15: JSX prose backtick before if (ok)! /foo 'bar'/ must not corrupt isTsNonNullBang");
+
+      const r63ProseAttr = stripCommentsPreservingLines(
+        'const View = () => <p>Note: `backtick</p>;\nconst X = <div style="color: #ff00aa;\n/* keep-inside-attr */\nbackground: red;" />;\nconst z = \'ok\';\n// strip-after-attr\n',
+        { filePath: "R63ProseAttr.tsx" }
+      );
+      assert.match(r63ProseAttr, /keep-inside-attr/, "R63 #15: multiline style=\"...\" attribute comment must stay preserved after JSX prose backtick");
+      assert.doesNotMatch(r63ProseAttr, /strip-after-attr/, "R63 #15: JSX prose backtick before multiline style=\"...\" must not corrupt isHtmlAttrAssign");
+
+      const r63VueIgSrc = [
+        '<script setup lang="tsx">',
+        "export const Card = () => (",
+        "  <div>",
+        "    {/* dsaf-ignore dsaf/hardcoded-color -- legacy third-party chart theme */}",
+        '    <span style={{ color: "#ff00aa" }}>x</span>',
+        "  </div>",
+        ");",
+        "</script>",
+        "<template><div /></template>",
+      ].join("\n");
+      const r63VueIgRes = applyIgnores(
+        [{ file: "R63VueTsx.vue", line: 5, ruleId: "dsaf/hardcoded-color", tier: "reflex", message: "hex" }],
+        r63VueIgSrc,
+        { filePath: "R63VueTsx.vue" }
+      );
+      assert.equal(r63VueIgRes.waived.length, 1, "R63 #16: .vue with <script lang='tsx'> must unwrap {/* dsaf-ignore ... */}");
+      assert.equal(r63VueIgRes.active.length, 0);
+
+      const r63KfNested = "const Box = styled.div`${keyframes`/* color: #ff00aa !important; */ from { opacity: 0; }`}`;\n";
+      assert.doesNotMatch(
+        extractImportantStyleSurfacePreservingLines(r63KfNested, false),
+        /!important/,
+        "R63 #17: commented !important inside nested keyframes template must stay masked"
       );
     }
 
