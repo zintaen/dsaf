@@ -551,7 +551,7 @@ function deriveHardFloorBlockers(auditType, scores, findingSeverities, explicitB
   }
   for (const cid of HARD_FLOOR_CRITERIA[auditType] || []) {
     const entry = scores[cid];
-    if (!entry || entry.score !== 0) continue;
+    if (!entry || entry.score === "N/A" || entry.score === 2) continue;
     for (const fid of entry.findings || []) {
       if (findingSeverities[fid] === "blocker" && !seen.has(fid)) {
         seen.add(fid);
@@ -614,7 +614,7 @@ export function compute(payload) {
         const hasBeforeBlocker =
           Array.isArray(be.findings) &&
           be.findings.some(
-            (fid) => beforeBlockerSet.has(fid) || (hardFloorSet.has(cid) && be.score === 0 && findingSeverities[fid] === "blocker")
+            (fid) => beforeBlockerSet.has(fid) || (hardFloorSet.has(cid) && be.score !== 2 && findingSeverities[fid] === "blocker")
           );
         if (hasBeforeBlocker) {
           throw new ScorecardError(
@@ -1156,6 +1156,17 @@ function runSelfTest() {
     ScorecardError,
     "R34 A4-H1: secondary-impact score=1 Hard Floor blocker on U18 must reject N/A conversion"
   );
+
+  // R59 #8: Hard Floor criterion linking a blocker with secondary_impact: true (score=1) still populates hard_floor_blockers and caps grade
+  const r59U18SecBefore = Object.fromEntries(uIds.map((c) => [c, { score: 2, findings: [] }]));
+  r59U18SecBefore.U18 = { score: 1, findings: ["F-BLK"], secondary_impact: true };
+  const r59SecRes = compute({
+    type: "usability",
+    finding_severities: { "F-BLK": "blocker" },
+    before: r59U18SecBefore,
+  });
+  assert.ok(r59SecRes.phases.before.hard_floor_blockers.includes("F-BLK"), "R59 #8: U18 score=1 blocker must be derived into hard_floor_blockers");
+  assert.match(r59SecRes.phases.before.grade, /^Hard Floor Capped/, "R59 #8: U18 score=1 blocker must cap grade at Hard Floor Capped");
 
   assert.throws(
     () => compute({ type: "system", profile: { evil: 1 }, custom_weights: { P1: 100, P2: 0, P3: 0, P4: 0 }, before: sysBase }),

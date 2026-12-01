@@ -959,6 +959,124 @@ function advanceTemplateEscapeInsideQuote(s, idx, end, quoteChar) {
   return { nextIdx: idx + (bs % 2 === 1 && idx + bs < end ? bs + 1 : bs), escapedQuote: false };
 }
 
+function findColorFnParenEnd(s, openIdx) {
+  let d = 1;
+  let q = null;
+  let i = openIdx + 1;
+  while (i < s.length && d > 0) {
+    const ch = s[i];
+    if (q) {
+      if (ch === "\\\\" && i + 1 < s.length) { i += 2; continue; }
+      if (ch === q || ch === "\\n") q = null;
+    } else if (ch === '"' || ch === "'") q = ch;
+    else if (ch === "(") d++;
+    else if (ch === ")") d--;
+    i++;
+  }
+  return d === 0 ? i - 1 : -1;
+}
+
+function stripBalancedVarCalls(str) {
+  const s = String(str || "");
+  const out = s.split("");
+  const re = /\\bvar\\s*\\(\\s*--/gi;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    if (m.index > 0 && /[a-zA-Z0-9_-]/.test(s[m.index - 1])) continue;
+    const openIdx = s.indexOf("(", m.index);
+    const closeIdx = findColorFnParenEnd(s, openIdx);
+    if (closeIdx !== -1) {
+      for (let k = m.index; k <= closeIdx; k++) {
+        if (out[k] !== "\\n") out[k] = " ";
+      }
+      re.lastIndex = closeIdx + 1;
+    }
+  }
+  return out.join("");
+}
+
+function splitTopLevelCssCommas(inner) {
+  const s = String(inner || "");
+  const parts = [];
+  let start = 0;
+  let d = 0;
+  let q = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q) {
+      if (c === "\\\\" && i + 1 < s.length) i++;
+      else if (c === q) q = null;
+      continue;
+    }
+    if (c === '"' || c === "'") { q = c; continue; }
+    if (c === "(") d++;
+    else if (c === ")" && d > 0) d--;
+    else if (c === "," && d === 0) {
+      parts.push(s.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(s.slice(start));
+  return parts;
+}
+
+function isTokenizedColorFnExpr(fnText) {
+  const s = String(fnText || "");
+  if (!/\\bvar\\(\\s*--/i.test(s)) return false;
+  const re = /\\b(color-mix|light-dark)\\s*\\(/gi;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    if (m.index > 0 && /[a-zA-Z0-9_-]/.test(s[m.index - 1])) continue;
+    const openIdx = s.indexOf("(", m.index);
+    const closeIdx = findColorFnParenEnd(s, openIdx);
+    if (closeIdx === -1) continue;
+    const innerFn = s.slice(openIdx + 1, closeIdx);
+    const args = splitTopLevelCssCommas(innerFn);
+    const branches = m[1].toLowerCase() === "color-mix" ? args.slice(1) : args;
+    for (const branch of branches) {
+      const stripped = stripBalancedVarCalls(branch);
+      if (/(?:^|[\\s,:(/])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/.test(stripped)) {
+        return false;
+      }
+      if (hasUntokenizedColorFnExpr(stripped)) return false;
+    }
+    re.lastIndex = closeIdx + 1;
+  }
+  return true;
+}
+
+function hasUntokenizedColorFnExpr(norm) {
+  const fnRe = /\\b(rgba?|hsla?|hwb|lch|oklch|lab|oklab|color-mix|color|light-dark)\\(/gi;
+  let cur = 0;
+  let m;
+  while ((m = fnRe.exec(norm)) !== null) {
+    if (m.index < cur) continue;
+    const prev = m.index > 0 ? norm[m.index - 1] : "";
+    if (prev === "." || prev === "$" || prev === "-") continue;
+    const openIdx = m.index + m[0].length - 1;
+    const closeIdx = findColorFnParenEnd(norm, openIdx);
+    if (closeIdx === -1) { cur = openIdx + 1; fnRe.lastIndex = cur; continue; }
+    const i = closeIdx + 1;
+    cur = i;
+    fnRe.lastIndex = cur;
+    const full = norm.slice(m.index, i);
+    const innerFn = norm.slice(openIdx + 1, closeIdx).trim();
+    if (!innerFn || /^["']/.test(innerFn)) continue;
+    const fnName = m[1].toLowerCase();
+    if (
+      fnName === "color" &&
+      !/^(?:srgb|srgb-linear|display-p3(?:-linear)?|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?|--[a-z0-9_-]+)\\s+(?=[\\d.+-]|none\\b|(?:calc|min|max|clamp|var)\\()/i.test(
+        innerFn
+      )
+    ) {
+      continue;
+    }
+    if (fnName === "color-mix" && (!/^in\\s+[a-z0-9-]+\\b/i.test(innerFn) || !innerFn.includes(","))) continue;
+    if (!isTokenizedColorFnExpr(full)) return true;
+  }
+  return false;
+}
+
 function isHardcodedTwArbitraryColor(tok) {
   const bm = /\\[([^\\]]+)\\]/.exec(String(tok || ""));
   if (!bm) return false;
@@ -974,46 +1092,7 @@ function isHardcodedTwArbitraryColor(tok) {
   if (/(?:^|[\\s,:(/])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/.test(norm)) {
     return true;
   }
-  const fnRe = /\\b(rgba?|hsla?|hwb|lch|oklch|lab|oklab|color-mix|color|light-dark)\\(/gi;
-  let cur = 0;
-  let m;
-  while ((m = fnRe.exec(norm)) !== null) {
-    if (m.index < cur) continue;
-    const prev = m.index > 0 ? norm[m.index - 1] : "";
-    if (prev === "." || prev === "$" || prev === "-") continue;
-    const openIdx = m.index + m[0].length - 1;
-    let d = 1;
-    let q = null;
-    let i = openIdx + 1;
-    while (i < norm.length && d > 0) {
-      const ch = norm[i];
-      if (q) {
-        if (ch === "\\\\" && i + 1 < norm.length) { i += 2; continue; }
-        if (ch === q || ch === "\\n") q = null;
-      } else if (ch === '"' || ch === "'") q = ch;
-      else if (ch === "(") d++;
-      else if (ch === ")") d--;
-      i++;
-    }
-    if (d !== 0) { cur = openIdx + 1; fnRe.lastIndex = cur; continue; }
-    cur = i;
-    fnRe.lastIndex = cur;
-    const full = norm.slice(m.index, i);
-    const innerFn = norm.slice(openIdx + 1, i - 1).trim();
-    if (!innerFn || /^["']/.test(innerFn)) continue;
-    const fnName = m[1].toLowerCase();
-    if (
-      fnName === "color" &&
-      !/^(?:srgb|srgb-linear|display-p3(?:-linear)?|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?|--[a-z0-9_-]+)\\s+(?=[\\d.+-]|none\\b|(?:calc|min|max|clamp|var)\\()/i.test(
-        innerFn
-      )
-    ) {
-      continue;
-    }
-    if (fnName === "color-mix" && (!/^in\\s+[a-z0-9-]+\\b/i.test(innerFn) || !innerFn.includes(","))) continue;
-    if (!/\\bvar\\(\\s*--/i.test(full)) return true;
-  }
-  return false;
+  return hasUntokenizedColorFnExpr(norm);
 }
 
 function isTwArbitraryViolation(tok) {
@@ -1029,8 +1108,8 @@ function isTokenizedTwArbitraryColor(tok) {
     .replace(/^(?:color|background-color|background|border-color|outline-color|fill|stroke|accent-color|caret-color):/i, "")
     .trim();
   if (!inner || inner.startsWith("#")) return false;
-  const normFn = inner.replace(/var\\([^)]*\\)|env\\([^)]*\\)|_/gi, (m) => (m === "_" ? " " : m));
-  return /\\bvar\\(\\s*--/i.test(normFn);
+  const normFn = inner.replace(/--[a-zA-Z0-9_-]+|_/g, (m) => (m === "_" ? " " : m));
+  return isTokenizedColorFnExpr(normFn);
 }
 
 function isTsNonNullBang(str, idx, minStart = 0) {
@@ -4668,8 +4747,8 @@ function computeMarkupRegions(src, isMarkupSfc = false, ext = "") {
         }
       }
       if (ch === BT) {
-        const isCssTag = /\\b(?:css|createGlobalStyle|keyframes|styled(?:\\.[A-Za-z0-9_]+)?)$/.test(
-          s.slice(Math.max(startIdx, i - 32), i).trimEnd()
+        const isCssTag = /\\b(?:css|createGlobalStyle|keyframes|styled(?:\\.[A-Za-z0-9_]+|\\s*\\[\\s*(?:"[^"]*"|'[^']*')\\s*\\])?)$/.test(
+          s.slice(Math.max(startIdx, i - 48), i).trimEnd()
         );
         let tk = i + 1;
         let segStart = tk;
@@ -10179,12 +10258,28 @@ export const Logo = () => (
         "R58TwMultiPass.tsx",
         'export const TwOk = () => <div className="text-[14px] bg-[url(\'#grad\')] border-[2px_solid_var(--b)] bg-[hsl(var(--primary))]" />;\n',
       ],
+      [
+        "R59 #7 tokenized color-mix/light-dark TW pass",
+        "R59TwMixOk.tsx",
+        'export const TwMixOk = () => <div className="border-[color-mix(in_srgb,var(--a),transparent)] bg-[light-dark(var(--a),var(--b))]" />;\n',
+      ],
     ]) {
       const f = join(r48Dir, fname);
       writeFileSync(f, src);
       const res = runGate(checker, f);
       assert.equal(res.status, 0, `R58 ${label} must pass cleanly: ${res.stdout}`);
       assert.match(res.stdout, /styleColors=0\b.*important=0\b.*twArbitrary=0\b.*svgColors=0\b/);
+    }
+
+    {
+      const r59MixBadFile = join(r48Dir, "R59TwMixBad.tsx");
+      writeFileSync(
+        r59MixBadFile,
+        'export const TwMixBad = () => <div className="text-[color-mix(in_srgb,var(--a),oklch(0.6_0.2_30))]" />;\n'
+      );
+      const r59MixBadRes = runGate(checker, r59MixBadFile);
+      assert.equal(r59MixBadRes.status, 1, `R59 #7 partial-var color-mix TW must fail: ${r59MixBadRes.stdout}`);
+      assert.match(r59MixBadRes.stdout, /twArbitrary=1\b/, `R59 #7 expected twArbitrary=1: ${r59MixBadRes.stdout}`);
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

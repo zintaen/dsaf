@@ -362,6 +362,61 @@ export function analyzeDirectory(inputDir) {
     : Array.isArray(rootPkg?.workspaces?.packages)
     ? rootPkg.workspaces.packages
     : [];
+  const expandWorkspaceBraces = (pat, maxOut = 64) => {
+    const s = String(pat || "");
+    const step = (str) => {
+      let i = 0;
+      while (i < str.length) {
+        if (str[i] === "\\" && i + 1 < str.length) {
+          i += 2;
+          continue;
+        }
+        if (str[i] === "{") {
+          let depth = 1;
+          let j = i + 1;
+          const parts = [];
+          let curStart = i + 1;
+          let hasTopComma = false;
+          while (j < str.length && depth > 0) {
+            const c = str[j];
+            if (c === "\\" && j + 1 < str.length) {
+              j += 2;
+              continue;
+            }
+            if (c === "{") depth++;
+            else if (c === "}") {
+              depth--;
+              if (depth === 0) {
+                parts.push(str.slice(curStart, j));
+                break;
+              }
+            } else if (c === "," && depth === 1) {
+              hasTopComma = true;
+              parts.push(str.slice(curStart, j));
+              curStart = j + 1;
+            }
+            j++;
+          }
+          if (depth === 0 && hasTopComma) {
+            const prefix = str.slice(0, i);
+            const suffix = str.slice(j + 1);
+            const expanded = [];
+            for (const p of parts) {
+              const combined = `${prefix}${p}${suffix}`.replace(/\/{2,}/g, "/");
+              for (const sub of step(combined)) {
+                expanded.push(sub);
+                if (expanded.length >= maxOut) return expanded;
+              }
+            }
+            return expanded;
+          }
+        }
+        i++;
+      }
+      return [str];
+    };
+    return step(s);
+  };
   const globToPkgRe = (pat) => {
     const clean = String(pat || "")
       .replace(/^\.\//, "")
@@ -391,14 +446,16 @@ export function analyzeDirectory(inputDir) {
     const gStr = String(rawGlob || "").trim();
     if (!gStr) continue;
     const isNeg = gStr.startsWith("!");
-    const wsRe = globToPkgRe(isNeg ? gStr.slice(1) : gStr);
-    if (!wsRe) continue;
-    for (const r of relFiles) {
-      if (!wsRe.test(r)) continue;
-      if (isNeg) {
-        if (r !== "package.json") pkgPaths.delete(r);
-      } else {
-        pkgPaths.add(r);
+    for (const expandedPat of expandWorkspaceBraces(isNeg ? gStr.slice(1) : gStr)) {
+      const wsRe = globToPkgRe(expandedPat);
+      if (!wsRe) continue;
+      for (const r of relFiles) {
+        if (!wsRe.test(r)) continue;
+        if (isNeg) {
+          if (r !== "package.json") pkgPaths.delete(r);
+        } else {
+          pkgPaths.add(r);
+        }
       }
     }
   }
@@ -1345,6 +1402,43 @@ function runSelfTest() {
     assert.equal(analyzeUrlTarget("http://localhost.:3000/").t2MockRequired, true, "R58 A4-L: trailing-dot localhost. must be local T2");
     assert.equal(analyzeUrlTarget("http://sub.localhost.:3000/").t2MockRequired, true, "R58 A4-L: trailing-dot *.localhost. must be local T2");
     assert.equal(analyzeUrlTarget("http://[::]:3000/").t2MockRequired, true, "R58 A4-L: IPv6 unspecified [::] must be local T2");
+
+    // R59 #10: brace-expanded workspace globs ({apps,packages}/*, negative !packages/{legacy,old}/**, nested)
+    {
+      const r59BraceWs = join(scratch, "r59-brace-ws");
+      mkdirSync(join(r59BraceWs, "apps/web/src"), { recursive: true });
+      mkdirSync(join(r59BraceWs, "packages/ui/src"), { recursive: true });
+      mkdirSync(join(r59BraceWs, "packages/legacy/src"), { recursive: true });
+      writeFileSync(
+        join(r59BraceWs, "package.json"),
+        JSON.stringify({ name: "root", private: true, workspaces: ["{apps,packages}/*", "!packages/{legacy,old}/**"] })
+      );
+      writeFileSync(join(r59BraceWs, "packages/ui/package.json"), JSON.stringify({ name: "@acme/ui", dependencies: { "@mui/material": "^5.0.0" } }));
+      writeFileSync(
+        join(r59BraceWs, "apps/web/package.json"),
+        JSON.stringify({ name: "@acme/web", dependencies: { next: "^15.0.0", react: "^19.0.0" }, scripts: { dev: "next dev" } })
+      );
+      writeFileSync(
+        join(r59BraceWs, "packages/legacy/package.json"),
+        JSON.stringify({ name: "@acme/legacy", dependencies: { antd: "^5.0.0" } })
+      );
+      writeFileSync(join(r59BraceWs, "apps/web/src/App.tsx"), "export default function App() { return null; }\n");
+      const r59Res = analyzeDirectory(r59BraceWs);
+      assert.equal(r59Res.counts.packages, 3, "R59 #10: brace-expanded workspace globs must match apps/web + packages/ui while excluding packages/legacy");
+      assert.equal(r59Res.recommendedMode, "C");
+      assert.ok(r59Res.stack.frameworks.includes("react") && r59Res.stack.frameworks.includes("next"));
+      assert.deepEqual(r59Res.stack.designSystemPackages, ["@mui/material"], "R59 #10: negated !packages/{legacy,old}/** must exclude legacy antd");
+
+      const r59NestedWs = join(scratch, "r59-nested-brace-ws");
+      mkdirSync(join(r59NestedWs, "apps/admin"), { recursive: true });
+      mkdirSync(join(r59NestedWs, "packages/web"), { recursive: true });
+      writeFileSync(join(r59NestedWs, "package.json"), JSON.stringify({ name: "root", private: true, workspaces: ["{apps/admin,packages/{ui,web}}"] }));
+      writeFileSync(join(r59NestedWs, "apps/admin/package.json"), JSON.stringify({ name: "admin", dependencies: { react: "^19.0.0" } }));
+      writeFileSync(join(r59NestedWs, "packages/web/package.json"), JSON.stringify({ name: "web", dependencies: { vue: "^3.5.0" } }));
+      const r59NestedRes = analyzeDirectory(r59NestedWs);
+      assert.equal(r59NestedRes.counts.packages, 3, "R59 #10: nested workspace brace glob must expand all matching branches");
+      assert.ok(r59NestedRes.stack.frameworks.includes("react") && r59NestedRes.stack.frameworks.includes("vue"));
+    }
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");
     return 0;

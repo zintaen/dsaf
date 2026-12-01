@@ -219,7 +219,7 @@ export function runDoctor(targetDir = ".", options = {}) {
   }
   const { cleanScope, scopedRoot } = resolveDoctorScope(root, options.scope);
   if (rawDsCss.length > 0) {
-    discoverExternalDsCss(scopedRoot, rawDsCss);
+    discoverExternalDsCss(scopedRoot, rawDsCss, [root]);
   }
   const currentVersion = options.version || DOCTOR_VERSION;
   const checks = [];
@@ -409,6 +409,7 @@ export function runDoctor(targetDir = ".", options = {}) {
   const hookRes = checkTarget(scopedRoot, {
     tier: "all",
     dsCss: rawDsCss,
+    dsCssBaseDir: root,
     reportUnusedIgnores: true,
   });
   const tokRes = scanTarget(root, {
@@ -1072,6 +1073,34 @@ function runSelfTest() {
     assert.equal(r57MultiCheck?.status, "WARN");
     assert.match(r57MultiCheck?.detail || "", /pinned to v0\.9\.1, v0\.9\.2\b/, "R57 A1-L3: all stale versions must carry v prefix");
 
+    // R59 #3: doctor CLI and runDoctor resolve repo-root-relative --ds-css under --scope from external cwd
+    {
+      const r59Repo = join(scratch, "r59-scope-repo");
+      const r59Other = join(scratch, "r59-other-cwd");
+      mkdirSync(join(r59Repo, "styles"), { recursive: true });
+      mkdirSync(join(r59Repo, "apps/web/src"), { recursive: true });
+      mkdirSync(r59Other, { recursive: true });
+      writeFileSync(join(r59Repo, "styles/ds.css"), ".btn:focus-visible { outline: 2px solid #1d4ed8; }\n");
+      writeFileSync(join(r59Repo, "apps/web/src/app.css"), ".btn { outline: none; }\n");
+      const r59Cli = spawnSync(
+        process.execPath,
+        [fileURLToPath(import.meta.url), r59Repo, "--scope", "apps/web", "--ds-css", "styles/ds.css", "--offline", "--json"],
+        { cwd: r59Other, encoding: "utf8" }
+      );
+      assert.equal(r59Cli.status, 0, `R59 #3: doctor CLI from external cwd failed: ${r59Cli.stderr}`);
+      const r59Parsed = JSON.parse(r59Cli.stdout);
+      assert.equal(r59Parsed.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "OK");
+
+      const prevCwd = process.cwd();
+      process.chdir(r59Other);
+      try {
+        const r59Api = runDoctor(r59Repo, { scope: "apps/web", dsCss: ["styles/ds.css"], cachePath: cacheUp, offline: true });
+        assert.equal(r59Api.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "OK");
+      } finally {
+        process.chdir(prevCwd);
+      }
+    }
+
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + update freshness)");
     return 0;
   } finally {
@@ -1115,7 +1144,7 @@ async function main() {
     throw new Error("Parameter '--ds-css' must be a non-empty file path.");
   }
   if (cliDsCss.length > 0) {
-    discoverExternalDsCss(scopedRoot, cliDsCss);
+    discoverExternalDsCss(scopedRoot, cliDsCss, [absRoot]);
   }
   if (values.out !== undefined) {
     assertWritableOutputFile(values.out, "--out", { rootDir: absRoot });

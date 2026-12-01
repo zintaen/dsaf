@@ -73,10 +73,16 @@ export function renderHtmlReport(summary, opts = {}) {
   const regBanner = regDiff
     ? (() => {
         const regPass = Boolean(regDiff.passed);
-        const firstLine = String(regDiff.output || "")
+        const regLines = String(regDiff.output || "")
           .split(/\r?\n/)
           .map((l) => l.trim())
-          .find(Boolean);
+          .filter(Boolean);
+        const firstLine =
+          String(regDiff.summary || "").trim() ||
+          regLines.find((l) => l.startsWith("[audit-diff]")) ||
+          regLines.find((l) => !/^#+\s/.test(l)) ||
+          regLines[0] ||
+          "";
         return `<section class="panel-box" aria-label="Regression Diff" style="margin:0 0 20px;padding:12px 16px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
       <div><strong>Regression Diff</strong>${firstLine ? `<span class="sub-line" style="margin-left:10px;">${esc(firstLine)}</span>` : ""}</div>
       <span class="pill ${regPass ? "pill--pass" : "pill--fail"}">${regPass ? "PASS" : "FAIL"}</span>
@@ -960,6 +966,18 @@ function runSelfTest() {
   assert.match(r57Html, /Arr Persona[\s\S]*?>Clean</, "R57 A4-L3: Arr Persona with [] findingRules falls back to Clean");
   assert.match(r57Html, /Empty Persona[\s\S]*?>2 issues</, "R57 A4-L3: Empty Persona must fall back to findingRules.length (2)");
   assert.match(r57Html, /StrNum Persona[\s\S]*?>5 issues</, "R57 A4-L3: numeric string impactedCount '5' still parses cleanly");
+
+  // R59 #11: Regression Diff banner ignores Markdown H1 header and surfaces [audit-diff] summary
+  const r59RegHtml = renderHtmlReport({
+    target: "/workspace/my-dsaf-app",
+    passed: false,
+    regressionDiff: {
+      passed: false,
+      output: "# DSAF No-Silent-Regression Diff\n\n[audit-diff] Blocked: 1 unresolved regression(s).",
+    },
+  });
+  assert.match(r59RegHtml, /\[audit-diff\] Blocked: 1 unresolved regression\(s\)\./, "R59 #11: banner must display [audit-diff] summary line");
+  assert.doesNotMatch(r59RegHtml, /# DSAF No-Silent-Regression Diff/, "R59 #11: banner must not show raw H1 heading");
 
   console.log("HTML_REPORT_SELF_TEST_PASSED (offline editorial report + XSS escaping + accessible tabs/table)");
   return 0;

@@ -240,7 +240,7 @@ function executeTool(name, args = {}) {
       }
       const scopedDir = scope !== undefined ? resolveScopedDir(absTarget, scope).scopedDir : absTarget;
       if (dsCss && dsCss.length > 0) {
-        discoverExternalDsCss(scopedDir, dsCss);
+        discoverExternalDsCss(scopedDir, dsCss, [absTarget]);
       }
       let updateStatus;
       if (!offline) {
@@ -3130,6 +3130,35 @@ function runSelfTest() {
         const missingCwd = join(scratch, "does-not-exist-mcp-cwd");
         assert.throws(() => installMcpConfig({ agent: "claude", scope: "project", cwd: missingCwd }), /Target directory not found/, "R57 A1-L2: missing project cwd must fail");
         assert.equal(existsSync(missingCwd), false);
+      }
+
+      // Round 59 (#3): dsaf_doctor with scope + repo-root-relative dsCss from external cwd
+      {
+        const r59Repo = join(scratch, "r59-scope-repo");
+        const r59Other = join(scratch, "r59-other-cwd");
+        mkdirSync(join(r59Repo, "styles"), { recursive: true });
+        mkdirSync(join(r59Repo, "apps/web/src"), { recursive: true });
+        mkdirSync(r59Other, { recursive: true });
+        writeFileSync(join(r59Repo, "styles/ds.css"), ".btn:focus-visible { outline: 2px solid #1d4ed8; }\n");
+        writeFileSync(join(r59Repo, "apps/web/src/app.css"), ".btn { outline: none; }\n");
+        const prevCwd = process.cwd();
+        process.chdir(r59Other);
+        try {
+          const r59DocRes = dispatch({
+            jsonrpc: "2.0",
+            id: 5901,
+            method: "tools/call",
+            params: {
+              name: "dsaf_doctor",
+              arguments: { target: r59Repo, scope: "apps/web", dsCss: ["styles/ds.css"], offline: true },
+            },
+          });
+          assert.equal(Boolean(r59DocRes.result?.isError), false, "R59 #3: dsaf_doctor must resolve repo-root-relative dsCss under scope from external cwd");
+          const r59DocData = JSON.parse(r59DocRes.result.content[0].text);
+          assert.equal(r59DocData.checks.find((c) => c.id === "waiver_and_floor_hygiene")?.status, "OK");
+        } finally {
+          process.chdir(prevCwd);
+        }
       }
     }
 

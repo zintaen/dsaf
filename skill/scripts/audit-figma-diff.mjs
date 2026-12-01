@@ -1165,7 +1165,7 @@ function resolvePointerKey(refStr) {
 function getExtModes(node) {
   const ext = node?.$extensions ?? node?.extensions;
   if (!ext || typeof ext !== "object" || Array.isArray(ext)) return null;
-  const cand = ext.mode ?? ext.modes ?? ext["com.figma.mode"] ?? ext["org.designtokens.mode"];
+  const cand = ext.mode ?? ext.modes ?? ext["com.figma.mode"] ?? ext["com.figma.modes"] ?? ext["org.designtokens.mode"];
   return cand && typeof cand === "object" && !Array.isArray(cand) && Object.keys(cand).length > 0 ? cand : null;
 }
 
@@ -1317,6 +1317,22 @@ function flattenGenericTokens(node, prefix = [], out = new Map(), rawAliases = n
     if ((k === "type" || k === "description") && (v == null || typeof v !== "object")) continue;
     if (v && typeof v === "object" && !Array.isArray(v)) {
       flattenGenericTokens(v, [...prefix, k], out, rawAliases, compositeRaws, modeSet, true, curType);
+    } else if (
+      Array.isArray(v) &&
+      v.length > 0 &&
+      (v.every((x) => typeof x === "string" && x.trim().length > 0) ||
+        v.every((x) => typeof x === "number" && Number.isFinite(x)) ||
+        v.every((x) => isShadowTokenObj(x) || (x && typeof x === "object" && !Array.isArray(x) && containsTokenRef(x))))
+    ) {
+      const key = normalizeKey([...prefix, k].join("."));
+      if (key) {
+        if (containsTokenRef(v)) {
+          compositeRaws.set(key, v);
+        } else {
+          const norm = normalizeValue(v);
+          if (norm !== null) out.set(key, norm);
+        }
+      }
     } else if (v != null && (typeof v === "string" || typeof v === "number")) {
       const key = normalizeKey([...prefix, k].join("."));
       const str = String(v).trim();
@@ -1579,7 +1595,12 @@ export function loadFigmaVariables(figmaPath) {
   const out = new Map();
   const aliases = new Map();
   const composites = new Map();
-  const root = raw.variables && typeof raw.variables === "object" ? raw.variables : raw;
+  const root =
+    raw.variables && typeof raw.variables === "object"
+      ? raw.variables
+      : Array.isArray(raw.components)
+      ? Object.fromEntries(Object.entries(raw).filter(([k]) => k !== "components"))
+      : raw;
   flattenGenericTokens(root, [], out, aliases, composites);
   resolveAliases(out, aliases, new Map(), composites);
   const figmaComponents = Array.isArray(raw.components) ? raw.components.map(String) : [];
@@ -5503,6 +5524,52 @@ function runSelfTest() {
       );
       const ccMaskRes = scanCodeConnect(ccMaskDir);
       assert.deepEqual(ccMaskRes.mappedComponents, ["RealButton"], "R58 A2-L: scanCodeConnect must ignore figma.connect() inside string/template literals");
+    }
+
+    // R59 #5 ($extensions['com.figma.modes']) & #6 (unwrapped array leaves in flattenGenericTokens):
+    {
+      const r59ModesTok = join(scratch, "r59-modes.tokens.json");
+      const r59ModesFig = join(scratch, "r59-modes.fig.json");
+      writeFileSync(
+        r59ModesTok,
+        JSON.stringify({
+          color: {
+            $type: "color",
+            surface: { $value: "#ffffff", $extensions: { "com.figma.modes": { dark: "#0f172a" } } },
+            text: { $value: "#111111", $extensions: { "com.figma.modes": { dark: "#f8fafc" } } },
+          },
+        })
+      );
+      writeFileSync(
+        r59ModesFig,
+        JSON.stringify({
+          "color/surface": "#ffffff",
+          "dark/color/surface": "#0f172a",
+          "color/text": "#111111",
+          "dark/color/text": "#f8fafc",
+        })
+      );
+      const r59ModesCmp = compareVertices({ figmaPath: r59ModesFig, tokensArg: r59ModesTok });
+      assert.equal(r59ModesCmp.summary.matchedCount, 4, "R59 #5: $extensions['com.figma.modes'] dark entries must match figma dark/* keys");
+      assert.equal(r59ModesCmp.summary.designOnlyCount, 0, "R59 #5: dark/* keys must not remain unmatched in designOnlyCount");
+
+      const r59ArrFig = join(scratch, "r59-arr.fig.json");
+      const r59ArrCss = join(scratch, "r59-arr.css");
+      writeFileSync(
+        r59ArrFig,
+        JSON.stringify({
+          "font/sans": ["IBM Plex Sans", "sans-serif"],
+          "motion/ease": [0.4, 0, 0.2, 1],
+          components: ["Button"],
+        })
+      );
+      writeFileSync(r59ArrCss, ':root { --font-sans: "IBM Plex Sans", sans-serif; --motion-ease: cubic-bezier(0.4, 0, 0.2, 1); }\n');
+      const r59Loaded = loadFigmaVariables(r59ArrFig);
+      assert.equal(r59Loaded.variables.size, 2, "R59 #6: unwrapped font/cubicBezier arrays must load while top-level components metadata is excluded");
+      const r59ArrCmp = compareVertices({ figmaPath: r59ArrFig, tokensArg: r59ArrCss });
+      assert.equal(r59ArrCmp.summary.figmaVariables, 2);
+      assert.equal(r59ArrCmp.summary.matchedCount, 2, "R59 #6: unwrapped array variables must match CSS tokens");
+      assert.equal(r59ArrCmp.summary.codeOnlyCount, 0);
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

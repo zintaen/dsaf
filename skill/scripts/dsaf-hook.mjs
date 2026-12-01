@@ -13196,6 +13196,24 @@ function runSelfTest() {
       assert.equal(r58BaseRes.counts.floor, 0, "R58 #18: checkTarget dsCssBaseDir must resolve repo-root-relative dsCss for scoped targets");
     }
 
+    // R59 #7: partial-var color-mix/light-dark with hardcoded component must flag; purely tokenized must pass
+    {
+      const cssMixBad = ':root { --a: #1d4ed8; }\n.x { color: color-mix(in srgb, var(--a) 50%, oklch(0.6 0.2 30)); }\n';
+      const tsxMixBad = '<div className="text-[color-mix(in_srgb,var(--a),oklch(0.6_0.2_30))]" />\n';
+      const cssMixOk = ':root { --a: #1d4ed8; }\n.x { color: color-mix(in srgb, var(--a), transparent); border-color: color-mix(in srgb, var(--a, rgb(1, 2, 3)), transparent); }\n';
+      const tsxMixOk = '<div className="border-[color-mix(in_srgb,var(--a),transparent)] bg-[light-dark(var(--a),var(--b))]" />\n';
+      assert.equal(
+        scanUiContent(cssMixBad, "MixBad.css", { tier: "all" }).active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length,
+        1,
+        "R59 #7: CSS color-mix with var(--a) + oklch(...) must emit dsaf/hardcoded-color",
+      );
+      const tsxBadRes = scanUiContent(tsxMixBad, "MixBad.tsx", { tier: "all" }).active;
+      assert.equal(tsxBadRes.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 1, "R59 #7: TW color-mix with var(--a) + oklch(...) must emit dsaf/tailwind-arbitrary");
+      assert.equal(tsxBadRes.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 0, "R59 #7: TW color-mix must not double-count as hardcoded-color");
+      assert.equal(scanUiContent(cssMixOk, "MixOk.css", { tier: "all" }).active.length, 0, "R59 #7: CSS color-mix with var(--a) + transparent/fallback must stay clean");
+      assert.equal(scanUiContent(tsxMixOk, "MixOk.tsx", { tier: "all" }).active.length, 0, "R59 #7: TW color-mix/light-dark with only var()/keywords must stay clean");
+    }
+
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");
     return 0;
   } finally {

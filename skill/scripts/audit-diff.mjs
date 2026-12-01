@@ -616,6 +616,28 @@ function runSelfTest() {
     "R57 A4-H1: before prose_only=true rising into cap must not trigger false CAP:prose-only regression"
   );
 
+  // R59 #9: corrupt JSON / schema errors / missing --phase must exit 2 even with --allow-regressions
+  const r59Tmp = mkdtempSync(join(tmpdir(), "dsaf-diff-r59-"));
+  try {
+    const validFile = join(r59Tmp, "valid.json");
+    const badJsonFile = join(r59Tmp, "bad.json");
+    writeFileSync(validFile, JSON.stringify(r46BaseSys));
+    writeFileSync(badJsonFile, "{bad json");
+    const scriptPath = fileURLToPath(import.meta.url);
+    assert.equal(
+      spawnSync(process.execPath, [scriptPath, "--baseline", validFile, "--current", badJsonFile, "--allow-regressions"], { encoding: "utf8" }).status,
+      2,
+      "R59 #9: corrupt JSON must exit 2 even with --allow-regressions"
+    );
+    assert.equal(
+      spawnSync(process.execPath, [scriptPath, "--baseline", validFile, "--current", validFile, "--phase", "after_track_a", "--allow-regressions"], { encoding: "utf8" }).status,
+      2,
+      "R59 #9: missing phase must exit 2 even with --allow-regressions"
+    );
+  } finally {
+    rmSync(r59Tmp, { recursive: true, force: true });
+  }
+
   console.log("AUDIT_DIFF_SELF_TEST_PASSED (improvements + regression lock + override log)");
   return 0;
 }
@@ -687,7 +709,7 @@ function main() {
     console.log(`[audit-diff] PASS (${diff.improvements.length} improvement(s), ${diff.regressions.length} allowed regression(s)).`);
   } catch (err) {
     console.error(`ERROR: ${err.message || err}`);
-    process.exit(1);
+    process.exit(2);
   }
 }
 

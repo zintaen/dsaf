@@ -97,7 +97,7 @@ const PX_VALUE_RE = /(?<![\w.])(\d+(?:\.\d+)?|\.\d+)px\b/gi;
 function getNodeExtModes(node) {
   const ext = node?.$extensions ?? node?.extensions;
   if (!ext || typeof ext !== "object" || Array.isArray(ext)) return null;
-  const raw = ext.mode ?? ext.modes ?? ext["com.figma.mode"] ?? ext["org.designtokens.mode"];
+  const raw = ext.mode ?? ext.modes ?? ext["com.figma.mode"] ?? ext["com.figma.modes"] ?? ext["org.designtokens.mode"];
   return raw && typeof raw === "object" && !Array.isArray(raw) && Object.keys(raw).length > 0 ? raw : null;
 }
 
@@ -179,7 +179,7 @@ function isMetaOnlyTokenOverride(obj) {
 
 function mergeExtensionObjects(baseExt, localExt) {
   const outExt = { ...structuredClone(baseExt), ...structuredClone(localExt) };
-  for (const mk of ["mode", "modes", "com.figma.mode", "org.designtokens.mode"]) {
+  for (const mk of ["mode", "modes", "com.figma.mode", "com.figma.modes", "org.designtokens.mode"]) {
     if (
       baseExt[mk] &&
       typeof baseExt[mk] === "object" &&
@@ -428,11 +428,7 @@ function prepareFileTreeForMerge(json) {
     if (!node || typeof node !== "object" || Array.isArray(node)) return;
     const ownType = getOwnType(node);
     const nextType = ownType ?? inheritedType;
-    const hasLeaf =
-      Object.prototype.hasOwnProperty.call(node, "$value") ||
-      Object.prototype.hasOwnProperty.call(node, "value") ||
-      Object.prototype.hasOwnProperty.call(node, "$ref") ||
-      Boolean(getNodeExtModes(node) && !hasNonMetaObjectChild(node));
+    const hasLeaf = isTokenLeafObject(node);
     if (hasLeaf) {
       if (!ownType && nextType != null) node.$type = nextType;
       return;
@@ -942,7 +938,7 @@ function normalizeHexKey(hex) {
 
 function getTokenExtModes(tok) {
   const ext = tok?.rawExtensions;
-  const raw = ext?.mode ?? ext?.modes ?? ext?.["com.figma.mode"] ?? ext?.["org.designtokens.mode"];
+  const raw = ext?.mode ?? ext?.modes ?? ext?.["com.figma.mode"] ?? ext?.["com.figma.modes"] ?? ext?.["org.designtokens.mode"];
   return raw && typeof raw === "object" && !Array.isArray(raw) ? raw : null;
 }
 
@@ -7869,6 +7865,56 @@ function runSelfTest() {
 
       const lessRes = scanTarget(join(r58ScanDir, "Less.vue")).ciFindings.active;
       assert.equal(lessRes.length, 0, "R58 A2-L: Less @padding variable definition must not trigger off-grid-spacing");
+    }
+
+    // R59 #4 (group with child named 'value' across merge), #5 ($extensions['com.figma.modes']), #7 (partial-var color-mix):
+    {
+      const r59ValGroupDir = join(scratch, "r59-value-child-group");
+      mkdirSync(r59ValGroupDir, { recursive: true });
+      writeFileSync(
+        join(r59ValGroupDir, "base.tokens.json"),
+        JSON.stringify({ color: { $type: "color", metric: { value: { $value: "#ff0000" }, delta: { $value: "#00ff00" } } } })
+      );
+      writeFileSync(
+        join(r59ValGroupDir, "ext.tokens.json"),
+        JSON.stringify({ color: { metric: { gamma: { $value: "#0000ff" } } } })
+      );
+      const r59ValGroupRes = scanTarget(r59ValGroupDir);
+      assert.equal(r59ValGroupRes.dtcg.tokenCount, 3, "R59 #4: all 3 tokens under metric group must be counted");
+      assert.equal(r59ValGroupRes.dtcg.typedCount, 2, "R59 #4: metric group with 'value' child must inherit $type='color' for value and delta across merge");
+      assert.deepEqual(
+        r59ValGroupRes.dtcg.missingTypeIssues.map((i) => i.path),
+        ["color.metric.gamma"],
+        "R59 #4: only untyped gamma from ext.tokens.json may report missing_type",
+      );
+
+      const r59FigmaModesDir = join(scratch, "r59-com-figma-modes");
+      mkdirSync(r59FigmaModesDir, { recursive: true });
+      writeFileSync(
+        join(r59FigmaModesDir, "tokens.tokens.json"),
+        JSON.stringify({
+          color: {
+            $type: "color",
+            surface: { $value: "#ffffff", $extensions: { "com.figma.modes": { dark: "#0f172a" } } },
+            text: { $value: "#111111", $extensions: { "com.figma.modes": { dark: "#1e293b" } } },
+          },
+        })
+      );
+      const r59ModesRes = scanTarget(r59FigmaModesDir);
+      assert.equal(r59ModesRes.dtcgModes.parity.hasModes, true, "R59 #5: $extensions['com.figma.modes'] must enable mode parity");
+      assert.equal(r59ModesRes.dtcgModes.parity.darkCount, 2, "R59 #5: dark mode count must be 2");
+      assert.ok(r59ModesRes.dtcgModes.contrast.wcagFailures > 0, "R59 #5: low-contrast dark mode pair must fail WCAG check");
+
+      const r59MixDir = join(scratch, "r59-partial-var-colormix");
+      mkdirSync(r59MixDir, { recursive: true });
+      writeFileSync(join(r59MixDir, "x.css"), ':root { --a: #1d4ed8; }\n.x { color: color-mix(in srgb, var(--a) 50%, oklch(0.6 0.2 30)); }\n');
+      writeFileSync(join(r59MixDir, "X.tsx"), '<div className="text-[color-mix(in_srgb,var(--a),oklch(0.6_0.2_30))]" />\n');
+      writeFileSync(join(r59MixDir, "Ok.tsx"), '<div className="border-[color-mix(in_srgb,var(--a),transparent)]" />\n');
+      writeFileSync(join(r59MixDir, "ok.css"), ':root { --a: #1d4ed8; }\n.ok { color: color-mix(in srgb, var(--a), transparent); }\n');
+      const r59MixActive = scanTarget(r59MixDir).ciFindings.active.filter((f) => f.tier === "reflex");
+      assert.equal(r59MixActive.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 1, "R59 #7: CSS partial-var color-mix must emit 1 hardcoded-color");
+      assert.equal(r59MixActive.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 1, "R59 #7: TW partial-var color-mix must emit 1 tailwind-arbitrary");
+      assert.equal(r59MixActive.length, 2, "R59 #7: tokenized Ok.tsx/ok.css must stay clean");
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

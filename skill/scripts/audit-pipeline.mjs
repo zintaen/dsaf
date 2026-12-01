@@ -652,12 +652,20 @@ export function runAuditPipeline(opts = {}) {
         throw new Error(`audit-diff failed fatally: ${errDetail}`);
       }
       regressionPassed = diffRes.status === 0;
-      const diffOutput = [diffRes.stdout, diffRes.stderr]
-        .map((s) => String(s || "").trim())
-        .filter(Boolean)
-        .join("\n");
+      const diffStderr = String(diffRes.stderr || "").trim();
+      const diffStdout = String(diffRes.stdout || "").trim();
+      const diffOutput = [diffStdout, diffStderr].filter(Boolean).join("\n");
+      const stderrLines = diffStderr.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const stdoutLines = diffStdout.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      const diffSummary =
+        stderrLines.find((l) => l.startsWith("[audit-diff]")) ||
+        stderrLines[0] ||
+        stdoutLines.find((l) => l.startsWith("[audit-diff]")) ||
+        stdoutLines.find((l) => !/^#+\s/.test(l)) ||
+        "Scorecard regression detected against baseline.";
       regressionDiff = {
         passed: regressionPassed,
+        summary: diffSummary,
         output: diffOutput,
         reportFile: diffOutPath && existsSync(diffOutPath) ? diffOutPath : null,
       };
@@ -756,7 +764,7 @@ export function runAuditPipeline(opts = {}) {
       }
     }
     if (regressionDiff && !regressionPassed) {
-      const regMsg = String(regressionDiff.output || "")
+      const regMsg = String(regressionDiff.summary || "")
         .split(/\r?\n/)
         .map((l) => l.trim())
         .find(Boolean);
@@ -1705,10 +1713,15 @@ function runSelfTest() {
       });
       assert.equal(r43RegPipe.passed, false);
       assert.ok(r43RegPipe.ciGate.floor >= 1, "R43 A3-H11: regression must increment ciGate.floor");
-      assert.ok(r43RegPipe.ciFindings.some((f) => f.ruleId === "dsaf/regression-detected" && f.tier === "floor"));
+      const r43RegFinding = r43RegPipe.ciFindings.find((f) => f.ruleId === "dsaf/regression-detected" && f.tier === "floor");
+      assert.ok(r43RegFinding, "R43 A3-H11: dsaf/regression-detected finding must be emitted");
+      assert.match(r43RegFinding.message, /\[audit-diff\] Blocked:/, "R59 #11: dsaf/regression-detected message must surface [audit-diff] summary");
+      assert.doesNotMatch(r43RegFinding.message, /^#\s*DSAF No-Silent-Regression Diff/, "R59 #11: dsaf/regression-detected message must not be Markdown H1");
       const r43SarifDoc = JSON.parse(readFileSync(r43RegSarif, "utf8"));
       assert.ok(r43SarifDoc.runs[0].results.some((r) => r.ruleId === "dsaf/regression-detected"));
-      assert.match(readFileSync(r43RegHtml, "utf8"), /Regression Diff/);
+      const r43HtmlStr = readFileSync(r43RegHtml, "utf8");
+      assert.match(r43HtmlStr, /Regression Diff/);
+      assert.match(r43HtmlStr, /\[audit-diff\] Blocked:/, "R59 #11: HTML Regression Diff banner must surface [audit-diff] summary");
 
       // Round 44 (R43-A3-M7 external --out SARIF URI, R43-A3-L8 diff operational error, R43-A3-L9 Windows drive paths, R43-A3-L10 stdout flag conflicts):
       const r44ExtOut = join(scratch, "r44-external-out");
