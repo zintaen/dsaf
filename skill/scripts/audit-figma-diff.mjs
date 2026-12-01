@@ -1884,7 +1884,7 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
 }
 
 function extractSplitCssText(cssText) {
-  const cleaned = stripCommentsPreservingLines(cssText);
+  const cleaned = stripCommentsPreservingLines(cssText, { allowJsx: false });
   const rootOut = [];
   const scopedOut = [];
   const darkRootOut = [];

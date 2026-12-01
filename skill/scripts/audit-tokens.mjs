@@ -23,6 +23,7 @@ import {
   blankCssCustomPropDeclsPreservingLines,
   blankStyledTemplateCustomPropsPreservingLines,
   CI_REPORT_VERSION,
+  cleanStyleBlockTextPreservingLines,
   computeJsOuterStringSpans,
   computeMarkupJsOuterStringSpans,
   extractImportantStyleSurfacePreservingLines,
@@ -114,6 +115,17 @@ function hasNonMetaObjectChild(node) {
   );
 }
 
+function isW3cDimensionObj(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+  if (typeof obj.unit !== "string" || !obj.unit.trim()) return false;
+  const numOk =
+    (typeof obj.value === "number" && Number.isFinite(obj.value)) ||
+    (typeof obj.value === "string" && /^-?(?:\d+(?:\.\d+)?|\.\d+)$/.test(obj.value.trim()));
+  if (!numOk) return false;
+  const allowedKeys = new Set(["value", "unit", "type", "description", "extensions"]);
+  return Object.keys(obj).every((k) => k.startsWith("$") || allowedKeys.has(k));
+}
+
 function hasNestedTokenDescendant(obj) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
   for (const [k, v] of Object.entries(obj)) {
@@ -121,7 +133,7 @@ function hasNestedTokenDescendant(obj) {
     if (v && typeof v === "object" && !Array.isArray(v)) {
       if (
         Object.prototype.hasOwnProperty.call(v, "$value") ||
-        Object.prototype.hasOwnProperty.call(v, "value") ||
+        (Object.prototype.hasOwnProperty.call(v, "value") && !isW3cDimensionObj(v)) ||
         (Boolean(getNodeExtModes(v)) && !hasNonMetaObjectChild(v)) ||
         hasNestedTokenDescendant(v)
       ) {
@@ -511,7 +523,7 @@ function flattenTokensFromExpanded(expandedSource, extendsIssues = []) {
         typeof v === "object" &&
         !Array.isArray(v) &&
         (Object.prototype.hasOwnProperty.call(v, "$value") ||
-          Object.prototype.hasOwnProperty.call(v, "value") ||
+          (Object.prototype.hasOwnProperty.call(v, "value") && !isW3cDimensionObj(v)) ||
           hasNestedTokenDescendant(v))
     );
     const hasLegacyLeafVal =
@@ -520,6 +532,7 @@ function flattenTokensFromExpanded(expandedSource, extendsIssues = []) {
       (rawLegacyVal === null ||
         typeof rawLegacyVal !== "object" ||
         Array.isArray(rawLegacyVal) ||
+        isW3cDimensionObj(rawLegacyVal) ||
         (!Object.prototype.hasOwnProperty.call(rawLegacyVal, "$value") &&
           !Object.prototype.hasOwnProperty.call(rawLegacyVal, "value") &&
           !hasNestedTokenDescendant(rawLegacyVal)));
@@ -2735,7 +2748,7 @@ function maskNonColorHashContextsPreservingLines(src, isStyle, styleRanges = [],
 
 function extractAtThemeVars(cssText) {
   const vars = new Set();
-  const cleaned = stripCommentsPreservingLines(cssText);
+  const cleaned = stripCommentsPreservingLines(cssText, { allowJsx: false });
   const re = /@theme(?:\s+(?:inline|static|reference|default))*\s*\{/gi;
   let match;
   while ((match = re.exec(cleaned)) !== null) {
@@ -4301,9 +4314,10 @@ export function scanTarget(targetPath, options = {}) {
           mustacheExprs: /\.vue$/i.test(lowerCf),
           isAstro: /\.astro$/i.test(lowerCf),
         };
-    const commentFreeRaw = stripCommentsPreservingLines(raw, markupOpts || {});
+    const commentFreeRaw = stripCommentsPreservingLines(raw, isStyle ? { filePath: rel, allowJsx: false } : markupOpts || {});
 
     const rawStyleRanges = [];
+    const rawJsxStyleStarts = new Set();
     let rawCssInJsRanges = [];
     let rawMarkupCtx = null;
     if (isStyle) {
@@ -4347,7 +4361,9 @@ export function scanTarget(targetPath, options = {}) {
       }
       for (const blk of extractRealStyleBlocks(commentFreeRaw, rawMarkupCtx, markupOpts)) {
         rawStyleRanges.push([blk.bodyStart, blk.bodyEnd]);
-        const maskedStyleInner = extractStyleQueryVarsAndMaskPreludes(maskCssQuotedStringsPreservingLines(blk.text), usedVars);
+        if (blk.isJsxStyle) rawJsxStyleStarts.add(blk.bodyStart);
+        const cleanBlkTxt = cleanStyleBlockTextPreservingLines(blk.text, blk.isJsxStyle);
+        const maskedStyleInner = extractStyleQueryVarsAndMaskPreludes(maskCssQuotedStringsPreservingLines(cleanBlkTxt), usedVars);
         for (const m of maskedStyleInner.matchAll(/(?<![a-zA-Z0-9_.&-])--([a-zA-Z0-9_-]+)\s*:(?!:)/g)) {
           const name = `--${m[1]}`;
           if (!isFrameworkInternalVar(name)) {
@@ -4401,7 +4417,8 @@ export function scanTarget(targetPath, options = {}) {
       });
       const usageChars = maskedUsage.split("");
       for (const [s0, e0] of rawStyleRanges) {
-        const rep = maskCssQuotedStringsPreservingLines(commentFreeRaw.slice(s0, e0));
+        const cleanStyleSeg = cleanStyleBlockTextPreservingLines(commentFreeRaw.slice(s0, e0), rawJsxStyleStarts.has(s0));
+        const rep = maskCssQuotedStringsPreservingLines(cleanStyleSeg);
         for (let k = 0; k < rep.length && s0 + k < e0; k++) usageChars[s0 + k] = rep[k];
       }
       for (const r of rawCssInJsRanges) {
@@ -4443,7 +4460,7 @@ export function scanTarget(targetPath, options = {}) {
       const surfChars = linePreservingSurface.split("");
       const styleMarkupCtx = scanMarkupContexts(linePreservingSurface, markupOpts);
       for (const blk of extractRealStyleBlocks(linePreservingSurface, styleMarkupCtx, markupOpts)) {
-        const inner = blk.text;
+        const inner = cleanStyleBlockTextPreservingLines(blk.text, blk.isJsxStyle);
         embeddedStyleRanges.push({ start: blk.bodyStart, end: blk.bodyEnd });
         for (const tv of extractAtThemeVars(inner)) themeVars.add(tv);
         const strippedInner = stripTokenBlocksPreservingLines(inner);
@@ -7915,6 +7932,90 @@ function runSelfTest() {
       assert.equal(r59MixActive.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 1, "R59 #7: CSS partial-var color-mix must emit 1 hardcoded-color");
       assert.equal(r59MixActive.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 1, "R59 #7: TW partial-var color-mix must emit 1 tailwind-arbitrary");
       assert.equal(r59MixActive.length, 2, "R59 #7: tokenized Ok.tsx/ok.css must stay clean");
+    }
+
+    // R60 #3 (<style jsx>), #4 (legacy value: { value, unit }), #9 (.css --icon-hint: <svg>), #10 (var-alpha color fns):
+    {
+      const r60DimDir = join(scratch, "r60-dim-obj");
+      mkdirSync(r60DimDir, { recursive: true });
+      writeFileSync(
+        join(r60DimDir, "sd.tokens.json"),
+        JSON.stringify({
+          spacing: {
+            sm: { type: "dimension", value: "8px" },
+            md: { type: "dimension", value: { value: 16, unit: "px" } },
+          },
+          comp: { pad: { type: "dimension", value: "{spacing.md}" } },
+        })
+      );
+      const r60DimRes = scanTarget(r60DimDir);
+      assert.equal(r60DimRes.dtcg.tokenCount, 3, "R60 #4: dimension { value, unit } leaf and alias must total 3 tokens");
+      assert.equal(r60DimRes.dtcg.blockingIssues.length, 0, "R60 #4: {spacing.md} alias to { value, unit } leaf must resolve");
+      assert.equal(r60DimRes.ciFindings.counts.floor, 0, "R60 #4: zero dsaf/dtcg-unresolved-ref Floor findings expected");
+
+      const r60JsxStyleDir = join(scratch, "r60-style-jsx");
+      mkdirSync(r60JsxStyleDir, { recursive: true });
+      writeFileSync(
+        join(r60JsxStyleDir, "Hero.tsx"),
+        [
+          "export function Hero() {",
+          "  return (",
+          "    <div>",
+          "      <style jsx>{`",
+          "        /* .dead { transition: all 200ms; outline: none; color: red !important; } */",
+          "        /* dsaf-ignore dsaf/important-override -- intentional styled-jsx override */",
+          "        .btn { color: var(--brand) !important; }",
+          "      `}</style>",
+          "    </div>",
+          "  );",
+          "}",
+        ].join("\n") + "\n"
+      );
+      const r60JsxRes = scanTarget(r60JsxStyleDir);
+      assert.equal(r60JsxRes.ciFindings.active.length, 0, "R60 #3: <style jsx> comment must be stripped and dsaf-ignore waiver honored");
+      assert.equal(r60JsxRes.ciFindings.counts.waived, 1, "R60 #3: 1 waived important-override inside <style jsx>");
+
+      const r60CssSvgDir = join(scratch, "r60-css-svg-allowjsx");
+      mkdirSync(r60CssSvgDir, { recursive: true });
+      writeFileSync(
+        join(r60CssSvgDir, "app.css"),
+        [
+          ":root { --icon-hint: <svg>; }",
+          "/* .bad { transition: all 200ms; color: #ff00aa; } */",
+          "/* dsaf-ignore dsaf/important-override -- intentional modal override */",
+          ".btn { content: var(--icon-hint); color: var(--fg) !important; }",
+        ].join("\n") + "\n"
+      );
+      const r60CssSvgRes = scanTarget(r60CssSvgDir);
+      assert.equal(r60CssSvgRes.ciFindings.active.length, 0, "R60 #9: --icon-hint: <svg>; in CSS must not trap comments or drop waiver");
+      assert.equal(r60CssSvgRes.ciFindings.counts.waived, 1);
+
+      const r60AlphaDir = join(scratch, "r60-var-alpha-colors");
+      mkdirSync(r60AlphaDir, { recursive: true });
+      writeFileSync(
+        join(r60AlphaDir, "bad.css"),
+        [
+          ".a { color: rgba(255, 0, 170, var(--alpha)); }",
+          ".b { color: oklch(0.6 0.2 30 / var(--alpha)); }",
+          ".c { color: rgb(from #ff00aa r g b / var(--alpha)); }",
+          ".d { color: hsl(var(--primary) / 0.5); border-color: oklch(from var(--brand) l c h / 0.5); }",
+        ].join("\n") + "\n"
+      );
+      writeFileSync(
+        join(r60AlphaDir, "Bad.tsx"),
+        '<div className="bg-[rgba(255,0,170,var(--alpha))] bg-[oklch(0.6_0.2_30/var(--alpha))] bg-[rgb(from_#ff00aa_r_g_b/var(--alpha))] text-[hsl(var(--primary)/0.5)]" />\n'
+      );
+      const r60AlphaActive = scanTarget(r60AlphaDir).ciFindings.active.filter((f) => f.tier === "reflex");
+      assert.ok(
+        r60AlphaActive.some((f) => f.file === "bad.css" && f.line === 1 && f.ruleId === "dsaf/hardcoded-color") &&
+          r60AlphaActive.some((f) => f.file === "bad.css" && f.line === 2 && f.ruleId === "dsaf/hardcoded-color") &&
+          r60AlphaActive.some((f) => f.file === "bad.css" && f.line === 3 && f.ruleId === "dsaf/hardcoded-color") &&
+          !r60AlphaActive.some((f) => f.file === "bad.css" && f.line === 4),
+        "R60 #10: CSS rgba/oklch/rgb-from-hex with only var(--alpha) must trigger hardcoded-color while tokenized line 4 stays clean",
+      );
+      const r60TwAlpha = r60AlphaActive.filter((f) => f.file === "Bad.tsx");
+      assert.equal(r60TwAlpha.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 3, "R60 #10: TW rgba/oklch/rgb-from-hex var-alpha must emit 3 tailwind-arbitrary");
+      assert.equal(r60TwAlpha.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 0);
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

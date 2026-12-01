@@ -569,7 +569,7 @@ export function analyzeDirectory(inputDir) {
     if (seenStyles.size > 25) break;
     const txt = safeReadText(join(root, sf), 180_000);
     if (!txt) continue;
-    const cleanTxt = stripCommentsPreservingLines(txt);
+    const cleanTxt = stripCommentsPreservingLines(txt, { filePath: sf, allowJsx: false });
     const strippedTxt = cleanTxt.replace(/"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'/g, '""');
     if (/(?:^|[;}\s])@theme(?:\s+(?:inline|static|reference|default))*\s*\{/i.test(strippedTxt)) hasTailwindTheme = true;
     const varDefs = strippedTxt.match(/(?<![a-zA-Z0-9_.&-])--[a-zA-Z0-9_-]+\s*:(?!:)/g);
@@ -1438,6 +1438,18 @@ function runSelfTest() {
       const r59NestedRes = analyzeDirectory(r59NestedWs);
       assert.equal(r59NestedRes.counts.packages, 3, "R59 #10: nested workspace brace glob must expand all matching branches");
       assert.ok(r59NestedRes.stack.frameworks.includes("react") && r59NestedRes.stack.frameworks.includes("vue"));
+    }
+
+    // R60 #9: stylesheet files with <svg> in custom property value keep allowJsx disabled
+    {
+      const r60CssSvgDir = join(scratch, "r60-css-svg-hint");
+      mkdirSync(join(r60CssSvgDir, "src"), { recursive: true });
+      writeFileSync(join(r60CssSvgDir, "package.json"), JSON.stringify({ name: "app", dependencies: { react: "^19.0.0" }, scripts: { dev: "vite" } }));
+      writeFileSync(join(r60CssSvgDir, "src/App.tsx"), "export const App = () => null;\n");
+      writeFileSync(join(r60CssSvgDir, "src/app.css"), ":root { --icon-hint: <svg>; }\n/* @theme { --color-brand: #1d4ed8; } */\n");
+      const r60Res = analyzeDirectory(r60CssSvgDir);
+      assert.equal(r60Res.stack.hasTailwindTheme, false, "R60 #9: commented @theme after --icon-hint: <svg> must not trigger hasTailwindTheme");
+      assert.equal(r60Res.counts.cssCustomPropDefsSampled, 1, "R60 #9: --icon-hint alone counts as 1 sampled CSS var");
     }
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");

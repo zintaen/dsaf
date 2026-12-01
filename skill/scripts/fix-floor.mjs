@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { exitAfterStdoutFlush, extractRealStyleBlocks, isDirectCliEntry, maskRangePreservingLines, offsetToLine, splitTopLevelCommas, stripCommentsPreservingLines } from "./ci-report.mjs";
+import { cleanStyleBlockTextPreservingLines, exitAfterStdoutFlush, extractRealStyleBlocks, isDirectCliEntry, maskRangePreservingLines, offsetToLine, splitTopLevelCommas, stripCommentsPreservingLines } from "./ci-report.mjs";
 import {
   analyzeTailwindOutline,
   checkTarget,
@@ -689,12 +689,13 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   const markupOpts = isStyle
     ? null
     : {
+        filePath: absFile,
         isMarkupSfc: /\.(?:html?|vue|svelte|astro)$/i.test(absFile),
         braceExprs: !/\.(?:html?|vue)$/i.test(absFile),
         mustacheExprs: /\.vue$/i.test(absFile),
         isAstro: /\.astro$/i.test(absFile),
       };
-  const cleanComments = maskCommentPositions(raw, markupOpts || {});
+  const cleanComments = maskCommentPositions(raw, isStyle ? { filePath: absFile, allowJsx: false } : markupOpts || {});
 
   const wantedFindings = activeFindings.filter((f) => ALLOWED_FIXED_RULES.has(f.ruleId) && (!ruleFilter || ruleFilter.has(f.ruleId)));
   if (wantedFindings.length === 0) {
@@ -711,7 +712,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     cssSlices.push({ text: cleanComments, baseOffset: 0, isScoped: false });
   } else {
     for (const blk of extractRealStyleBlocks(cleanComments, null, markupOpts)) {
-      cssSlices.push({ text: blk.text, baseOffset: blk.bodyStart, isScoped: Boolean(blk.isScoped) });
+      cssSlices.push({ text: cleanStyleBlockTextPreservingLines(blk.text, blk.isJsxStyle), baseOffset: blk.bodyStart, isScoped: Boolean(blk.isScoped) });
       styleRanges.push([blk.openStart, blk.closeEnd]);
     }
   }
@@ -2838,6 +2839,33 @@ function runSelfTest() {
     assert.equal(r57Res.afterFloor, 0, "R57 A2-H2: both TSX and CSS must remediate to 0 Floor");
     assert.match(readFileSync(r57Tsx, "utf8"), /focus-visible:\*:ring-2 focus-visible:\*:ring-offset-2/);
     assert.match(readFileSync(r57Css, "utf8"), /focus-visible:\*:ring-2 focus-visible:\*:ring-offset-2/);
+
+    // R60 parity (#9 CSS --icon-hint: <svg> & #3 <style jsx> comment safety):
+    const r60Dir = join(scratch, "r60-css-jsx");
+    mkdirSync(r60Dir, { recursive: true });
+    const r60Css = join(r60Dir, "r60.css");
+    const r60Tsx = join(r60Dir, "R60Hero.tsx");
+    writeFileSync(
+      r60Css,
+      ":root { --icon-hint: <svg>; }\n/* .dead { transition: all 200ms; } */\n.btn { transition: all 200ms; }\n"
+    );
+    const r60CssRes = applyFloorFixes(r60Css, { dryRun: false });
+    assert.equal(r60CssRes.beforeFloor, 1, "R60 #9: CSS --icon-hint: <svg> must not disable comment stripping before transition fix");
+    assert.equal(r60CssRes.afterFloor, 0, "R60 #9: CSS transition: all must remediate cleanly to 0 Floor");
+    const r60CssAfter = readFileSync(r60Css, "utf8");
+    assert.match(r60CssAfter, /\/\* \.dead \{ transition: all 200ms; \} \*\//, "R60 #9: CSS comment must stay untouched");
+    assert.match(r60CssAfter, /\.btn \{ transition: color 200ms,/, "R60 #9: live .btn transition: all must be patched");
+
+    writeFileSync(
+      r60Tsx,
+      "export const H = () => <style jsx>{`\n/* .dead { transition: all 200ms; } */\n.btn { transition: all 200ms; }\n`}</style>;\n"
+    );
+    const r60TsxRes = applyFloorFixes(r60Tsx, { dryRun: false });
+    assert.equal(r60TsxRes.beforeFloor, 1, "R60 #3: <style jsx> commented transition must be skipped");
+    assert.equal(r60TsxRes.afterFloor, 0, "R60 #3: <style jsx> live .btn transition: all must remediate to 0 Floor");
+    const r60TsxAfter = readFileSync(r60Tsx, "utf8");
+    assert.match(r60TsxAfter, /\/\* \.dead \{ transition: all 200ms; \} \*\//, "R60 #3: <style jsx> comment must stay untouched");
+    assert.match(r60TsxAfter, /\.btn \{ transition: color 200ms,/, "R60 #3: <style jsx> live .btn transition: all must be patched");
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");
     return 0;

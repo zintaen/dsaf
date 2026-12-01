@@ -1266,6 +1266,10 @@ function isNonJsxTypeScriptPath(filePath) {
   return /\.(?:[cm]?ts)$/i.test(String(filePath || "").trim());
 }
 
+function isNonJsxPath(filePath) {
+  return /\.(?:[cm]?ts|css|scss|sass|less)$/i.test(String(filePath || "").trim());
+}
+
 function findBalancedOpenBack(str, closeIdx, openCh, closeCh, minStart = 0) {
   let d = 1;
   let k = closeIdx - 1;
@@ -1310,11 +1314,13 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
     );
   }
   if (isJsOpPfx || isGenericTpl) return true;
-  if (/\][ \t]*$/.test(lPfx)) {
+  if (/[\])][ \t]*$/.test(lPfx)) {
     const trailLen = lPfx.length - lPfx.trimEnd().length;
     const bEnd = effCtx.length - 1 - trailLen;
-    const openIdx = findBalancedOpenBack(effCtx, bEnd, "[", "]");
-    if (openIdx !== -1) {
+    const closeCh = effCtx[bEnd];
+    const openCh = closeCh === "]" ? "[" : "(";
+    const openIdx = findBalancedOpenBack(effCtx, bEnd, openCh, closeCh);
+    if (openIdx !== -1 && (closeCh !== ")" || !isCtrlParenBefore(effCtx.slice(0, openIdx), true))) {
       let preOpen = openIdx - 1;
       while (preOpen >= 0 && /\s/.test(effCtx[preOpen])) preOpen--;
       if (preOpen >= 0 && /[\w$)\]>]/.test(effCtx[preOpen])) {
@@ -1349,8 +1355,10 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
           }
         }
         const beforeChain = effCtx.slice(0, cp + 1).trimEnd();
-        return /(?:[=([,{:?+&|!~;<]|=>|\b(?:return|throw|case|yield|await|of|in|typeof|void|delete|default|else|do))$/.test(
-          beforeChain
+        return (
+          /(?:[=([,{:?+&|!~;<]|=>|\b(?:return|throw|case|yield|await|of|in|typeof|void|delete|default|else|do))$/.test(
+            beforeChain
+          ) || beforeChain === ""
         );
       }
     }
@@ -1377,7 +1385,7 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
   const braceExprs = options?.braceExprs !== undefined ? Boolean(options.braceExprs) : !isMarkupSfc;
   const mustacheExprs = Boolean(options?.mustacheExprs);
   const allowJsx =
-    options?.allowJsx !== undefined ? Boolean(options.allowJsx) : !isMarkupSfc && !isNonJsxTypeScriptPath(options?.filePath);
+    options?.allowJsx !== undefined ? Boolean(options.allowJsx) : !isMarkupSfc && !isNonJsxPath(options?.filePath);
   const ctxStack = [];
   let quote = null;
   let lastSig = "";
@@ -3103,23 +3111,24 @@ export function findHardcodedColorFunctions(src) {
   return out;
 }
 
-function stripBalancedCssVarCalls(str) {
+function replaceBalancedCssVarCalls(str) {
   const s = String(str || "");
-  const out = s.split("");
+  let out = "";
+  let pos = 0;
   const re = /\bvar\s*\(\s*--/gi;
   let m;
   while ((m = re.exec(s)) !== null) {
+    if (m.index < pos) continue;
     if (m.index > 0 && /[a-zA-Z0-9_-]/.test(s[m.index - 1])) continue;
     const openIdx = s.indexOf("(", m.index);
     const closeIdx = findBalancedDelimEndSimple(s, openIdx, "(", ")");
     if (closeIdx !== -1) {
-      for (let k = m.index; k <= closeIdx; k++) {
-        if (out[k] !== "\n") out[k] = " ";
-      }
-      re.lastIndex = closeIdx + 1;
+      out += s.slice(pos, m.index) + "var(--_)";
+      pos = closeIdx + 1;
+      re.lastIndex = pos;
     }
   }
-  return out.join("");
+  return out + s.slice(pos);
 }
 
 function splitTopLevelCssCommaArgs(inner) {
@@ -3147,6 +3156,53 @@ function splitTopLevelCssCommaArgs(inner) {
   return parts;
 }
 
+function splitFirstTopLevelSlash(inner) {
+  const s = String(inner || "");
+  let depth = 0;
+  let q = null;
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (q) {
+      if (c === "\\" && i + 1 < s.length) i++;
+      else if (c === q) q = null;
+      continue;
+    }
+    if (c === '"' || c === "'") { q = c; continue; }
+    if (c === "(") depth++;
+    else if (c === ")" && depth > 0) depth--;
+    else if (c === "/" && depth === 0) return [s.slice(0, i), s.slice(i + 1)];
+  }
+  return null;
+}
+
+function isSingleColorFnTokenized(fnName, inner) {
+  const normInner = replaceBalancedCssVarCalls(inner).trim();
+  if (!/\bvar\(\s*--/i.test(normInner)) return false;
+  if (/^from\s+/i.test(normInner)) {
+    const rest = normInner.replace(/^from\s+/i, "").trimStart();
+    if (/^var\(\s*--/i.test(rest) || /^currentcolor(?=$|[\s/])/i.test(rest)) return true;
+    const fm = /^([a-z-]+)\(/i.exec(rest);
+    if (fm) {
+      const closeIdx = findBalancedDelimEndSimple(rest, fm[0].length - 1, "(", ")");
+      if (closeIdx !== -1) return isTokenizedColorFn(rest.slice(0, closeIdx + 1));
+    }
+    return false;
+  }
+  const slashParts = splitFirstTopLevelSlash(normInner);
+  if (slashParts) {
+    let basePart = slashParts[0];
+    if (fnName === "color") {
+      basePart = basePart.replace(/^\s*(?:srgb|srgb-linear|display-p3(?:-linear)?|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?|--[a-z0-9_-]+)\s+/i, "");
+    }
+    return /\bvar\(\s*--/i.test(basePart);
+  }
+  const commaArgs = splitTopLevelCssCommaArgs(normInner);
+  if (commaArgs.length === 4 || commaArgs.length === 2) {
+    return /\bvar\(\s*--/i.test(commaArgs.slice(0, -1).join(","));
+  }
+  return /\bvar\(\s*--/i.test(normInner);
+}
+
 export function isTokenizedColorFn(fnText) {
   const s = String(fnText || "");
   if (!/\bvar\(\s*--/i.test(s)) return false;
@@ -3162,25 +3218,36 @@ export function isTokenizedColorFn(fnText) {
     const fnName = m[1].toLowerCase();
     const branches = fnName === "color-mix" ? args.slice(1) : args;
     for (const branch of branches) {
-      const stripped = stripBalancedCssVarCalls(branch);
-      if (/(?:^|[\s,:(/])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/.test(stripped)) {
+      const replaced = replaceBalancedCssVarCalls(branch);
+      if (/(?:^|[\s,:(/])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/.test(replaced)) {
         return false;
       }
-      if (findHardcodedColorFunctions(stripped).some((sub) => !isTokenizedColorFn(sub.text))) {
+      if (findHardcodedColorFunctions(replaced).some((sub) => !isTokenizedColorFn(sub.text))) {
         return false;
       }
       const subLdRe = /\blight-dark\s*\(/gi;
       let ldm;
-      while ((ldm = subLdRe.exec(stripped)) !== null) {
-        if (ldm.index > 0 && /[a-zA-Z0-9_-]/.test(stripped[ldm.index - 1])) continue;
-        const ldOpen = stripped.indexOf("(", ldm.index);
-        const ldClose = findBalancedDelimEndSimple(stripped, ldOpen, "(", ")");
-        if (ldClose !== -1 && !isTokenizedColorFn(stripped.slice(ldm.index, ldClose + 1))) {
+      while ((ldm = subLdRe.exec(replaced)) !== null) {
+        if (ldm.index > 0 && /[a-zA-Z0-9_-]/.test(replaced[ldm.index - 1])) continue;
+        const ldOpen = replaced.indexOf("(", ldm.index);
+        const ldClose = findBalancedDelimEndSimple(replaced, ldOpen, "(", ")");
+        if (ldClose !== -1 && !isTokenizedColorFn(replaced.slice(ldm.index, ldClose + 1))) {
           return false;
         }
       }
     }
     re.lastIndex = closeIdx + 1;
+  }
+  for (const fn of findHardcodedColorFunctions(s)) {
+    const fm = /^([a-z-]+)\s*\(/i.exec(fn.text);
+    if (!fm) continue;
+    const fnName = fm[1].toLowerCase();
+    if (fnName === "color-mix" || fnName === "light-dark") continue;
+    const openIdx = fn.text.indexOf("(");
+    const closeIdx = findBalancedDelimEndSimple(fn.text, openIdx, "(", ")");
+    if (closeIdx !== -1 && !isSingleColorFnTokenized(fnName, fn.text.slice(openIdx + 1, closeIdx))) {
+      return false;
+    }
   }
   return true;
 }
@@ -3884,18 +3951,175 @@ export function extractRealStyleBlocks(src, markupCtx = null, scanOptions = {}) 
     const isScoped = /\bscoped\b/i.test(openTagRaw);
     const closeInfo = findStyleCloseRaw(s, tag.end, isScss);
     if (!closeInfo) continue;
+    const text = s.slice(tag.end, closeInfo.closeStart);
+    const isJsxStyle = !scanOptions?.isMarkupSfc && /^\s*\{/.test(text);
     blocks.push({
       openStart: tag.start,
       openEnd: tag.end,
       bodyStart: tag.end,
       bodyEnd: closeInfo.closeStart,
       closeEnd: closeInfo.closeEnd,
-      text: s.slice(tag.end, closeInfo.closeStart),
+      text,
       isScss,
       isScoped,
+      isJsxStyle,
     });
   }
   return blocks;
+}
+
+function walkStyleJsxJsRange(str, rangeStart, rangeEnd, onTemplate, onString) {
+  let i = rangeStart;
+  let lastSig = "{";
+  const parenStack = [];
+  while (i < rangeEnd) {
+    const ch = str[i];
+    if (ch === "/" && str[i + 1] === "/") {
+      const nl = str.indexOf("\n", i + 2);
+      i = nl === -1 || nl >= rangeEnd ? rangeEnd : nl + 1;
+      continue;
+    }
+    if (ch === "/" && str[i + 1] === "*") {
+      const ce = str.indexOf("*/", i + 2);
+      i = ce === -1 || ce + 2 > rangeEnd ? rangeEnd : ce + 2;
+      continue;
+    }
+    const reEnd = skipJsRegexInExpr(str, i, lastSig, rangeStart);
+    if (reEnd !== -1 && reEnd <= rangeEnd) {
+      lastSig = "/";
+      i = reEnd;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const innerStart = i + 1;
+      let k = innerStart;
+      while (k < rangeEnd) {
+        if (str[k] === "\\" && k + 1 < rangeEnd) { k += 2; continue; }
+        if (str[k] === ch || str[k] === "\n") break;
+        k++;
+      }
+      const closeIdx = k < rangeEnd && str[k] === ch ? k + 1 : k;
+      const beforeComp = /(?:===?|!==?)\s*$/.test(str.slice(Math.max(rangeStart, i - 8), i));
+      const afterComp = /^\s*(?:===?|!==?)/.test(str.slice(closeIdx, Math.min(rangeEnd, closeIdx + 8)));
+      if (!beforeComp && !afterComp && k > innerStart) {
+        onString(innerStart, k);
+      }
+      lastSig = ch;
+      i = closeIdx;
+      continue;
+    }
+    if (ch === "`") {
+      const btStart = i;
+      const chunks = [];
+      let segStart = btStart + 1;
+      let k = segStart;
+      let cssQ = null;
+      while (k < rangeEnd) {
+        const tc = str[k];
+        if (cssQ) {
+          if (tc === "\\") {
+            const esc = advanceTemplateEscapeInsideQuote(str, k, rangeEnd, cssQ);
+            k = esc.nextIdx;
+            continue;
+          }
+          if (tc === "$" && str[k + 1] === "{") {
+            const endE = findBalancedDelimEndSimple(str, k + 1, "{", "}");
+            if (endE !== -1 && endE < rangeEnd) {
+              if (k > segStart) chunks.push([segStart, k]);
+              walkStyleJsxJsRange(str, k + 2, endE, onTemplate, onString);
+              k = endE + 1;
+              segStart = k;
+              continue;
+            }
+          }
+          if (tc === cssQ || tc === "\n") cssQ = null;
+          k++;
+          continue;
+        }
+        if (tc === "\\") {
+          k = advanceTemplateEscapeOutsideQuote(str, k, rangeEnd);
+          continue;
+        }
+        if (tc === "$" && str[k + 1] === "{") {
+          const endE = findBalancedDelimEndSimple(str, k + 1, "{", "}");
+          if (endE !== -1 && endE < rangeEnd) {
+            if (k > segStart) chunks.push([segStart, k]);
+            walkStyleJsxJsRange(str, k + 2, endE, onTemplate, onString);
+            k = endE + 1;
+            segStart = k;
+            continue;
+          }
+        }
+        if (tc === "`") {
+          if (k > segStart) chunks.push([segStart, k]);
+          onTemplate(btStart, k + 1, chunks);
+          k++;
+          break;
+        }
+        if (tc === '"' || tc === "'") cssQ = tc;
+        k++;
+      }
+      lastSig = "`";
+      i = k;
+      continue;
+    }
+    if (ch === "(") {
+      parenStack.push(isCtrlParenBefore(str.slice(Math.max(rangeStart, i - 32), i)));
+      lastSig = "(";
+    } else if (ch === ")") {
+      lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+    } else if (!/\s/.test(ch)) {
+      lastSig = ch === ">" && i > rangeStart && str[i - 1] === "=" ? "=>" : ch;
+    }
+    i++;
+  }
+}
+
+export function findStyleJsxTemplateRanges(src, markupCtx = null, scanOptions = {}) {
+  const s = String(src || "");
+  const out = [];
+  for (const blk of extractRealStyleBlocks(s, markupCtx, scanOptions)) {
+    if (!blk.isJsxStyle) continue;
+    walkStyleJsxJsRange(
+      s,
+      blk.bodyStart,
+      blk.bodyEnd,
+      (btStart, btEnd) => {
+        out.push({ start: btStart, end: btEnd, contentStart: btStart + 1, contentEnd: btEnd - 1 });
+      },
+      () => {}
+    );
+  }
+  return out;
+}
+
+export function cleanStyleBlockTextPreservingLines(blkText, isJsxStyle = false) {
+  const s = String(blkText || "");
+  if (!isJsxStyle) return s;
+  const out = s.split("").map((c) => (c === "\n" ? "\n" : " "));
+  walkStyleJsxJsRange(
+    s,
+    0,
+    s.length,
+    (btStart, btEnd, chunks) => {
+      const innerStripped = stripCssCommentsInTemplatePreservingLines(s.slice(btStart + 1, btEnd - 1));
+      const baseOff = btStart + 1;
+      for (const [cs, ce] of chunks) {
+        for (let k = cs; k < ce; k++) {
+          const ch = innerStripped[k - baseOff];
+          if (ch !== undefined && out[k] !== "\n") out[k] = ch;
+        }
+      }
+    },
+    (strStart, strEnd) => {
+      const innerStripped = stripCssCommentsInTemplatePreservingLines(s.slice(strStart, strEnd));
+      for (let k = strStart; k < strEnd; k++) {
+        const ch = innerStripped[k - strStart];
+        if (ch !== undefined && out[k] !== "\n") out[k] = ch;
+      }
+    }
+  );
+  return out.join("");
 }
 
 export function extractImportantStyleSurfacePreservingLines(surface, isStyle, options = {}) {
@@ -3929,7 +4153,14 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
     );
 
   for (const blk of extractRealStyleBlocks(sForCtx, ctx, options)) {
-    copyCssSpanMasked(blk.bodyStart, blk.bodyEnd);
+    if (blk.isJsxStyle) {
+      const cleaned = maskCssQuotedStringsInTemplatePreservingLines(cleanStyleBlockTextPreservingLines(blk.text, true));
+      for (let k = 0; k < cleaned.length && blk.bodyStart + k < blk.bodyEnd; k++) {
+        chars[blk.bodyStart + k] = cleaned[k];
+      }
+    } else {
+      copyCssSpanMasked(blk.bodyStart, blk.bodyEnd);
+    }
   }
   const copyDirectiveImportant = (m) => {
     const impMod = m.groups?.imp;
@@ -4963,7 +5194,7 @@ export function scanMarkupContexts(src, options = {}) {
   const braceExprs = options.braceExprs !== undefined ? Boolean(options.braceExprs) : !isMarkupSfc;
   const mustacheExprs = Boolean(options.mustacheExprs);
   const allowJsxDefault =
-    options.allowJsx !== undefined ? Boolean(options.allowJsx) : !isMarkupSfc && !isNonJsxTypeScriptPath(options.filePath);
+    options.allowJsx !== undefined ? Boolean(options.allowJsx) : !isMarkupSfc && !isNonJsxPath(options.filePath);
   const openTags = [];
   const proseSpans = [];
   const jsStringSpans = [];
@@ -5383,7 +5614,7 @@ export function maskProseAndDocStringsPreservingLines(src, options = {}) {
  * (`color: ... !important`, `padding: 13px`) visible outside `@theme`/`@property`.
  */
 export function stripTokenBlocksPreservingLines(cssText) {
-  const cleaned = stripCommentsPreservingLines(cssText);
+  const cleaned = stripCommentsPreservingLines(cssText, { allowJsx: false });
   const out = [];
   let idx = 0;
   const skipStack = [];
@@ -5567,6 +5798,8 @@ export function parseInlineIgnores(raw, options = {}) {
     ? { isMarkupSfc: true, braceExprs: false, mustacheExprs: true, filePath: filePathStr }
     : /\.(?:svelte|astro)$/i.test(lowerFp)
     ? { isMarkupSfc: true, braceExprs: true, filePath: filePathStr }
+    : isCssOnlyFile
+    ? { allowJsx: false, filePath: filePathStr }
     : {
         ...(options?.isMarkupSfc !== undefined ? { isMarkupSfc: Boolean(options.isMarkupSfc) } : {}),
         ...(options?.braceExprs !== undefined ? { braceExprs: Boolean(options.braceExprs) } : {}),
@@ -5578,7 +5811,9 @@ export function parseInlineIgnores(raw, options = {}) {
   const allTokens = [...(tokens || [])];
   const seenStarts = new Set(allTokens.map((t) => t.start));
   const cleanChars = cleaned.split("");
-  const tplRanges = isCssOnlyFile ? [] : findCssInJsTemplateRanges(cleaned, null, sfcScanOpts);
+  const tplRanges = isCssOnlyFile
+    ? []
+    : [...findCssInJsTemplateRanges(cleaned, null, sfcScanOpts), ...findStyleJsxTemplateRanges(cleaned, null, sfcScanOpts)];
   for (const tr of tplRanges) {
     let p = tr.contentStart;
     let cssQ = null;
@@ -8434,6 +8669,89 @@ function runSelfTest() {
       assert.equal(isTokenizedColorFn("light-dark(var(--a), var(--b))"), true);
       assert.equal(isTokenizedTwArbitraryColor("text-[color-mix(in_srgb,var(--a),oklch(0.6_0.2_30))]"), false);
       assert.equal(isTokenizedTwArbitraryColor("border-[color-mix(in_srgb,var(--a),transparent)]"), true);
+
+      // R60 (#2 paren/spaced styled-components templates, #3 <style jsx> templates, #9 CSS --icon-hint: <svg>, #10 var-alpha colors):
+      const r60ParenStyled = [
+        "const A = styled(Button)`/* .dead { color: #000001 !important; } */ /* dsaf-ignore dsaf/important-override -- ok-a */ color: #112233 !important;`;",
+        "const B = styled.input.attrs({ type: \"text\" })`/* dsaf-ignore dsaf/important-override -- ok-b */ color: #223344 !important;`;",
+        "const C = styled(Button) /* note */ `/* dsaf-ignore dsaf/important-override -- ok-c */ color: #334455 !important;`;",
+        "// dsaf-ignore dsaf/hardcoded-color -- brand fallback",
+        'const fallback = "#445566";',
+        '// <div className="transition-all" />',
+      ].join("\n") + "\n";
+      const r60ParenClean = stripCommentsPreservingLines(r60ParenStyled);
+      assert.doesNotMatch(r60ParenClean, /\bnote\b|transition-all/, "R60 #2: spaced /* note */ and trailing JS comment after paren styled templates must strip cleanly");
+      assert.equal(parseInlineIgnores(r60ParenStyled, { filePath: "Comp.tsx" }).length, 4, "R60 #2: waivers inside and downstream of styled(Button)/attrs() must parse");
+      const r60ParenImp = extractImportantStyleSurfacePreservingLines(r60ParenStyled, false);
+      assert.doesNotMatch(r60ParenImp, /#000001/, "R60 #2: commented !important inside styled(Button) must be stripped");
+      assert.match(r60ParenImp, /#112233 !important/, "R60 #2: extractImportantStyleSurfacePreservingLines must include styled(Button)");
+      assert.match(r60ParenImp, /#223344 !important/, "R60 #2: extractImportantStyleSurfacePreservingLines must include styled.input.attrs()");
+      assert.match(r60ParenImp, /#334455 !important/, "R60 #2: extractImportantStyleSurfacePreservingLines must include spaced styled(Button) /* note */");
+
+      const r60StyleJsx = [
+        "export function Hero() {",
+        "  return (",
+        "    <div>",
+        "      <style jsx>{`",
+        "        /* .dead { transition: all 200ms; outline: none; color: red !important; } */",
+        "        /* dsaf-ignore dsaf/important-override -- intentional styled-jsx override */",
+        "        .btn { color: var(--brand) !important; }",
+        "      `}</style>",
+        "    </div>",
+        "  );",
+        "}",
+      ].join("\n") + "\n";
+      const r60JsxImp = extractImportantStyleSurfacePreservingLines(r60StyleJsx, false);
+      assert.doesNotMatch(r60JsxImp, /dead|red|transition/, "R60 #3: <style jsx> comment must be stripped before important-style extraction");
+      assert.match(r60JsxImp, /!important/, "R60 #3: live .btn !important inside <style jsx> must remain visible");
+      assert.equal(parseInlineIgnores(r60StyleJsx, { filePath: "Hero.tsx" }).length, 1, "R60 #3: dsaf-ignore inside <style jsx> must parse");
+
+      const r60CssSvgHint = [
+        ":root { --icon-hint: <svg>; }",
+        "/* .bad { transition: all 200ms; color: red !important; } */",
+        "/* dsaf-ignore dsaf/important-override -- intentional modal override */",
+        ".btn { color: var(--brand) !important; }",
+      ].join("\n") + "\n";
+      const r60CssCommentFree = stripCommentsPreservingLines(r60CssSvgHint, { filePath: "styles.css" });
+      assert.doesNotMatch(
+        r60CssCommentFree,
+        /transition/,
+        "R60 #9: literal <svg> inside CSS file must not disable CSS comment stripping"
+      );
+      assert.doesNotMatch(
+        extractImportantStyleSurfacePreservingLines(r60CssCommentFree, true, { filePath: "styles.css" }),
+        /\.bad/,
+        "R60 #9: literal <svg> inside CSS file must not leak commented !important rules"
+      );
+      assert.equal(parseInlineIgnores(r60CssSvgHint, { filePath: "styles.css" }).length, 1, "R60 #9: dsaf-ignore in CSS after --icon-hint: <svg> must parse");
+      assert.equal(
+        applyIgnores(
+          [{ file: "styles.css", line: 4, ruleId: "dsaf/important-override", tier: "reflex", severity: "warning", message: "!important" }],
+          r60CssSvgHint,
+          "styles.css",
+          { reportUnusedIgnores: true }
+        ).waived.length,
+        1,
+        "R60 #9: CSS waiver after --icon-hint: <svg> must waive line 4"
+      );
+
+      for (const badFn of [
+        "rgba(255, 0, 170, var(--alpha))",
+        "oklch(0.6 0.2 30 / var(--alpha))",
+        "rgb(from #ff00aa r g b / var(--alpha))",
+        "color-mix(in srgb, var(--a), rgba(255, 0, 170, var(--alpha)))",
+        "color(srgb 1 0 0.5 / var(--alpha))",
+      ]) {
+        assert.equal(isTokenizedColorFn(badFn), false, `R60 #10: hardcoded channel with var(--alpha) '${badFn}' must NOT count as tokenized`);
+      }
+      for (const okFn of [
+        "hsl(var(--primary) / 0.5)",
+        "oklch(from var(--brand) l c h / 0.5)",
+        "rgba(var(--rgb), 0.5)",
+      ]) {
+        assert.equal(isTokenizedColorFn(okFn), true, `R60 #10: tokenized channel '${okFn}' must pass`);
+      }
+      assert.equal(isTokenizedTwArbitraryColor("bg-[rgba(255,0,170,var(--alpha))]"), false, "R60 #10: TW arbitrary rgba with hardcoded channels + var(--alpha) must flag");
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");
