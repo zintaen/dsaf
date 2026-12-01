@@ -41,6 +41,7 @@ import {
   isTokenizedTwArbitraryColor,
   isValidJsObjKeyPos,
   maskCssQuotedStringsPreservingLines,
+  maskCssUrlsPreservingLines,
   maskProseAndDocStringsPreservingLines,
   maskRangePreservingLines,
   unwrapStaticJsPropKey,
@@ -1088,7 +1089,7 @@ export function maskAtApplyDeclsPreservingLines(cssBody) {
 }
 
 export function findOutlineRemovals(body) {
-  const masked = maskAtApplyDeclsPreservingLines(maskCssQuotedStringsPreservingLines(body));
+  const masked = maskAtApplyDeclsPreservingLines(maskCssUrlsPreservingLines(maskCssQuotedStringsPreservingLines(body)));
   const out = [];
   for (const m of masked.matchAll(/(?<![a-zA-Z0-9_$@-])(outline|outline-style|outline-width|outline-color)\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/gi)) {
     const prop = m[1].toLowerCase();
@@ -3462,7 +3463,7 @@ export function extractClassAttributes(src, options = {}) {
         while (vs < ve && /\s/.test(s[vs])) vs++;
         while (ve > vs && /\s/.test(s[ve - 1])) ve--;
         const rhsTrim = s.slice(vs, ve).trim();
-        if (rhsTrim === "false" || rhsTrim === "null" || rhsTrim === "undefined" || rhsTrim === "0" || rhsTrim === '""' || rhsTrim === "''") {
+        if (isStaticallyFalsySvelteExpr(rhsTrim)) {
           continue;
         }
         const entryCond = isCond || rhsTrim !== "true";
@@ -7188,7 +7189,7 @@ export function scanUiContent(raw, filePath, options = {}) {
   const checkCssDeclsFloor = (body, baseOff, effSelector, blk, isSelectorSafeForOutlineNone) => {
     const inKeyframes = Boolean(blk?.inKeyframes);
     const maskedBody = maskCssQuotedStringsPreservingLines(body);
-    const cssDeclBody = maskAtApplyDeclsPreservingLines(maskedBody);
+    const cssDeclBody = maskAtApplyDeclsPreservingLines(maskCssUrlsPreservingLines(maskedBody));
     // 1 & 2. Floor: transition: all & layout-reflow transitions (width, height, top, left) scoped inside declaration bodies
     for (const m of cssDeclBody.matchAll(/(?<![a-zA-Z0-9_$@-])transition(?:-property)?\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))*)/gi)) {
       const declOffset = baseOff + m.index;
@@ -10365,12 +10366,12 @@ export function scanUiContent(raw, filePath, options = {}) {
       if (!bm) return false;
       const rawInner = bm[1]
         .replace(
-          /^(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|box-shadow|fill|stroke|accent-color|caret-color|shadow|image|length):/i,
+          /^(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color|shadow|image|length):/i,
           ""
         )
         .trim();
       if (!rawInner) return false;
-      const noUrl = rawInner.replace(/\burl\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)/gi, " ");
+      const noUrl = maskCssUrlsPreservingLines(rawInner);
       const norm = noUrl.replace(/--[a-zA-Z0-9_-]+|_/g, (m) => (m === "_" ? " " : m));
       if (/(?:^|[\s,:(/])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/.test(norm)) {
         return true;
@@ -10401,7 +10402,7 @@ export function scanUiContent(raw, filePath, options = {}) {
       return false;
     };
     const twArbColorRe = new RegExp(
-      `(?<=^|[\\s"'\`:!])((?:bg|text|border${TW_ARB_BORDER_SIDE}|divide(?:-[xy])?|fill|stroke|(?:inset-)?ring(?:-offset)?|from|to|via|accent|outline|decoration|(?:drop-|inset-|text-)?shadow|caret|placeholder)-\\[[^\\]\\s]+\\]!?|\\[(?:color|background(?:-color|-image)?|border${TW_ARB_BORDER_SIDE}(?:-color)?|outline(?:-color)?|box-shadow|fill|stroke|accent-color|caret-color):[^\\]\\s]+\\]!?)`,
+      `(?<=^|[\\s"'\`:!])((?:bg|text|border${TW_ARB_BORDER_SIDE}|divide(?:-[xy])?|fill|stroke|(?:inset-)?ring(?:-offset)?|from|to|via|accent|outline|decoration|(?:drop-|inset-|text-)?shadow|caret|placeholder)-\\[[^\\]\\s]+\\]!?|\\[(?:color|background(?:-color|-image)?|border${TW_ARB_BORDER_SIDE}(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color):[^\\]\\s]+\\]!?)`,
       "gi"
     );
     const twArbSpaceRe =
@@ -10413,25 +10414,23 @@ export function scanUiContent(raw, filePath, options = {}) {
     }
     const nonTwHex = nonTwChars.join("");
     const maskCssUrlsAndHeaders = (cssStr, maskHeaders = true) => {
-      const chars = cssStr.split("");
-      for (const um of cssStr.matchAll(/\burl\(\s*(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|[^)]*)\)/gi)) {
-        maskRangePreservingLines(chars, um.index, um.index + um[0].length);
-      }
+      const noUrlCss = maskCssUrlsPreservingLines(cssStr);
+      const chars = noUrlCss.split("");
       if (maskHeaders) {
         let hStart = 0;
         let q = null;
         let interpDepth = 0;
-        for (let i = 0; i < cssStr.length; i++) {
-          const c = cssStr[i];
+        for (let i = 0; i < noUrlCss.length; i++) {
+          const c = noUrlCss[i];
           if (q) {
-            if (c === "\\" && i + 1 < cssStr.length) {
+            if (c === "\\" && i + 1 < noUrlCss.length) {
               i++;
               continue;
             }
             if (c === q || c === "\n") q = null;
             continue;
           }
-          if (c === "\\" && i + 1 < cssStr.length) {
+          if (c === "\\" && i + 1 < noUrlCss.length) {
             i++;
             continue;
           }
@@ -10440,10 +10439,10 @@ export function scanUiContent(raw, filePath, options = {}) {
             continue;
           }
           if (c === "{") {
-            if (interpDepth > 0 || (i > 0 && cssStr[i - 1] === "#")) {
+            if (interpDepth > 0 || (i > 0 && noUrlCss[i - 1] === "#")) {
               interpDepth++;
             } else {
-              const hdr = cssStr.slice(hStart, i);
+              const hdr = noUrlCss.slice(hStart, i);
               const hdrTrim = hdr.trimStart();
               if (/^@supports\b/i.test(hdrTrim)) {
                 maskRangePreservingLines(chars, hStart, i);
@@ -10638,7 +10637,7 @@ export function collectUiFiles(targetPath, options = {}) {
         const rel = relative(abs, full).replace(/\\/g, "/");
         const skipDemoDirs = includeDemos ? "" : "|demos?|demo\\d+|examples?|samples?";
         const skipRe = new RegExp(
-          `(\\.test\\.|\\.spec\\.|__tests__\\/|(?:^|\\/)(?:tests?|fixtures|__fixtures__|storybook-static|_audit|_vendor${skipDemoDirs}|ios\\/App\\/App\\/public|android\\/app\\/src\\/main\\/assets\\/public|src-tauri\\/target)\\/|\\.min\\.(?:css|js)$|\\.bundle\\.(?:css|js|mjs)$)`,
+          `(\\.test\\.|\\.spec\\.|__tests__\\/|(?:^|\\/)(?:tests?|fixtures|__fixtures__|storybook-static|_audit|_vendor|vendor|docs\\/status|public\\/assets|static\\/chunks${skipDemoDirs}|ios\\/App\\/App\\/public|android\\/app\\/src\\/main\\/assets\\/public|src-tauri\\/target)\\/|\\.min\\.(?:css|js)$|\\.bundle\\.(?:css|js|mjs)$)`,
           "i"
         );
         if (!skipRe.test(rel)) {
@@ -14601,6 +14600,65 @@ function runSelfTest() {
         ).active.length,
         0,
         "R65 #7: non-call helper declarations and TS interface signatures must stay clean"
+      );
+
+      // Round 66 (#1/#2/#3 balanced url() Floor/Reflex/TW, #5 [text-shadow:...], #6 clsx falsy, #8 Svelte shorthand |important, #10 SKIP dirs)
+      assert.equal(
+        scanUiContent(
+          ".a { background: url(/img?transition:all); }\n.b { background: url(/img?width:100vw); }\n.c { background: url(/img?outline:none); }\n",
+          "r66UrlFloor.css",
+          { tier: "floor" }
+        ).active.length,
+        0,
+        "R66 #1: unquoted url() containing Floor tokens must stay clean"
+      );
+      assert.equal(
+        scanUiContent(".a { background: url(/img?c=rgb(1,2,3)&fb=#ff00aa); }\n", "r66UrlNested.css", { tier: "all" }).active.length,
+        0,
+        "R66 #2: unquoted url() with nested parens must mask full url"
+      );
+      assert.equal(
+        scanUiContent('export const A = () => <div className="bg-[url(/img?c=rgb(1,2,3)_#ff00aa)]" />;\n', "r66UrlTw.tsx", { tier: "all" })
+          .active.length,
+        0,
+        "R66 #3: balanced url() inside TW arbitrary value must stay clean"
+      );
+      assert.equal(
+        scanUiContent('export const C = () => <div className="[text-shadow:0_2px_4px_#ff00aa]" />;\n', "r66TextShadow.tsx", { tier: "all" })
+          .active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length,
+        1,
+        "R66 #5: [text-shadow:...] with hardcoded hex must be flagged"
+      );
+      assert.equal(
+        scanUiContent(
+          'export const C = ({ok, cond}: any) => <div className={clsx({ "bg-[#ff00aa]": ok, "p-[13px]": false, "m-[5px]": cond && false })} />;\n',
+          "r66ClsxFalsy.tsx",
+          { tier: "all" }
+        ).active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length,
+        1,
+        "R66 #6 parity: clsx statically falsy keys including && expressions must be skipped"
+      );
+      assert.equal(
+        scanUiContent("<div style:color|important />\n", "r66Shorthand.svelte", { tier: "all" })
+          .active.filter((f) => f.ruleId === "dsaf/important-override").length,
+        1,
+        "R66 #8: Svelte shorthand style:color|important without '=' must emit dsaf/important-override"
+      );
+      const r66ExclDir = join(scratch, "r66-excl");
+      for (const relP of [
+        "src/ok.css",
+        "docs/status/index.html",
+        "vendor/lib.css",
+        "public/assets/a.css",
+        "static/chunks/b.css",
+      ]) {
+        mkdirSync(dirname(join(r66ExclDir, relP)), { recursive: true });
+        writeFileSync(join(r66ExclDir, relP), "/* ok */\n");
+      }
+      assert.deepEqual(
+        collectUiFiles(r66ExclDir).map((f) => f.rel),
+        ["src/ok.css"],
+        "R66 #10: collectUiFiles must exclude docs/status, vendor, public/assets, static/chunks"
       );
     }
 

@@ -40,6 +40,7 @@ import {
   isValidJsObjKeyPos,
   maskCssQuotedStringsInTemplatePreservingLines,
   maskCssQuotedStringsPreservingLines,
+  maskCssUrlsPreservingLines,
   maskMarkupProsePreservingLines,
   maskProseAndDocStringsPreservingLines,
   maskRangePreservingLines,
@@ -1317,29 +1318,38 @@ export function colorSpaceInSrgbGamutToRgba(csName, c0, c1, c2, alpha = 1) {
 
 export function wideColorInSrgbGamutToRgba(csName, c0, c1, c2, alpha = 1) {
   const cs = String(csName || "").toLowerCase();
-  if (cs === "lab" || cs === "lch" || cs === "hwb") {
-    let xyz;
-    if (cs === "lab") {
-      xyz = labToXyzD65(c0, c1, c2);
-    } else if (cs === "lch") {
-      const cPos = Math.max(0, c1);
-      const hr = (c2 * Math.PI) / 180;
-      xyz = labToXyzD65(c0, cPos * Math.cos(hr), cPos * Math.sin(hr));
+  if (cs === "hwb") {
+    const w = c1 / 100;
+    const b = c2 / 100;
+    let sr, sg, sb;
+    if (w + b >= 1) {
+      const v = w / (w + b);
+      sr = sg = sb = v;
     } else {
-      const w = c1 / 100;
-      const b = c2 / 100;
-      let sr, sg, sb;
-      if (w + b >= 1) {
-        const v = w / (w + b);
-        sr = sg = sb = v;
-      } else {
-        const base = hslToSrgbFloat(c0, 1, 0.5);
-        sr = base[0] * (1 - w - b) + w;
-        sg = base[1] * (1 - w - b) + w;
-        sb = base[2] * (1 - w - b) + w;
-      }
-      xyz = linSrgbToXyzD65(linSrgbChannelInv(sr), linSrgbChannelInv(sg), linSrgbChannelInv(sb));
+      const base = hslToSrgbFloat(c0, 1, 0.5);
+      sr = base[0] * (1 - w - b) + w;
+      sg = base[1] * (1 - w - b) + w;
+      sb = base[2] * (1 - w - b) + w;
     }
+    if (sr < -0.005 || sr > 1.005 || sg < -0.005 || sg > 1.005 || sb < -0.005 || sb > 1.005) {
+      return null;
+    }
+    return [
+      Math.round(clamp01(sr) * 255),
+      Math.round(clamp01(sg) * 255),
+      Math.round(clamp01(sb) * 255),
+      alpha,
+    ];
+  }
+  if (cs === "lab" || cs === "lch") {
+    const xyz =
+      cs === "lab"
+        ? labToXyzD65(c0, c1, c2)
+        : (() => {
+            const cPos = Math.max(0, c1);
+            const hr = (c2 * Math.PI) / 180;
+            return labToXyzD65(c0, cPos * Math.cos(hr), cPos * Math.sin(hr));
+          })();
     const [lr, lg, lb] = xyzD65ToLinSrgb(xyz[0], xyz[1], xyz[2]);
     if (lr < -0.005 || lr > 1.005 || lg < -0.005 || lg > 1.005 || lb < -0.005 || lb > 1.005) {
       return null;
@@ -2893,10 +2903,7 @@ function maskCssTemplateStringsPreservingLines(src) {
 }
 
 function maskNonColorHashContextsPreservingLines(src, isStyle, styleRanges = [], embeddedRanges = [], cssInJsRanges = [], markupOpts = null) {
-  const chars = src.split("");
-  for (const m of src.matchAll(/\burl\(\s*(?:"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|[^)]*)\)/gi)) {
-    if (m[0].includes("#")) maskRangePreservingLines(chars, m.index, m.index + m[0].length);
-  }
+  const chars = maskCssUrlsPreservingLines(src, { onlyWithHash: true }).split("");
   if (isStyle) {
     maskCssSelectorHeadersInRange(chars, src, 0, src.length);
     return maskCssQuotedStringsPreservingLines(chars.join(""));
@@ -4219,80 +4226,80 @@ export function scanTarget(targetPath, options = {}) {
     }
     return false;
   };
-  const rewriteRefStr = (ref, fm, _localSet) => {
-    if (typeof ref !== "string") return ref;
-    if (ref.startsWith("#/")) {
-      const segs = ref.slice(2).split("/").filter(Boolean).map((p) => p.replaceAll("~1", "/").replaceAll("~0", "~"));
-      for (let i = segs.length; i > 0; i--) {
-        if (i < segs.length && segs[i] !== "$value") continue;
-        const cand = segs.slice(0, i).filter((seg) => seg !== "$root").join(".");
-        if (isModeLocalTarget(cand, fm)) return `#/${fm}/${ref.slice(2)}`;
+    const rewriteRefStr = (ref, fm, _localSet) => {
+      if (typeof ref !== "string") return ref;
+      if (ref.startsWith("#/")) {
+        const segs = ref.slice(2).split("/").filter(Boolean).map((p) => p.replaceAll("~1", "/").replaceAll("~0", "~"));
+        for (let i = segs.length; i > 0; i--) {
+          if (i < segs.length && segs[i] !== "$value" && segs[i] !== "value" && segs[i] !== "$extensions" && segs[i] !== "extensions") continue;
+          const cand = segs.slice(0, i).filter((seg) => seg !== "$root").join(".");
+          if (isModeLocalTarget(cand, fm)) return `#/${fm}/${ref.slice(2)}`;
+        }
+        return ref;
       }
-      return ref;
-    }
-    const cleanRef = ref.replace(/\.\$root$/i, "");
-    return isModeLocalTarget(cleanRef, fm) || isModeLocalTarget(ref, fm) ? `${fm}.${ref}` : ref;
-  };
-  const rewriteValRefs = (val, fm, localSet) => {
-    if (typeof val === "string") {
-      const m = val.trim().match(/^\{([^}]+)\}$/);
-      if (m) {
-        const inner = m[1].trim();
-        if (isModeLocalTarget(inner, fm)) return `{${fm}.${inner}}`;
-      } else if (/\{([^{}\s:;,"'()]+)\}/.test(val)) {
-        return val.replace(/\{([^{}\s:;,"'()]+)\}/g, (full, rawInner) => {
-          const inner = rawInner.trim();
-          return isModeLocalTarget(inner, fm) ? `{${fm}.${inner}}` : full;
-        });
+      const cleanRef = ref.replace(/\.\$root$/i, "");
+      return isModeLocalTarget(cleanRef, fm) || isModeLocalTarget(ref, fm) ? `${fm}.${ref}` : ref;
+    };
+    const rewriteValRefs = (val, fm, localSet) => {
+      if (typeof val === "string") {
+        const m = val.trim().match(/^\{([^}]+)\}$/);
+        if (m) {
+          const inner = m[1].trim();
+          if (isModeLocalTarget(inner, fm)) return `{${fm}.${inner}}`;
+        } else if (/\{([^{}\s:;,"'()]+)\}/.test(val)) {
+          return val.replace(/\{([^{}\s:;,"'()]+)\}/g, (full, rawInner) => {
+            const inner = rawInner.trim();
+            return isModeLocalTarget(inner, fm) ? `{${fm}.${inner}}` : full;
+          });
+        }
+        return val;
+      }
+      if (Array.isArray(val)) return val.map((x) => rewriteValRefs(x, fm, localSet));
+      if (val && typeof val === "object") {
+        const outObj = {};
+        for (const [k, v] of Object.entries(val)) {
+          outObj[k] = k === "$ref" ? rewriteRefStr(v, fm, localSet) : rewriteValRefs(v, fm, localSet);
+        }
+        return outObj;
       }
       return val;
-    }
-    if (Array.isArray(val)) return val.map((x) => rewriteValRefs(x, fm, localSet));
-    if (val && typeof val === "object") {
-      const outObj = {};
-      for (const [k, v] of Object.entries(val)) {
-        outObj[k] = k === "$ref" ? rewriteRefStr(v, fm, localSet) : rewriteValRefs(v, fm, localSet);
+    };
+    const isSelfOrAncestorPath = (cand, curPath) => {
+      const clean = String(cand || "").replace(/\.\$root$/i, "");
+      return Boolean(curPath && clean) && (clean === curPath || curPath.startsWith(`${clean}.`));
+    };
+    const rewriteExtendsRef = (v, fm, curPath) => {
+      const trimmed = v.trim();
+      if (trimmed.startsWith("#/")) {
+        const segs = trimmed
+          .slice(2)
+          .split("/")
+          .filter(Boolean)
+          .map((p) => p.replaceAll("~1", "/").replaceAll("~0", "~"));
+        if (segs.length > 0 && segs[segs.length - 1] === "$value") segs.pop();
+        const cand = segs.filter((seg) => seg !== "$root").join(".");
+        return isSelfOrAncestorPath(cand, curPath) ? v : rewriteRefStr(trimmed, fm, modeLocalPaths[fm]);
       }
-      return outObj;
-    }
-    return val;
-  };
-  const isSelfOrAncestorPath = (cand, curPath) => {
-    const clean = String(cand || "").replace(/\.\$root$/i, "");
-    return Boolean(curPath && clean) && (clean === curPath || curPath.startsWith(`${clean}.`));
-  };
-  const rewriteExtendsRef = (v, fm, curPath) => {
-    const trimmed = v.trim();
-    if (trimmed.startsWith("#/")) {
-      const segs = trimmed
-        .slice(2)
-        .split("/")
-        .filter(Boolean)
-        .map((p) => p.replaceAll("~1", "/").replaceAll("~0", "~"));
-      if (segs.length > 0 && segs[segs.length - 1] === "$value") segs.pop();
-      const cand = segs.filter((seg) => seg !== "$root").join(".");
-      return isSelfOrAncestorPath(cand, curPath) ? v : rewriteRefStr(trimmed, fm, modeLocalPaths[fm]);
-    }
-    const m = trimmed.match(/^\{([^}]+)\}$/);
-    if (m && isSelfOrAncestorPath(m[1].trim(), curPath)) {
-      return v;
-    }
-    return rewriteValRefs(v, fm, modeLocalPaths[fm]);
-  };
-  const qualifyTreeRefsForFileMode = (node, fm, pathSegs = []) => {
-    if (!node || typeof node !== "object") return node;
-    if (Array.isArray(node)) return node.map((x) => qualifyTreeRefsForFileMode(x, fm, pathSegs));
-    const curPath = pathSegs.join(".");
-    const out = {};
-    for (const [k, v] of Object.entries(node)) {
-      if (k === "$ref" && typeof v === "string") {
-        out[k] = rewriteRefStr(v, fm, modeLocalPaths[fm]);
-      } else if (k === "$extends" && typeof v === "string") {
-        out[k] = rewriteExtendsRef(v, fm, curPath);
-      } else if (k === "$value" || k === "value") {
-        out[k] = rewriteValRefs(v, fm, modeLocalPaths[fm]);
-      } else if (k === "$extensions" || k === "extensions") {
-        out[k] = structuredClone(v);
+      const m = trimmed.match(/^\{([^}]+)\}$/);
+      if (m && isSelfOrAncestorPath(m[1].trim(), curPath)) {
+        return v;
+      }
+      return rewriteValRefs(v, fm, modeLocalPaths[fm]);
+    };
+    const qualifyTreeRefsForFileMode = (node, fm, pathSegs = []) => {
+      if (!node || typeof node !== "object") return node;
+      if (Array.isArray(node)) return node.map((x) => qualifyTreeRefsForFileMode(x, fm, pathSegs));
+      const curPath = pathSegs.join(".");
+      const out = {};
+      for (const [k, v] of Object.entries(node)) {
+        if (k === "$ref" && typeof v === "string") {
+          out[k] = rewriteRefStr(v, fm, modeLocalPaths[fm]);
+        } else if (k === "$extends" && typeof v === "string") {
+          out[k] = rewriteExtendsRef(v, fm, curPath);
+        } else if (k === "$value" || k === "value") {
+          out[k] = rewriteValRefs(v, fm, modeLocalPaths[fm]);
+        } else if (k === "$extensions" || k === "extensions") {
+          out[k] = rewriteValRefs(v, fm, modeLocalPaths[fm]);
       } else {
         const nextSegs = k === "$root" ? pathSegs : [...pathSegs, k];
         out[k] = v && typeof v === "object" ? qualifyTreeRefsForFileMode(v, fm, nextSegs) : v;
@@ -4752,12 +4759,12 @@ export function scanTarget(targetPath, options = {}) {
       if (!bm) return false;
       const rawInner = bm[1]
         .replace(
-          /^(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|box-shadow|fill|stroke|accent-color|caret-color|shadow|image|length):/i,
+          /^(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color|shadow|image|length):/i,
           ""
         )
         .trim();
       if (!rawInner) return false;
-      const noUrl = rawInner.replace(/\burl\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)/gi, " ");
+      const noUrl = maskCssUrlsPreservingLines(rawInner);
       const norm = noUrl.replace(/--[a-zA-Z0-9_-]+|_/g, (m) => (m === "_" ? " " : m));
       if (/(?:^|[\s,:(/])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/.test(norm)) {
         return true;
@@ -4775,7 +4782,7 @@ export function scanTarget(targetPath, options = {}) {
       return false;
     };
     const twArbColorRe =
-      /(?<=^|[\s"'`:!])((?:bg|text|border(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block|[trblxyse]))?|divide(?:-[xy])?|fill|stroke|(?:inset-)?ring(?:-offset)?|from|to|via|accent|outline|decoration|(?:drop-|inset-|text-)?shadow|caret|placeholder)-\[[^\]\s]+\]!?|\[(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|box-shadow|fill|stroke|accent-color|caret-color):[^\]\s]+\]!?)/gi;
+      /(?<=^|[\s"'`:!])((?:bg|text|border(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block|[trblxyse]))?|divide(?:-[xy])?|fill|stroke|(?:inset-)?ring(?:-offset)?|from|to|via|accent|outline|decoration|(?:drop-|inset-|text-)?shadow|caret|placeholder)-\[[^\]\s]+\]!?|\[(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color):[^\]\s]+\]!?)/gi;
     const twArbSpaceRe =
       /(?<=^|[\s"'`:!])(-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\[-?\d+(?:\.\d+)?px\]!?|\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:\s*-?\d+(?:\.\d+)?px\]!?)/gi;
     const twPrimColorRe =
@@ -8465,6 +8472,45 @@ function runSelfTest() {
         r65CustomModes.contrast.failingPairs.some((p) => p.mode === "high-contrast" && p.fg === "text.subtle" && p.bg === "surface.panel"),
         "R65 #13: high-contrast contrast failure through transitive alias must be detected"
       );
+    }
+
+    // Round 66 (#11 hwb neutral gray precision, #12 split-file $extensions/modes pointers, #2/#3/#5 url & text-shadow parity)
+    {
+      assert.deepEqual(wideColorInSrgbGamutToRgba("hwb", 0, 50, 50, 1), [128, 128, 128, 1], "R66 #11: hwb(0 50% 50%) must stay neutral [128,128,128]");
+      assert.deepEqual(wideColorInSrgbGamutToRgba("hwb", 0, 90, 10, 1), [230, 230, 230, 1], "R66 #11: hwb(0 90% 10%) must stay neutral [230,230,230]");
+      assert.equal(wideColorInSrgbGamutToRgba("hwb", 0, -20, 0, 1), null, "R66 #11: out-of-gamut hwb must still return null");
+
+      const r66SplitDir = join(scratch, "r66-split-ext");
+      mkdirSync(r66SplitDir, { recursive: true });
+      writeFileSync(
+        join(r66SplitDir, "light.tokens.json"),
+        JSON.stringify({
+          color: {
+            brand: { $type: "color", $value: "#1d4ed8", $extensions: { modes: { hc: "#0000ff" } } },
+            hcAlias: { $type: "color", $ref: "#/color/brand/$extensions/modes/hc" },
+          },
+        })
+      );
+      writeFileSync(
+        join(r66SplitDir, "dark.tokens.json"),
+        JSON.stringify({
+          color: {
+            brand: { $type: "color", $value: "#60a5fa", $extensions: { modes: { hc: "#93c5fd" } } },
+            onHc: { $type: "color", $ref: "#/color/brand/$extensions/modes/hc" },
+          },
+        })
+      );
+      const r66SplitScan = scanTarget(r66SplitDir);
+      assert.equal(r66SplitScan.dtcg.blockingIssues.length, 0, "R66 #12: split-file $extensions/modes pointers must resolve without unresolved_reference");
+      assert.equal(r66SplitScan.dtcg.missingTypeIssues.length, 0, "R66 #12: split-file $extensions/modes pointers must inherit type cleanly");
+
+      const r66ParityDir = join(scratch, "r66-parity");
+      mkdirSync(r66ParityDir, { recursive: true });
+      writeFileSync(join(r66ParityDir, "url.css"), ".a { background: url(/img?c=rgb(1,2,3)&fb=#ff00aa); }\n");
+      writeFileSync(join(r66ParityDir, "tw.tsx"), 'export const A = () => <div className="bg-[url(/img?c=rgb(1,2,3)_#ff00aa)] [text-shadow:0_2px_4px_#ff00aa]" />;\n');
+      const r66ParityScan = scanTarget(r66ParityDir);
+      assert.equal(r66ParityScan.drift.hardcodedColorHits, 0, "R66 parity: url() with nested parens must not leak #ff00aa");
+      assert.equal(r66ParityScan.drift.tailwind.arbitraryColors, 1, "R66 parity: [text-shadow:...] flagged while url(rgb()) TW arbitrary skipped");
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

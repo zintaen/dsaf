@@ -57,7 +57,7 @@ const QUOTED_HEX_RE = /["']#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9
 const SVG_PROP_HEX_RE =
   /(?<![-\\w])(?:fill|stroke|stopColor|stop-color|floodColor|flood-color|lightingColor|lighting-color)\\s*(?:=|:)\\s*(?:\\{\\s*)?["']#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})["'](?:\\s*\\})?/gi;
 const TW_ARB_COLOR_RE =
-  /(?<=^|[\\s"'\`:!])(!?(?:bg|text|border(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block|[trblxyse]))?|divide(?:-[xy])?|(?:drop-|inset-|text-)?shadow|caret|(?:inset-)?ring(?:-offset)?|placeholder|fill|stroke|from|to|via|accent|outline|decoration)-\\[[^\\]\\s]+\\]!?|!?\\[(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|box-shadow|fill|stroke|accent-color|caret-color):[^\\]\\s]+\\]!?)/gi;
+  /(?<=^|[\\s"'\`:!])(!?(?:bg|text|border(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block|[trblxyse]))?|divide(?:-[xy])?|(?:drop-|inset-|text-)?shadow|caret|(?:inset-)?ring(?:-offset)?|placeholder|fill|stroke|from|to|via|accent|outline|decoration)-\\[[^\\]\\s]+\\]!?|!?\\[(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color):[^\\]\\s]+\\]!?)/gi;
 const TW_ARB_SPACE_RE =
   /(?<=^|[\\s"'\`:!])(!?-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\\[-?\\d+(?:\\.\\d+)?px\\]!?|!?\\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:\\s*-?\\d+(?:\\.\\d+)?px\\]!?)/gi;
 const TW_ARB_RE = new RegExp(TW_ARB_COLOR_RE.source + "|" + TW_ARB_SPACE_RE.source, "gi");
@@ -1151,12 +1151,12 @@ function isHardcodedTwArbitraryColor(tok) {
   if (!bm) return false;
   const rawInner = bm[1]
     .replace(
-      /^(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|box-shadow|fill|stroke|accent-color|caret-color|shadow|image|length):/i,
+      /^(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color|shadow|image|length):/i,
       ""
     )
     .trim();
   if (!rawInner) return false;
-  const noUrl = rawInner.replace(/\\burl\\(\\s*(?:"[^"]*"|'[^']*'|[^)]*)\\s*\\)/gi, " ");
+  const noUrl = maskCssUrls(rawInner, false);
   const norm = noUrl.replace(/--[a-zA-Z0-9_-]+|_/g, (m) => (m === "_" ? " " : m));
   if (/(?:^|[\\s,:(/])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/.test(norm)) {
     return true;
@@ -2866,8 +2866,8 @@ function maskCssUrls(src, allowBackticks = false) {
       i = k;
       continue;
     }
-    if ((ch === "u" || ch === "U") && (i === 0 || !/[A-Za-z0-9_$-]/.test(s[i - 1])) && /^url\\(/i.test(s.slice(i, i + 4))) {
-      let j = i + 4;
+    if ((ch === "u" || ch === "U") && (i === 0 || !/[A-Za-z0-9_$-]/.test(s[i - 1])) && /^url\\s*\\(/i.test(s.slice(i, i + 16))) {
+      let j = s.indexOf("(", i + 3) + 1;
       let depth = 1;
       let uq = null;
       while (j < s.length && depth > 0) {
@@ -5721,6 +5721,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         continue;
       }
     }
+    const chainCallSpans = [];
     while (true) {
       const saved = pos;
       while (pos < afterStyleTags.length && /\\s/.test(afterStyleTags[pos])) pos++;
@@ -5745,6 +5746,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         pos = saved;
         break;
       }
+      chainCallSpans.push([pos + 1, cpEnd]);
       pos = cpEnd + 1;
     }
     const afterGen = skipOptionalTsGeneric(afterStyleTags, pos);
@@ -5752,33 +5754,10 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
     const preCall = afterStyleTags.slice(Math.max(0, m.index - 24), m.index);
     if (/\\.\\s*$/.test(preCall) || /\\bfunction\\s*\\*?\\s*$/.test(preCall)) continue;
     const isBareHelper = m[0] === "css" || m[0] === "createGlobalStyle" || m[0] === "keyframes";
-    if (afterStyleTags[afterGen] === BT) {
-      const btEnd = findTemplateLiteralEnd(afterStyleTags, afterGen);
-      if (btEnd === -1) continue;
-      const innerCss = afterStyleTags.slice(afterGen + 1, btEnd);
-      const tplCmts = [];
-      const strippedTpl = stripTokenBlocks(innerCss, true, true, (k, s0, e0, t0) => tplCmts.push({ kind: k, start: s0, end: e0, text: t0 }));
-      const tplBaseLine = lineAtSrc(afterStyleTags, afterGen + 1);
-      if (tplCmts.length > 0) mergeWaivedFromCss(innerCss, tplCmts, tplBaseLine);
-      const nonVarTpl = stripCssCustomPropDefs(strippedTpl, false, true);
-      pushStyleChunk(
-        extractColorsFromTplCss(maskCssNonColorHashes(nonVarTpl, true), null),
-        tplBaseLine
-      );
-      pushImpChunk(
-        extractImportantFromTplCss(nonVarTpl, (rc, cc, ld) => mergeWaivedFromCss(rc, cc, tplBaseLine + ld)),
-        tplBaseLine
-      );
-      maskRange(chars, m.index, btEnd + 1);
-      taggedCursor = btEnd + 1;
-      continue;
-    }
-    if (afterStyleTags[afterGen] === "(") {
-      const callEnd = findBalancedParenEnd(afterStyleTags, afterGen);
-      if (callEnd === -1) continue;
-      if (isBareHelper && isNonCallHelperDecl(afterStyleTags, m.index, afterGen, callEnd)) continue;
-      const callInner = afterStyleTags.slice(afterGen + 1, callEnd);
-      const callBaseLine = lineAtSrc(afterStyleTags, afterGen + 1);
+    const scanStyleCallArg = (argStart, argEnd) => {
+      if (argEnd <= argStart) return;
+      const callInner = afterStyleTags.slice(argStart, argEnd);
+      const callBaseLine = lineAtSrc(afterStyleTags, argStart);
       const cleanedCall = stripComments(callInner, false, true, true, false);
       const cleanedCallNoId = maskHexSelectorKeys(stripCssCustomPropDefs(cleanedCall, true, true));
       for (const ch of extractJsStringChunks(
@@ -5808,6 +5787,35 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
           }
         }
       }
+    };
+    if (afterStyleTags[afterGen] === BT) {
+      const btEnd = findTemplateLiteralEnd(afterStyleTags, afterGen);
+      if (btEnd === -1) continue;
+      for (const [cs, ce] of chainCallSpans) scanStyleCallArg(cs, ce);
+      const innerCss = afterStyleTags.slice(afterGen + 1, btEnd);
+      const tplCmts = [];
+      const strippedTpl = stripTokenBlocks(innerCss, true, true, (k, s0, e0, t0) => tplCmts.push({ kind: k, start: s0, end: e0, text: t0 }));
+      const tplBaseLine = lineAtSrc(afterStyleTags, afterGen + 1);
+      if (tplCmts.length > 0) mergeWaivedFromCss(innerCss, tplCmts, tplBaseLine);
+      const nonVarTpl = stripCssCustomPropDefs(strippedTpl, false, true);
+      pushStyleChunk(
+        extractColorsFromTplCss(maskCssNonColorHashes(nonVarTpl, true), null),
+        tplBaseLine
+      );
+      pushImpChunk(
+        extractImportantFromTplCss(nonVarTpl, (rc, cc, ld) => mergeWaivedFromCss(rc, cc, tplBaseLine + ld)),
+        tplBaseLine
+      );
+      maskRange(chars, m.index, btEnd + 1);
+      taggedCursor = btEnd + 1;
+      continue;
+    }
+    if (afterStyleTags[afterGen] === "(") {
+      const callEnd = findBalancedParenEnd(afterStyleTags, afterGen);
+      if (callEnd === -1) continue;
+      if (isBareHelper && isNonCallHelperDecl(afterStyleTags, m.index, afterGen, callEnd)) continue;
+      for (const [cs, ce] of chainCallSpans) scanStyleCallArg(cs, ce);
+      scanStyleCallArg(afterGen + 1, callEnd);
       maskRange(chars, m.index, callEnd + 1);
       taggedCursor = callEnd + 1;
     }
@@ -6550,11 +6558,164 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     if (text) twChunksRaw.push({ text, baseLine });
   };
   const deferredTwWaivers = [];
+  const splitTwTopLevel = (str, startI, endI, sep = ",") => {
+    const parts = [];
+    let cur = startI;
+    let p = 0;
+    let b = 0;
+    let br = 0;
+    let q = null;
+    let ls = "";
+    const BT = String.fromCharCode(96);
+    for (let k = startI; k < endI; k++) {
+      const kc = str[k];
+      if (q) {
+        if (kc === "\\\\" && k + 1 < endI) { k++; continue; }
+        if (q === BT && kc === "$" && k + 1 < endI && str[k + 1] === "{") {
+          const se = findBalancedDelimEnd(str, k + 1, "{", "}");
+          if (se !== -1 && se < endI) { ls = "}"; k = se; continue; }
+        }
+        if (kc === q || (q !== BT && kc === "\\n")) { q = null; ls = kc; }
+        continue;
+      }
+      const reEnd = skipJsRegexLiteral(str, k, ls, startI);
+      if (reEnd !== -1 && reEnd <= endI) { ls = "/"; k = reEnd - 1; continue; }
+      if (kc === '"' || kc === "'" || kc === BT) q = kc;
+      else if (kc === "(") { p++; ls = kc; }
+      else if (kc === ")") { p = Math.max(0, p - 1); ls = kc; }
+      else if (kc === "[") { b++; ls = kc; }
+      else if (kc === "]") { b = Math.max(0, b - 1); ls = kc; }
+      else if (kc === "{") { br++; ls = kc; }
+      else if (kc === "}") { br = Math.max(0, br - 1); ls = kc; }
+      else if (sep === "," && kc === "," && p === 0 && b === 0 && br === 0) {
+        parts.push([cur, k]);
+        cur = k + 1;
+        ls = ",";
+      } else if (!/\\s/.test(kc)) {
+        ls = kc;
+      }
+    }
+    parts.push([cur, endI]);
+    return parts;
+  };
+  const findTwTopColon = (str, startI, endI) => {
+    let p = 0;
+    let b = 0;
+    let br = 0;
+    let q = null;
+    let ls = "";
+    const BT = String.fromCharCode(96);
+    for (let k = startI; k < endI; k++) {
+      const kc = str[k];
+      if (q) {
+        if (kc === "\\\\" && k + 1 < endI) { k++; continue; }
+        if (q === BT && kc === "$" && k + 1 < endI && str[k + 1] === "{") {
+          const se = findBalancedDelimEnd(str, k + 1, "{", "}");
+          if (se !== -1 && se < endI) { ls = "}"; k = se; continue; }
+        }
+        if (kc === q || (q !== BT && kc === "\\n")) { q = null; ls = kc; }
+        continue;
+      }
+      const reEnd = skipJsRegexLiteral(str, k, ls, startI);
+      if (reEnd !== -1 && reEnd <= endI) { ls = "/"; k = reEnd - 1; continue; }
+      if (kc === '"' || kc === "'" || kc === BT) q = kc;
+      else if (kc === "(") { p++; ls = kc; }
+      else if (kc === ")") { p = Math.max(0, p - 1); ls = kc; }
+      else if (kc === "[") { b++; ls = kc; }
+      else if (kc === "]") { b = Math.max(0, b - 1); ls = kc; }
+      else if (kc === "{") { br++; ls = kc; }
+      else if (kc === "}") { br = Math.max(0, br - 1); ls = kc; }
+      else if (kc === ":" && p === 0 && b === 0 && br === 0) {
+        return k;
+      } else if (!/\\s/.test(kc)) {
+        ls = kc;
+      }
+    }
+    return -1;
+  };
+  const maskFalsyClassObjKeys = (exprStr) => {
+    const srcStr = String(exprStr || "");
+    const outChars = srcStr.split("");
+    const BT = String.fromCharCode(96);
+    const walkSpan = (sIdx, eIdx) => {
+      let k = sIdx;
+      let q = null;
+      let ls = "";
+      while (k < eIdx) {
+        const ch = srcStr[k];
+        if (q) {
+          if (ch === "\\\\" && k + 1 < eIdx) { k += 2; continue; }
+          if (q === BT && ch === "$" && k + 1 < eIdx && srcStr[k + 1] === "{") {
+            const se = findBalancedDelimEnd(srcStr, k + 1, "{", "}");
+            if (se !== -1 && se < eIdx) {
+              walkSpan(k + 2, se);
+              k = se + 1;
+              ls = "}";
+              continue;
+            }
+          }
+          if (ch === q || (q !== BT && ch === "\\n")) { q = null; ls = ch; }
+          k++;
+          continue;
+        }
+        const reEnd = skipJsRegexLiteral(srcStr, k, ls, sIdx);
+        if (reEnd !== -1 && reEnd <= eIdx) { ls = "/"; k = reEnd; continue; }
+        if (ch === '"' || ch === "'" || ch === BT) { q = ch; k++; continue; }
+        if (ch === "{") {
+          const objEnd = findBalancedDelimEnd(srcStr, k, "{", "}");
+          if (objEnd !== -1 && objEnd < eIdx) {
+            const prevSlice = srcStr.slice(Math.max(sIdx, k - 24), k);
+            const isObjExpr =
+              ls === "" ||
+              /[(\\[,:;?=+&|!~*%^<>]/.test(ls) ||
+              ls === "=>" ||
+              /(?:^|[^\\w$.])(?:return|throw|yield|await|typeof|void|delete|in|of|else|case|default)$/.test(prevSlice.trimEnd());
+            if (isObjExpr) {
+              for (const [es, ee] of splitTwTopLevel(srcStr, k + 1, objEnd, ",")) {
+                let eL = es;
+                let eR = ee;
+                while (eL < eR && /\\s/.test(srcStr[eL])) eL++;
+                while (eR > eL && /\\s/.test(srcStr[eR - 1])) eR--;
+                if (eL >= eR || srcStr.startsWith("...", eL)) {
+                  walkSpan(eL, eR);
+                  continue;
+                }
+                const cIdx = findTwTopColon(srcStr, eL, eR);
+                if (cIdx === -1) {
+                  walkSpan(eL, eR);
+                  continue;
+                }
+                const rhs = srcStr.slice(cIdx + 1, eR).trim();
+                if (isStaticallyFalsySvelteExpr(rhs)) {
+                  for (let mi = eL; mi < eR; mi++) if (outChars[mi] !== "\\n") outChars[mi] = " ";
+                } else {
+                  walkSpan(cIdx + 1, eR);
+                }
+              }
+              k = objEnd + 1;
+              ls = "}";
+              continue;
+            }
+            walkSpan(k + 1, objEnd);
+            k = objEnd + 1;
+            ls = "}";
+            continue;
+          }
+        }
+        if (!/\\s/.test(ch)) {
+          ls = ch === ">" && k > sIdx && srcStr[k - 1] === "=" ? "=>" : ch;
+        }
+        k++;
+      }
+    };
+    walkSpan(0, srcStr.length);
+    return outChars.join("");
+  };
   const scanTwExprWithWaivers = (exprSrc, baseLn) => {
     const cmts = [];
     const clean = stripComments(exprSrc, false, true, true, false, (kd, s0, e0, t0) => cmts.push({ kind: kd, start: s0, end: e0, text: t0 }), 0);
     if (cmts.length > 0) deferredTwWaivers.push({ src: exprSrc, comments: cmts, baseLine: baseLn });
-    for (const ch of extractJsStringChunks(clean, false)) {
+    for (const ch of extractJsStringChunks(maskFalsyClassObjKeys(clean), false)) {
       pushTwChunk(
         String(ch.text || "").replace(/\\\\([\\\\nrtfv])/g, (m, c) => (c === "\\\\" ? m : "  ")),
         baseLn + ch.lineDelta
@@ -6676,81 +6837,6 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     }
   }
 
-  const splitTwTopLevel = (str, startI, endI, sep = ",") => {
-    const parts = [];
-    let cur = startI;
-    let p = 0;
-    let b = 0;
-    let br = 0;
-    let q = null;
-    let ls = "";
-    const BT = String.fromCharCode(96);
-    for (let k = startI; k < endI; k++) {
-      const kc = str[k];
-      if (q) {
-        if (kc === "\\\\" && k + 1 < endI) { k++; continue; }
-        if (q === BT && kc === "$" && k + 1 < endI && str[k + 1] === "{") {
-          const se = findBalancedDelimEnd(str, k + 1, "{", "}");
-          if (se !== -1 && se < endI) { ls = "}"; k = se; continue; }
-        }
-        if (kc === q || (q !== BT && kc === "\\n")) { q = null; ls = kc; }
-        continue;
-      }
-      const reEnd = skipJsRegexLiteral(str, k, ls, startI);
-      if (reEnd !== -1 && reEnd <= endI) { ls = "/"; k = reEnd - 1; continue; }
-      if (kc === '"' || kc === "'" || kc === BT) q = kc;
-      else if (kc === "(") { p++; ls = kc; }
-      else if (kc === ")") { p = Math.max(0, p - 1); ls = kc; }
-      else if (kc === "[") { b++; ls = kc; }
-      else if (kc === "]") { b = Math.max(0, b - 1); ls = kc; }
-      else if (kc === "{") { br++; ls = kc; }
-      else if (kc === "}") { br = Math.max(0, br - 1); ls = kc; }
-      else if (sep === "," && kc === "," && p === 0 && b === 0 && br === 0) {
-        parts.push([cur, k]);
-        cur = k + 1;
-        ls = ",";
-      } else if (!/\\s/.test(kc)) {
-        ls = kc;
-      }
-    }
-    parts.push([cur, endI]);
-    return parts;
-  };
-  const findTwTopColon = (str, startI, endI) => {
-    let p = 0;
-    let b = 0;
-    let br = 0;
-    let q = null;
-    let ls = "";
-    const BT = String.fromCharCode(96);
-    for (let k = startI; k < endI; k++) {
-      const kc = str[k];
-      if (q) {
-        if (kc === "\\\\" && k + 1 < endI) { k++; continue; }
-        if (q === BT && kc === "$" && k + 1 < endI && str[k + 1] === "{") {
-          const se = findBalancedDelimEnd(str, k + 1, "{", "}");
-          if (se !== -1 && se < endI) { ls = "}"; k = se; continue; }
-        }
-        if (kc === q || (q !== BT && kc === "\\n")) { q = null; ls = kc; }
-        continue;
-      }
-      const reEnd = skipJsRegexLiteral(str, k, ls, startI);
-      if (reEnd !== -1 && reEnd <= endI) { ls = "/"; k = reEnd - 1; continue; }
-      if (kc === '"' || kc === "'" || kc === BT) q = kc;
-      else if (kc === "(") { p++; ls = kc; }
-      else if (kc === ")") { p = Math.max(0, p - 1); ls = kc; }
-      else if (kc === "[") { b++; ls = kc; }
-      else if (kc === "]") { b = Math.max(0, b - 1); ls = kc; }
-      else if (kc === "{") { br++; ls = kc; }
-      else if (kc === "}") { br = Math.max(0, br - 1); ls = kc; }
-      else if (kc === ":" && p === 0 && b === 0 && br === 0) {
-        return k;
-      } else if (!/\\s/.test(kc)) {
-        ls = kc;
-      }
-    }
-    return -1;
-  };
   const scanCvaCompoundArr = (str, ns, ne, baseLn, absBase) => {
     let cl = ns;
     let cr = ne;
@@ -11221,6 +11307,41 @@ export const Logo = () => (
         ].join("\n") + "\n"
       );
       assert.equal(runGate(checker, r65DeclsFile).status, 0, "R65 #7: non-call helper declarations must stay clean");
+
+      // Round 66 (#3 nested url() in TW, #4 chained .attrs(), #5 [text-shadow:...], #6 falsy object keys in clsx/:class)
+      const r66UrlTw = join(r48Dir, "urlTw.tsx");
+      writeFileSync(r66UrlTw, 'export const U = () => <div className="bg-[url(/img?c=rgb(1,2,3)_#ff00aa)]" />;\n');
+      assert.equal(runGate(checker, r66UrlTw).status, 0, "R66 #3: balanced url(...) inside TW arbitrary value must stay clean");
+
+      const r66AttrsColor = join(r48Dir, "attrsColor.tsx");
+      writeFileSync(r66AttrsColor, 'export const B = styled.input.attrs({ style: { color: "#ff00aa" } })`background: var(--bg);`;\n');
+      const r66AttrsColorRes = runGate(checker, r66AttrsColor);
+      assert.equal(r66AttrsColorRes.status, 1, `R66 #4: styled .attrs() hardcoded color must fail: ${r66AttrsColorRes.stdout}`);
+      assert.match(r66AttrsColorRes.stdout, /styleColors=1\b/);
+
+      const r66AttrsImp = join(r48Dir, "attrsImp.tsx");
+      writeFileSync(r66AttrsImp, 'export const B = styled.input.attrs({ style: { color: "red !important" } })`color: var(--fg);`;\n');
+      const r66AttrsImpRes = runGate(checker, r66AttrsImp);
+      assert.equal(r66AttrsImpRes.status, 1, `R66 #4: styled .attrs() !important must fail: ${r66AttrsImpRes.stdout}`);
+      assert.match(r66AttrsImpRes.stdout, /important=1\b/);
+
+      const r66TextShadow = join(r48Dir, "textShadow.tsx");
+      writeFileSync(r66TextShadow, 'export const S = () => <div className="[text-shadow:0_2px_4px_#ff00aa]" />;\n');
+      const r66TextShadowRes = runGate(checker, r66TextShadow);
+      assert.equal(r66TextShadowRes.status, 1, `R66 #5: [text-shadow:...] with hex must fail: ${r66TextShadowRes.stdout}`);
+      assert.match(r66TextShadowRes.stdout, /twArbitrary=1\b/);
+
+      const r66ClsxFalsy = join(r48Dir, "clsxFalsy.tsx");
+      writeFileSync(r66ClsxFalsy, 'export const C = ({ok}: any) => <div className={clsx({ "bg-[#ff00aa]": ok, "p-[13px]": false })} />;\n');
+      const r66ClsxRes = runGate(checker, r66ClsxFalsy);
+      assert.equal(r66ClsxRes.status, 1);
+      assert.match(r66ClsxRes.stdout, /twArbitrary=1\b/, "R66 #6: clsx statically falsy key must not count");
+
+      const r66VueFalsy = join(r48Dir, "vueFalsy.vue");
+      writeFileSync(r66VueFalsy, '<template><div :class="{ \'bg-[#ff00aa]\': ok, \'p-[13px]\': false }" /></template>\n');
+      const r66VueRes = runGate(checker, r66VueFalsy);
+      assert.equal(r66VueRes.status, 1);
+      assert.match(r66VueRes.stdout, /twArbitrary=1\b/, "R66 #6: Vue :class statically falsy key must not count");
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

@@ -1185,10 +1185,15 @@ async function probePixelBehindElements(page) {
     const DEV_OVERLAY_SEL =
       'nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator';
     const isInsideClosedDetails = (el) => {
-      const det = el.closest("details:not([open])");
-      if (!det) return false;
-      const sum = el.closest("summary");
-      return !(sum && sum.parentElement === det);
+      let cur = el;
+      while (cur && cur.nodeType === 1) {
+        const det = cur.closest("details:not([open])");
+        if (!det) return false;
+        const sum = cur.closest("summary");
+        if (!(sum && sum.parentElement === det)) return true;
+        cur = det.parentElement;
+      }
+      return false;
     };
     const isHiddenSubtree = (el) => {
       if (!el || el.nodeType !== 1) return false;
@@ -2251,10 +2256,15 @@ async function auditGeometryApcaInventoryAndSlop(page, isMobile) {
     const DEV_OVERLAY_SEL =
       'nextjs-portal, vite-error-overlay, [data-nextjs-toast], [data-nextjs-dialog-overlay], #__next-build-indicator';
     const isInsideClosedDetails = (el) => {
-      const det = el.closest("details:not([open])");
-      if (!det) return false;
-      const sum = el.closest("summary");
-      return !(sum && sum.parentElement === det);
+      let cur = el;
+      while (cur && cur.nodeType === 1) {
+        const det = cur.closest("details:not([open])");
+        if (!det) return false;
+        const sum = cur.closest("summary");
+        if (!(sum && sum.parentElement === det)) return true;
+        cur = det.parentElement;
+      }
+      return false;
     };
     const isHiddenSubtree = (el) => {
       if (!el || el.nodeType !== 1) return false;

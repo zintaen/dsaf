@@ -2674,7 +2674,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
       if (typeof ref !== "string" || !ref.startsWith("#/")) return ref;
       const segs = ref.slice(2).split("/").filter(Boolean).map((p) => p.replaceAll("~1", "/").replaceAll("~0", "~"));
       for (let i = segs.length; i > 0; i--) {
-        if (i < segs.length && segs[i] !== "$value") continue;
+        if (i < segs.length && segs[i] !== "$value" && segs[i] !== "value" && segs[i] !== "$extensions" && segs[i] !== "extensions") continue;
         const cand = segs.slice(0, i).filter((seg) => seg !== "$root").join(".");
         if (isFmLocal(cand, fm)) return `#/${fm}/${ref.slice(2)}`;
       }
@@ -2731,6 +2731,23 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
         }
         return rewriteModeVal(v, fm);
       };
+      const rewriteExtModeRefs = (val) => {
+        if (Array.isArray(val)) return val.map((x) => rewriteExtModeRefs(x));
+        if (val && typeof val === "object") {
+          const outObj = {};
+          for (const [ok, ov] of Object.entries(val)) {
+            if (ok === "$ref" && typeof ov === "string") {
+              outObj[ok] = rewriteModePtr(ov, fm);
+            } else if (ok.toLowerCase() === fm) {
+              outObj[ok] = rewriteModeVal(ov, fm);
+            } else {
+              outObj[ok] = rewriteExtModeRefs(ov);
+            }
+          }
+          return outObj;
+        }
+        return val;
+      };
       const copy = {};
       for (const [k, v] of Object.entries(node)) {
         if (k === "$ref" && typeof v === "string") {
@@ -2740,7 +2757,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
         } else if (k === "$value" || k === "value") {
           copy[k] = rewriteModeVal(v, fm);
         } else if (k === "$extensions" || k === "extensions") {
-          copy[k] = structuredClone(v);
+          copy[k] = rewriteExtModeRefs(v);
         } else {
           const nextSegs = k === "$root" ? pathSegs : [...pathSegs, k];
           copy[k] = v && typeof v === "object" ? qualifyParsedForFileMode(v, fm, nextSegs) : v;
@@ -3651,6 +3668,20 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
         }
       }
     }
+    const nonDefaultModes = new Set(["dark"]);
+    if (defined.__modes instanceof Set) {
+      for (const m of defined.__modes) {
+        const cm = canonKey(m);
+        if (cm && cm !== "light" && cm !== "default") nonDefaultModes.add(cm);
+      }
+    }
+    const isNonDefaultModeKey = (k) => {
+      const ck2 = canonKey(String(k || ""));
+      for (const m of nonDefaultModes) {
+        if (ck2.startsWith(`${m}.`)) return true;
+      }
+      return false;
+    };
     const isDarkModeKey = (k) => /^dark\./i.test(String(k || ""));
     const stripLightModePrefix = (k) => String(k || "").replace(/^light\./i, "");
     const noLightDefinedPrefix =
@@ -3661,11 +3692,11 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
       );
     const seenDefined = new Set();
     const shippedPairs = [...allResolvedPairs].sort(
-      (a, b) => Number(isDarkModeKey(a.figmaKey)) - Number(isDarkModeKey(b.figmaKey))
+      (a, b) => Number(isNonDefaultModeKey(a.figmaKey)) - Number(isNonDefaultModeKey(b.figmaKey))
     );
     for (const pair of shippedPairs) {
       const ck = canonKey(pair.definedKey);
-      if (pair.fromDarkCss || (isDarkModeKey(ck) && !shippedNorm.has(ck))) continue;
+      if (pair.fromDarkCss || (isNonDefaultModeKey(ck) && !shippedNorm.has(ck))) continue;
       if (seenDefined.has(ck)) continue;
       seenDefined.add(ck);
       const noLightKey = stripLightModePrefix(pair.definedKey);
@@ -3872,13 +3903,27 @@ export function compareDefinedToShipped({ tokensArg, runtimePath, codeConnectDir
     }
   }
 
+  const nonDefaultModes = new Set(["dark"]);
+  if (defined.__modes instanceof Set) {
+    for (const m of defined.__modes) {
+      const cm = canonKey(m);
+      if (cm && cm !== "light" && cm !== "default") nonDefaultModes.add(cm);
+    }
+  }
+  const isNonDefaultModeKey = (k) => {
+    const ck2 = canonKey(String(k || ""));
+    for (const m of nonDefaultModes) {
+      if (ck2.startsWith(`${m}.`)) return true;
+    }
+    return false;
+  };
   const uniqueDefined = new Map();
   const isDtcgEntryKey = (k) => defined.__dtcgKeys instanceof Set && defined.__dtcgKeys.has(k);
   const baseNoModeDefined = new Set();
   for (const [dKey, dVal] of [...defined.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
     const fullCk = canonKey(dKey);
     baseNoModeDefined.add(stripLightModePrefix(fullCk).replace(/^dark\./i, ""));
-    if (isDarkModeKey(fullCk) && !shippedNorm.has(fullCk)) continue;
+    if (isNonDefaultModeKey(fullCk) && !shippedNorm.has(fullCk)) continue;
     const noLightCk = stripLightModePrefix(fullCk);
     const bareKey = activePrefix && noLightCk.startsWith(`${activePrefix}.`) ? noLightCk.slice(activePrefix.length + 1) : noLightCk;
     const prev = uniqueDefined.get(bareKey);
@@ -6370,6 +6415,60 @@ function runSelfTest() {
       const r65EaseCmp = compareVertices({ figmaPath: r65EaseFig, tokensArg: r65EaseTok });
       assert.equal(r65EaseCmp.summary.matchedCount, 2, "R65 #14: cubic-bezier arrays must match equivalent CSS easing keywords");
       assert.equal(r65EaseCmp.summary.valueDriftCount, 1, "R65 #14: distinct easing curve must still report value drift");
+
+      // Round 66 (#11 hwb neutral gray precision, #12 split-file $extensions/modes pointers, #13 unshipped custom modes)
+      assert.equal(valuesMatch("hwb(0 50% 50%)", "#808080"), true, "R66 #11: hwb(0 50% 50%) must match #808080 without round-trip error");
+      assert.equal(valuesMatch("hwb(0 90% 10%)", "#e6e6e6"), true, "R66 #11: hwb(0 90% 10%) must match #e6e6e6");
+      assert.equal(valuesMatch({ colorSpace: "hwb", components: [0, 50, 50] }, "#808080"), true, "R66 #11: DTCG hwb object must match #808080");
+
+      const r66SplitDir = join(r65Dir, "split-ext");
+      mkdirSync(r66SplitDir, { recursive: true });
+      writeFileSync(
+        join(r66SplitDir, "light.tokens.json"),
+        JSON.stringify({
+          color: {
+            brand: { $type: "color", $value: "#1d4ed8", $extensions: { modes: { hc: "#0000ff" } } },
+            hcAlias: { $type: "color", $ref: "#/color/brand/$extensions/modes/hc" },
+          },
+        })
+      );
+      writeFileSync(
+        join(r66SplitDir, "dark.tokens.json"),
+        JSON.stringify({
+          color: {
+            brand: { $type: "color", $value: "#60a5fa", $extensions: { modes: { hc: "#93c5fd" } } },
+            onHc: { $type: "color", $ref: "#/color/brand/$extensions/modes/hc" },
+          },
+        })
+      );
+      const r66SplitLoaded = loadDefinedTokens(r66SplitDir);
+      assert.equal(r66SplitLoaded.get("light.color.hc.alias"), "#0000ff", "R66 #12: light split file $extensions pointer must resolve #0000ff");
+      assert.equal(r66SplitLoaded.get("dark.color.on.hc"), "#93c5fd", "R66 #12: dark split file $extensions pointer must resolve #93c5fd without bleed");
+
+      const r66CustomTok = join(r65Dir, "custom-modes.tokens.json");
+      const r66CustomFig = join(r65Dir, "custom-modes-fig.json");
+      const r66CustomRt = join(r65Dir, "custom-modes-rt.json");
+      writeFileSync(
+        r66CustomTok,
+        JSON.stringify({
+          color: {
+            bg: { $type: "color", $value: "#ffffff", $extensions: { modes: { dark: "#000000", "high-contrast": "#ffff00" } } },
+          },
+        })
+      );
+      writeFileSync(
+        r66CustomFig,
+        JSON.stringify({ "color.bg": "#ffffff", "dark.color.bg": "#000000", "high-contrast.color.bg": "#ffff00" })
+      );
+      writeFileSync(
+        r66CustomRt,
+        JSON.stringify({ schema: "dsaf-runtime/1", allPassed: true, files: [{ computedVars: { "--color-bg": "#ffffff" } }] })
+      );
+      const r66ShipCustom = compareDefinedToShipped({ tokensArg: r66CustomTok, runtimePath: r66CustomRt });
+      assert.equal(r66ShipCustom.summary.definedNotShippedCount, 0, "R66 #13: unshipped custom DTCG mode must not report definedNotShipped");
+      assert.equal(r66ShipCustom.summary.triangulationCoveragePct, 100);
+      const r66VertCustom = compareVertices({ figmaPath: r66CustomFig, tokensArg: r66CustomTok, runtimePath: r66CustomRt });
+      assert.equal(r66VertCustom.shippedSummary.definedNotShippedCount, 0, "R66 #13: compareVertices must skip unshipped custom mode like dark.*");
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

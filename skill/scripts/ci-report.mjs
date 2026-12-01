@@ -1976,6 +1976,8 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
       ? Boolean(collectStringSpans.collectStringSpans ?? true)
       : Boolean(collectStringSpans);
   const s = String(raw || "");
+  const lowerFp = String(optObj.filePath || "").toLowerCase();
+  const isCssOnlyScan = /\.(?:css|scss|sass|less)$/i.test(lowerFp);
   const chars = s.split("");
   const tokens = collectTokens ? [] : null;
   const stringSpans = wantStringSpans ? [] : null;
@@ -2095,9 +2097,16 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
         Boolean(kwM) &&
         /^(?:return|throw|typeof|void|delete|yield|await|export|import)$/.test(kwM[1]);
       const isInMarkupProse = isInOpenMarkupAt(i);
+      const isJsGtOp =
+        lastSig === ">" &&
+        !isInMarkupProse &&
+        !isCssOnlyScan &&
+        (!optObj.isMarkupSfc || jsBoundaryStart > 0) &&
+        !/<\/?[A-Za-z][^>\n]*>\s*$|<>\s*$/.test(lineBeforeQuote);
       const isJsValueContext =
         isJsKeywordBefore ||
         lastSig === "" ||
+        isJsGtOp ||
         /[([,:;?+&|!{<]/.test(lastSig) ||
         /=>\s*$/.test(prevWord) ||
         (lastSig === "=" && !inTagTextEq);
@@ -2126,6 +2135,7 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
             !isInMarkupProse &&
             (isStrictJsKw ||
               (isJsKeywordBefore && !/=\s*$/.test(between) && !/<\s*\/?[A-Za-z][^>]*$/.test(between)) ||
+              isJsGtOp ||
               /[([,:;?+&|!{<]/.test(lastSig) ||
               /=>\s*$/.test(prevWord) ||
               (lastSig === "=" && !inTagTextEq));
@@ -2145,6 +2155,7 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
       const effJsValueContext =
         (isJsKeywordBefore && hasClosingQuoteOnLine) ||
         lastSig === "" ||
+        isJsGtOp ||
         /[([,:;?+&|!{<]/.test(lastSig) ||
         /=>\s*$/.test(prevWord) ||
         (lastSig === "=" && !inTagTextEqFinal);
@@ -2346,9 +2357,14 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
         /\d(?:\.\d+)?%\s*$/.test(s.slice(Math.max(0, i - 32), i)));
     const tsBangWinStart = Math.max(jsBoundaryStart, i - 8256);
     const isTsBang = lastSig === "!" && isTsNonNullBang(chars.slice(tsBangWinStart, i).join(""), i - tsBangWinStart, 0);
+    const isJsColonRegexStart =
+      lastSig === ":" &&
+      !isCssOnlyScan &&
+      (!optObj.isMarkupSfc || jsBoundaryStart > 0);
     const isUnambiguousJsRegexStart =
       lastSig === "control)" ||
       lastSig === "=>" ||
+      isJsColonRegexStart ||
       (!isTsBang && /[=([,?+&|!~*%^]/.test(lastSig)) ||
       ((lastSig === "+" || lastSig === "-") && !isPostfixIncDec) ||
       /(?:^|[^\w$.])(?:return|case|default|throw|typeof|void|delete|in|of|new|yield|await|else|do)$|=>$/.test(
@@ -4092,6 +4108,70 @@ export function maskCssQuotedStringsPreservingLines(src, fillChar = " ") {
   return maskCssQuotedStringsWithStatePreservingLines(src, fillChar, null).masked;
 }
 
+export function maskCssUrlsPreservingLines(src, options = {}) {
+  const s = String(src || "");
+  const onlyWithHash = Boolean(options?.onlyWithHash);
+  const chars = s.split("");
+  let quote = null;
+  let i = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < s.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote || ch === "\n") quote = null;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i++;
+      continue;
+    }
+    if ((ch === "u" || ch === "U") && (i === 0 || !/[A-Za-z0-9_$-]/.test(s[i - 1])) && /^url\s*\(/i.test(s.slice(i, i + 16))) {
+      const openP = s.indexOf("(", i + 3);
+      let j = openP + 1;
+      let depth = 1;
+      let uq = null;
+      while (j < s.length && depth > 0) {
+        const c = s[j];
+        if (uq) {
+          if (c === "\\" && j + 1 < s.length) {
+            j += 2;
+            continue;
+          }
+          if (c === uq || c === "\n") uq = null;
+          j++;
+          continue;
+        }
+        if (c === "\\" && j + 1 < s.length) {
+          j += 2;
+          continue;
+        }
+        if (c === '"' || c === "'") {
+          uq = c;
+          j++;
+          continue;
+        }
+        if (c === "(") depth++;
+        else if (c === ")") depth--;
+        j++;
+      }
+      if (depth === 0) {
+        if (!onlyWithHash || s.slice(i, j).includes("#")) {
+          maskRangePreservingLines(chars, i, j);
+        }
+        i = j;
+        continue;
+      }
+    }
+    i++;
+  }
+  return chars.join("");
+}
+
 /**
  * Extract only CSS/style contexts from non-style UI files (`<style>`, HTML `style="..."`,
  * JSX `style={{ ... }}` / Vue `:style="..."` string literals, and `styled`/`css` template literals
@@ -4768,6 +4848,10 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
     if (closeOuter !== -1) {
       copyStringLiteralsPreservingLines(sForCtx, openOuter + 1, closeOuter, copyCssSpanMasked, { statefulCssQuotes: true });
     }
+  }
+  for (const m of sForCtx.matchAll(/(?<![a-zA-Z0-9_-])style:(?:--[a-zA-Z0-9_-]+|[a-z][a-z0-9-]*)(?<imp>\|important)(?=\s*(?:[\s/>]|$))/gi)) {
+    if (!inRealTagAttrNamePos(m.index)) continue;
+    copyDirectiveImportant(m);
   }
   const skipTsGenericArgs = (startCur) => {
     let cur = startCur;
@@ -9643,6 +9727,56 @@ function runSelfTest() {
       assert.equal(r65Ignores.length, 1, "R65 #17: parseInlineIgnores must detect template ignore outside quoted CSS string");
       assert.equal(r65Ignores[0].ruleId, "dsaf/important-override");
       assert.equal(r65Ignores[0].targetLine, 4);
+
+      // Round 66 (#1/#2/#3 balanced maskCssUrlsPreservingLines, #8 Svelte shorthand style:|important, #14 regex after ':', #16 string after '>')
+      const r66UrlSrc = "body { background: url(/img?c=rgb(1,2,3)&fb=#ff00aa); border: url(/img?transition:all); }";
+      const r66MaskedAll = maskCssUrlsPreservingLines(r66UrlSrc);
+      assert.doesNotMatch(r66MaskedAll, /ff00aa|transition:all/, "R66 #1/#2: balanced maskCssUrlsPreservingLines must blank nested-paren and transition url()");
+      const r66MaskedHash = maskCssUrlsPreservingLines(r66UrlSrc, { onlyWithHash: true });
+      assert.doesNotMatch(r66MaskedHash, /ff00aa/, "R66 #2: onlyWithHash must still mask url() containing nested parens and #");
+      assert.match(r66MaskedHash, /transition:all/, "R66 #1: onlyWithHash must keep non-# url()");
+
+      const r66SvelteShorthand = extractImportantStyleSurfacePreservingLines("<div style:color|important />", false, {
+        filePath: "Comp.svelte",
+        isMarkupSfc: true,
+        braceExprs: true,
+      });
+      assert.match(r66SvelteShorthand, /!important/, "R66 #8: Svelte shorthand style:color|important without '=' must emit !important");
+
+      const r66SpoofInput = 'const cfg = { re: /a: "/, msg: "/* dsaf-ignore dsaf/hardcoded-color -- spoofed inside string */", c: "#ff00aa" };\n';
+      assert.deepEqual(
+        parseInlineIgnores(r66SpoofInput, { filePath: "app.ts" }),
+        [],
+        "R66 #14: regex literal after ':' with ': \"' must not invert string scanning or spoof waivers"
+      );
+      assert.equal(
+        computeJsOuterStringSpans(r66SpoofInput, { filePath: "app.ts" }).length,
+        2,
+        "R66 #14: both real string literals after /a: \"/ must remain outer strings"
+      );
+      const r66TernaryRegex = "const m = ok ? /x/ : /k: '/.test(v); const cls = 'bg-[#ff00aa] // keep';\n";
+      assert.match(
+        stripCommentsPreservingLines(r66TernaryRegex, { filePath: "app.ts" }),
+        /bg-\[#ff00aa\] \/\/ keep/,
+        "R66 #14: regex literal in ternary ':' branch must preserve trailing single-quoted string"
+      );
+      const r66HtmlCommentRe = 'const r = { re: /<!--tag-->/, c: "/* ok */" };\n';
+      assert.equal(
+        computeJsOuterStringSpans(r66HtmlCommentRe, { filePath: "app.ts" }).length,
+        1,
+        "R66 #14: regex literal containing <!--...--> after ':' must close properly"
+      );
+
+      assert.deepEqual(
+        computeJsOuterStringSpans("const ok = x > 'text-xs';", { filePath: "a.ts" }),
+        [[15, 24]],
+        "R66 #16: single-quoted string ending in s/n directly after '>' must be extracted in JS/TS"
+      );
+      assert.deepEqual(
+        computeJsOuterStringSpans("<p>'90s</p>", { filePath: "a.html" }),
+        [],
+        "R66 #16: apostrophe after HTML '>' must remain unquoted prose"
+      );
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

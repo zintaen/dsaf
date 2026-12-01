@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { cleanStyleBlockTextPreservingLines, exitAfterStdoutFlush, extractRealStyleBlocks, isDirectCliEntry, maskRangePreservingLines, offsetToLine, splitTopLevelCommas, stripCommentsPreservingLines } from "./ci-report.mjs";
+import { cleanStyleBlockTextPreservingLines, exitAfterStdoutFlush, extractRealStyleBlocks, isDirectCliEntry, maskCssUrlsPreservingLines, maskRangePreservingLines, offsetToLine, splitTopLevelCommas, stripCommentsPreservingLines } from "./ci-report.mjs";
 import {
   analyzeTailwindOutline,
   checkTarget,
@@ -927,10 +927,10 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       const effSel = blk.resolvedSelector || blk.selector;
       const bodyOffset = slice.baseOffset + blk.bodyStart;
       const maskedBody = maskCssQuotedStringsPreservingLines(blk.body);
-      const cssDeclBody = maskAtApplyDeclsPreservingLines(maskedBody);
+      const cssDeclBody = maskAtApplyDeclsPreservingLines(maskCssUrlsPreservingLines(maskedBody));
 
       if (transLines.size > 0) {
-        for (const m of cssDeclBody.matchAll(/(?<![a-zA-Z0-9_$-])(transition(?:-property)?)\s*:\s*((?:[^#\n{};]|#\{[^{}\n]*\}|#(?!\{))*)/gi)) {
+        for (const m of cssDeclBody.matchAll(/(?<![a-zA-Z0-9_$@-])(transition(?:-property)?)\s*:\s*((?:[^#\n{};]|#\{[^{}\n]*\}|#(?!\{))*)/gi)) {
           if (!/(?<![a-zA-Z0-9_$-])all(?![a-zA-Z0-9_-])/i.test(stripCssParens(m[2]))) continue;
           const ln = offsetToLine(cleanComments, bodyOffset + m.index);
           if (!transLines.has(ln)) continue;
@@ -987,7 +987,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       }
 
       if (vwLines.size > 0) {
-        for (const m of cssDeclBody.matchAll(/(?<![a-zA-Z0-9_$-])(((?:min-|max-)?(?:width|inline-size))\s*:\s*100vw\b)([^;{}]*)/gi)) {
+        for (const m of cssDeclBody.matchAll(/(?<![a-zA-Z0-9_$@-])(((?:min-|max-)?(?:width|inline-size))\s*:\s*100vw\b)([^;{}]*)/gi)) {
           const ln = offsetToLine(cleanComments, bodyOffset + m.index);
           if (!vwLines.has(ln)) continue;
           const tailTrim = (m[3] || "").trim();
@@ -1636,37 +1636,65 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     if (remaining.length === 0) {
       skipped.length = 0;
     } else {
-      const shiftedLineAt = (origLine) => {
-        let origOff = 0;
-        if (origLine > 1) {
-          let ln = 1;
-          origOff = raw.length;
+      const lineBounds = (lineNum) => {
+        let start = 0;
+        let ln = 1;
+        if (lineNum > 1) {
+          start = raw.length;
           for (let k = 0; k < raw.length; k++) {
             if (raw[k] === "\n") {
               ln++;
-              if (ln === origLine) {
-                origOff = k + 1;
+              if (ln === lineNum) {
+                start = k + 1;
                 break;
               }
             }
           }
         }
-        let delta = 0;
+        let end = raw.indexOf("\n", start);
+        if (end === -1) end = raw.length;
+        return { start, end };
+      };
+      const shiftedRangeAt = (origLine) => {
+        const { start: lineStart, end: lineEnd } = lineBounds(origLine);
+        let deltaBefore = 0;
+        let minSame = 0;
+        let maxSame = 0;
         for (const ed of applied) {
-          if (ed.end <= origOff) {
-            delta += (ed.replacement.split("\n").length - 1) - (raw.slice(ed.start, ed.end).split("\n").length - 1);
+          const d = (ed.replacement.split("\n").length - 1) - (raw.slice(ed.start, ed.end).split("\n").length - 1);
+          if (ed.end <= lineStart) {
+            deltaBefore += d;
+          } else if (ed.start <= lineEnd) {
+            const spanRemovedBefore = ed.start < lineStart ? raw.slice(ed.start, lineStart).split("\n").length - 1 : 0;
+            const localDelta = d + spanRemovedBefore;
+            minSame += Math.min(0, d);
+            maxSame += Math.max(0, ed.start < lineStart ? localDelta : d);
           }
         }
-        return origLine + delta;
+        return { low: origLine + deltaBefore + minSame, high: origLine + deltaBefore + maxSame };
       };
-      for (let si = skipped.length - 1; si >= 0; si--) {
-        const sk = skipped[si];
-        const shiftedLine = shiftedLineAt(sk.line);
-        const ruleRem = remaining.filter((f) => f.ruleId === sk.ruleId);
-        if (ruleRem.length === 0 || !ruleRem.some((f) => Math.abs(f.line - shiftedLine) <= 25)) {
-          skipped.splice(si, 1);
+      const remPool = remaining.slice();
+      const keptSkipped = [];
+      for (const sk of skipped) {
+        const { low, high } = shiftedRangeAt(sk.line);
+        let remIdx = remPool.findIndex((f) => f.ruleId === sk.ruleId && f.line === low);
+        if (remIdx === -1) {
+          remIdx = remPool.findIndex((f) => f.ruleId === sk.ruleId && f.line >= low && f.line <= high);
+        }
+        if (remIdx !== -1) {
+          const matched = remPool[remIdx];
+          remPool.splice(remIdx, 1);
+          Object.defineProperty(sk, Symbol.for("dsaf.fixFloor.postLine"), {
+            value: matched.line,
+            enumerable: false,
+            configurable: true,
+            writable: true,
+          });
+          keptSkipped.push(sk);
         }
       }
+      skipped.length = 0;
+      skipped.push(...keptSkipped);
     }
   }
   return {
@@ -1767,7 +1795,19 @@ export function planFloorFixes(target = ".", options = {}) {
     const plan = buildFileFixPlan(absFile, relOrPath, findings, ruleFilter, externalCssBlocks);
     if (!plan) continue;
     if (plan.skipped.length > 0) {
-      manualSkipped.push(...plan.skipped.map((s) => ({ file: relOrPath, ...s })));
+      const postLineSym = Symbol.for("dsaf.fixFloor.postLine");
+      for (const s of plan.skipped) {
+        const entry = { file: relOrPath, ...s };
+        if (typeof s[postLineSym] === "number") {
+          Object.defineProperty(entry, postLineSym, {
+            value: s[postLineSym],
+            enumerable: false,
+            configurable: true,
+            writable: true,
+          });
+        }
+        manualSkipped.push(entry);
+      }
     }
     if (plan.changed) {
       if (filePlans.length < maxFiles) {
@@ -1828,6 +1868,13 @@ export function applyFloorFixes(target = ".", options = {}) {
     modified.push({ file: fp.rel, patchesApplied: fp.patchCount, patches: fp.patches });
   }
 
+  const postLineSym = Symbol.for("dsaf.fixFloor.postLine");
+  const modifiedSet = new Set(modified.map((m) => m.file));
+  const postManualSkipped = plan.manualSkipped.map((m) => ({
+    ...m,
+    line: modifiedSet.has(m.file) ? m[postLineSym] ?? m.line : m.line,
+  }));
+
   const post = checkTarget(target, { tier: "floor", dsCss: options.dsCss });
   return {
     version: FIX_VERSION,
@@ -1839,7 +1886,7 @@ export function applyFloorFixes(target = ".", options = {}) {
     patchesApplied: modified.reduce((n, f) => n + f.patchesApplied, 0),
     backups,
     protectedSkipped: plan.protectedSkipped,
-    manualSkipped: plan.manualSkipped,
+    manualSkipped: postManualSkipped,
     files: modified,
   };
 }
@@ -3235,6 +3282,38 @@ function runSelfTest() {
       assert.equal(r65ImpResetRes.afterFloor, 0, "R65 #8: focus-visible:ring-2 remediation must leave afterFloor=0");
       assert.equal(r65ImpResetRes.patchesApplied, 1);
       assert.deepEqual(r65ImpResetRes.manualSkipped, [], "R65 #8: resolved focus-ring rule must not report stale !important manualSkipped");
+
+      // Round 66 (#1 unquoted url() Floor mask, #7 exact shifted manualSkipped line, #9 Less @width/@transition safety)
+      const r66UrlSafe = join(r63Dir, "url-safe.css");
+      writeFileSync(
+        r66UrlSafe,
+        ".a { background: url(/img?transition:all); }\n.b { background: url(/img?width:100vw); }\n.c { background: url(/img?outline:none); }\n"
+      );
+      const r66UrlRes = applyFloorFixes(r66UrlSafe, { dryRun: false });
+      assert.equal(r66UrlRes.beforeFloor, 0, "R66 #1: unquoted url() containing CSS tokens must report beforeFloor=0");
+      assert.equal(r66UrlRes.patchesApplied, 0, "R66 #1: unquoted url() must never be mutated by fix-floor");
+
+      const r66SkipShift = join(r63Dir, "skip-shift.css");
+      writeFileSync(
+        r66SkipShift,
+        [
+          ".btn { @apply focus:outline-none focus:ring-0; }",
+          ".btn:focus { outline: none; }",
+          ".other:is(a, b):focus { outline: none; }",
+        ].join("\n") + "\n"
+      );
+      const r66SkipRes = applyFloorFixes(r66SkipShift, { dryRun: false });
+      assert.equal(r66SkipRes.afterFloor, 1, "R66 #7: complex selector must remain unpatched");
+      assert.equal(r66SkipRes.manualSkipped.length, 1, "R66 #7: remediated line-1 skip must be pruned");
+      assert.equal(r66SkipRes.manualSkipped[0].line, 4, "R66 #7: remaining skip must report post-patch line 4");
+
+      const r66LessVars = join(r63Dir, "less-vars.css");
+      writeFileSync(r66LessVars, ".box { @width: 100vw; width: 100vw; @transition: all 0.2s; transition: all 0.2s; }\n");
+      const r66LessRes = applyFloorFixes(r66LessVars, { dryRun: false });
+      assert.equal(r66LessRes.patchesApplied, 2, "R66 #9: Less @width/@transition variables must not be counted or rewritten");
+      const r66LessContent = readFileSync(r66LessVars, "utf8");
+      assert.match(r66LessContent, /@width:\s*100vw;/, "R66 #9: Less @width must remain untouched");
+      assert.match(r66LessContent, /@transition:\s*all 0\.2s;/, "R66 #9: Less @transition must remain untouched");
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");
