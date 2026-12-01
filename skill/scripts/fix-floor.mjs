@@ -484,7 +484,9 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       }
     }
     const bodyWithoutOutline = bodyChars.join("").trim();
-    const hasOtherStylesOrNested = bodyWithoutOutline.length > 0 || (typeof blk.fullBody === "string" && blk.fullBody !== blk.body);
+    const hasJsxDynamicBody = Boolean(opts.isJsxStyle) && /\$\{/.test(raw.slice(bodyStartAbs, bodyEndAbs));
+    const hasOtherStylesOrNested =
+      bodyWithoutOutline.length > 0 || (typeof blk.fullBody === "string" && blk.fullBody !== blk.body) || hasJsxDynamicBody;
     const hasImportantOutline = outMatches.some((o) => o.isImportant);
     const hasNonFocusBranch = branches.some((b) => !hasFocusOutsideNot(b));
     if (hasImportantOutline && (hasOtherStylesOrNested || hasNonFocusBranch)) {
@@ -603,7 +605,29 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       );
     };
     const missingFv = uniqueFv.filter((fvSel) => !hasExistingFv(fvSel));
-    const fvRule = `\n${indent}${missingFv.join(", ")} { outline: 2px solid var(--focus, currentColor); outline-offset: 2px; }`;
+    const isBlockedByCascadeImportant =
+      !canRewriteSelector &&
+      missingFv.some((fvSel) => {
+        const fvBases = new Set(resolvedTargetsForFv(fvSel).map(normBaseKey).filter(Boolean));
+        return allCandidateBlocks.some((other) => {
+          if (other === blk || directPatchedFvBody.has(other) || !conditionsCover(other, blk)) return false;
+          const oRem = findOutlineRemovals(other.body);
+          if (!oRem.some((om) => om.isImportant)) return false;
+          return splitTopLevelCommas(other.resolvedSelector || other.selector || "").some(
+            (ob) => !/(?<!\\):not\([^)]*:focus-visible[^)]*\)/i.test(ob) && fvBases.has(normBaseKey(ob))
+          );
+        });
+      });
+    if (isBlockedByCascadeImportant) {
+      skipped.push({
+        line: ruleLine,
+        ruleId: "dsaf/no-outline-none-naked",
+        reason: "!important outline reset in cascade cannot be overridden cleanly without !important — review manually",
+      });
+      continue;
+    }
+    const fvSep = opts.isSingleLineJsString ? " " : `\n${indent}`;
+    const fvRule = `${fvSep}${missingFv.join(", ")} { outline: 2px solid var(--focus, currentColor); outline-offset: 2px; }`;
     if (canRewriteSelector) {
       edits.push({
         start: selStartAbs,
@@ -649,7 +673,7 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
             } else {
               entry.selectors = keptSelectors;
               entry.normTargets = new Set(keptSelectors.flatMap((s) => entry.resolvedFor(s)));
-              entry.edit.replacement = `\n${entry.indent}${keptSelectors.join(", ")} { outline: 2px solid var(--focus, currentColor); outline-offset: 2px; }`;
+              entry.edit.replacement = `${entry.fvSep ?? `\n${entry.indent}`}${keptSelectors.join(", ")} { outline: 2px solid var(--focus, currentColor); outline-offset: 2px; }`;
               entry.edit.summary = `Insert visible :focus-visible fallback for ${keptSelectors.join(", ")}`;
             }
           }
@@ -676,6 +700,7 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
         blockEndAbs,
         blkOrder,
         indent,
+        fvSep,
       });
     }
   }
@@ -712,7 +737,15 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     cssSlices.push({ text: cleanComments, baseOffset: 0, isScoped: false });
   } else {
     for (const blk of extractRealStyleBlocks(cleanComments, null, markupOpts)) {
-      cssSlices.push({ text: cleanStyleBlockTextPreservingLines(blk.text, blk.isJsxStyle), baseOffset: blk.bodyStart, isScoped: Boolean(blk.isScoped) });
+      const jsxStyleTrim = blk.isJsxStyle ? blk.text.replace(/^\s*\{\s*/, "") : "";
+      const isSingleLineJsString = Boolean(blk.isJsxStyle && (jsxStyleTrim.startsWith('"') || jsxStyleTrim.startsWith("'")));
+      cssSlices.push({
+        text: cleanStyleBlockTextPreservingLines(blk.text, blk.isJsxStyle),
+        baseOffset: blk.bodyStart,
+        isScoped: Boolean(blk.isScoped),
+        isJsxStyle: Boolean(blk.isJsxStyle),
+        isSingleLineJsString,
+      });
       styleRanges.push([blk.openStart, blk.closeEnd]);
     }
   }
@@ -759,9 +792,13 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           const nextNonWs = /^\s*(\S?)/.exec(restInBody)?.[1] || "";
           const terminatedHere = nextNonWs === ";" || nextNonWs === "";
           const prop = m[1].toLowerCase();
+          const valStartAbs = bodyOffset + m.index + m[0].indexOf(m[2]);
+          const valEndAbs = bodyOffset + m.index + m[0].length;
+          const rawValSlice = raw.slice(valStartAbs, valEndAbs);
+          const hasDynamicInterp = Boolean(slice.isJsxStyle) && /\$\{/.test(rawValSlice);
           const val = blk.body.slice(m.index + m[0].indexOf(m[2]), m.index + m[0].length).trim();
           let replacement = null;
-          if (terminatedHere) {
+          if (!hasDynamicInterp && terminatedHere) {
             const impM = /\s*!\s*important$/i.exec(val);
             const imp = impM ? " !important" : "";
             const cleanVal = (impM ? val.slice(0, impM.index) : val).trim();
@@ -792,7 +829,11 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             skipped.push({
               line: ln,
               ruleId: "dsaf/no-transition-all",
-              reason: terminatedHere ? "multi-value transition shorthand" : "multiline transition declaration — review manually",
+              reason: hasDynamicInterp
+                ? "dynamic template interpolation in transition — review manually"
+                : terminatedHere
+                ? "multi-value transition shorthand"
+                : "multiline transition declaration — review manually",
             });
           }
         }
@@ -803,7 +844,9 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           const ln = offsetToLine(cleanComments, bodyOffset + m.index);
           if (!vwLines.has(ln)) continue;
           const tailTrim = (m[3] || "").trim();
-          if (tailTrim === "" || /^!\s*important$/i.test(tailTrim)) {
+          const rawMatchSlice = raw.slice(bodyOffset + m.index, bodyOffset + m.index + m[0].length);
+          const hasDynamicInterp = Boolean(slice.isJsxStyle) && /\$\{/.test(rawMatchSlice);
+          if (!hasDynamicInterp && (tailTrim === "" || /^!\s*important$/i.test(tailTrim))) {
             edits.push({
               start: bodyOffset + m.index,
               end: bodyOffset + m.index + m[1].length,
@@ -816,7 +859,9 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             skipped.push({
               line: ln,
               ruleId: "dsaf/no-100vw",
-              reason: "compound 100vw expression — review manually",
+              reason: hasDynamicInterp
+                ? "dynamic template interpolation in 100vw — review manually"
+                : "compound 100vw expression — review manually",
             });
           }
         }
@@ -1158,6 +1203,8 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         blocks: cssBlocks,
         docBlocks: slice.isScoped ? [...allScopedDocBlocks, ...allUnscopedDocBlocks] : allUnscopedDocBlocks,
         checker: isSelectorSafeForOutlineNone,
+        isSingleLineJsString: Boolean(slice.isSingleLineJsString),
+        isJsxStyle: Boolean(slice.isJsxStyle),
       });
       edits.push(...fPlan.edits);
       skipped.push(...fPlan.skipped);
@@ -2866,6 +2913,44 @@ function runSelfTest() {
     const r60TsxAfter = readFileSync(r60Tsx, "utf8");
     assert.match(r60TsxAfter, /\/\* \.dead \{ transition: all 200ms; \} \*\//, "R60 #3: <style jsx> comment must stay untouched");
     assert.match(r60TsxAfter, /\.btn \{ transition: color 200ms,/, "R60 #3: <style jsx> live .btn transition: all must be patched");
+
+    // R61 (#1 single-line quoted <style jsx> focus insert, #2 <style jsx> template interpolation, #8 cascade !important block):
+    {
+      const r61Dir = join(scratch, "r61-fixes");
+      mkdirSync(r61Dir, { recursive: true });
+      const styleDqFile = join(r61Dir, "StyleDq.jsx");
+      writeFileSync(styleDqFile, 'export const A = () => <style jsx>{".btn:focus { outline: none; }"}</style>;\n');
+      const dqRes = applyFloorFixes(styleDqFile, { dryRun: false });
+      assert.equal(dqRes.afterFloor, 0, "R61 #1: single-line <style jsx>{\"...\"} must remediate cleanly to 0 Floor");
+      const dqAfter = readFileSync(styleDqFile, "utf8");
+      assert.match(
+        dqAfter,
+        /^export const A = \(\) => <style jsx>\{"[^"\n]*:focus:not\(:focus-visible\)[^"\n]*:focus-visible[^"\n]*"\}<\/style>;\n$/,
+        `R61 #1: quoted <style jsx> must not inject raw newline into string literal: ${dqAfter}`
+      );
+
+      const styleTplFile = join(r61Dir, "StyleTpl.tsx");
+      const tplOrig = "export const B = ({ t }: { t: string }) => <style jsx>{`.box { transition: all ${t} ease; }`}</style>;\n";
+      writeFileSync(styleTplFile, tplOrig);
+      const tplRes = applyFloorFixes(styleTplFile, { dryRun: false });
+      assert.equal(tplRes.patchesApplied, 0, "R61 #2: <style jsx> transition: all ${t} must not delete interpolation");
+      assert.ok(tplRes.manualSkipped.length >= 1, "R61 #2: <style jsx> interpolated transition: all must report manualSkipped");
+      assert.equal(readFileSync(styleTplFile, "utf8"), tplOrig, "R61 #2: original ${t} source must remain intact");
+
+      const impDir = join(r61Dir, "cascade-imp");
+      mkdirSync(impDir, { recursive: true });
+      const dsImpFile = join(impDir, "ds.css");
+      const appImpFile = join(impDir, "app.css");
+      const appImpOrig = ".btn:focus { outline: none; color: red; }\n";
+      writeFileSync(dsImpFile, ".btn { outline: none !important; }\n");
+      writeFileSync(appImpFile, appImpOrig);
+      const impRes = applyFloorFixes(appImpFile, { dryRun: false, dsCss: [dsImpFile] });
+      assert.equal(impRes.beforeFloor, 1);
+      assert.equal(impRes.afterFloor, 1);
+      assert.equal(impRes.patchesApplied, 0, "R61 #8: unrecoverable cascade !important must not emit ineffective non-!important :focus-visible rule");
+      assert.equal(impRes.manualSkipped.length, 1, "R61 #8: cascade !important block must record manualSkipped");
+      assert.equal(readFileSync(appImpFile, "utf8"), appImpOrig, "R61 #8: app.css must stay unmodified when skipped");
+    }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");
     return 0;

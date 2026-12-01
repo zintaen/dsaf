@@ -2600,6 +2600,17 @@ async function auditGeometryApcaInventoryAndSlop(page, isMobile) {
           const layoutW = isSingleBox ? el.offsetWidth : hostSx > 0 ? r.width / hostSx : r.width;
           const layoutH = isSingleBox ? el.offsetHeight : hostSy > 0 ? r.height / hostSy : r.height;
           const candidates = [{ w: r.width, h: r.height }];
+          if (el.tagName === "INPUT" || el.tagName === "SELECT" || el.tagName === "TEXTAREA") {
+            const lblSet = new Set(Array.from(el.labels || []));
+            const wrapLbl = typeof el.closest === "function" ? el.closest("label") : null;
+            if (wrapLbl) lblSet.add(wrapLbl);
+            for (const lbl of lblSet) {
+              if (!lbl || lbl === el || lbl.control !== el || !visible(lbl)) continue;
+              if (String(getComputedStyle(lbl).pointerEvents || "").toLowerCase() === "none") continue;
+              const lr = lbl.getBoundingClientRect();
+              if (lr.width > 0 && lr.height > 0) candidates.push({ w: lr.width, h: lr.height });
+            }
+          }
           const hostIsCb = cs.position !== "static" || isFixedContainingBlock(cs);
           const toPseudoPx = (val, refPx) => {
             const s = String(val || "").trim().toLowerCase();
@@ -2974,6 +2985,7 @@ async function auditGeometryApcaInventoryAndSlop(page, isMobile) {
     if (mobile && vw <= 480) {
       for (const hdr of document.querySelectorAll("header")) {
         if (!visible(hdr)) continue;
+        if (hdr.closest("article, aside, main, nav, section") && (hdr.getAttribute("role") || "").toLowerCase() !== "banner") continue;
         headerHeight = Math.max(headerHeight, Math.round(hdr.getBoundingClientRect().height));
       }
     }

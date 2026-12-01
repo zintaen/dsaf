@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { assertWritableOutputFile, isDirectCliEntry } from "./ci-report.mjs";
+import { assertWritableOutputFile, escMdCell, formatMdCodeSpan, isDirectCliEntry } from "./ci-report.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 
 export const PERSONAS_VERSION = "0.9.3";
@@ -537,10 +537,9 @@ export function formatPersonasMarkdown(report) {
     "| ID | Persona | Axis | Source | Viewport / Context | Core Goal |",
     "|---|---|---|---|---|---|",
   ];
-  const escCell = (s) => String(s || "").replace(/\|/g, "\\|").replace(/[\r\n]+/g, " ");
   for (const p of report.personas) {
     lines.push(
-      `| \`${escCell(p.id)}\` | **${escCell(p.name)}** | ${escCell(p.axis)} | \`${escCell(p.source || "signal")}\` | ${escCell(p.viewport)} (${escCell(p.network)}) | ${escCell(p.goal)} |`
+      `| ${formatMdCodeSpan(p.id, true)} | **${escMdCell(p.name)}** | ${escMdCell(p.axis)} | ${formatMdCodeSpan(p.source || "signal", true)} | ${escMdCell(p.viewport)} (${escMdCell(p.network)}) | ${escMdCell(p.goal)} |`
     );
   }
   lines.push("", "## Seeded Evaluation Journeys", "");
@@ -743,6 +742,37 @@ function runSelfTest() {
     writeFileSync(r32OutsideSecret, JSON.stringify({ personas: [{ name: "Secret External Persona", axis: "Ext" }] }));
     symlinkSync(r32OutsideSecret, join(r32EscCustomRepo, ".dsaf/personas.custom.json"));
     assert.throws(() => generatePersonas(r32EscCustomRepo), /escapes target directory/i);
+
+    // Round 61 (#20 Markdown table cell & code span escaping):
+    const r61Md = formatPersonasMarkdown({
+      repository: "r61",
+      version: PERSONAS_VERSION,
+      depth: "auto",
+      personaCount: 1,
+      uncapped: true,
+      recommendedMode: "P",
+      surfaceMode: "app",
+      t2MockRequired: false,
+      customPersonaCount: 1,
+      seededJourneys: [],
+      cognitiveWalkthroughQuestions: COGNITIVE_WALKTHROUGH_QUESTIONS,
+      personas: [
+        {
+          id: "P`99",
+          name: "Ops\\|Lead",
+          axis: "Custom: A\\|B",
+          source: "team`x",
+          viewport: "1440x900",
+          network: "Normal",
+          goal: "Check a\\|b",
+        },
+      ],
+    });
+    const r61Row = r61Md.split("\n").find((ln) => ln.includes("Ops")) || "";
+    assert.ok(r61Row.includes("`` P`99 ``") || r61Row.includes("``P`99``"), `R61 #20: id backtick must be fenced cleanly: ${r61Row}`);
+    assert.ok(r61Row.includes("`` team`x ``") || r61Row.includes("``team`x``"), `R61 #20: source backtick must be fenced cleanly: ${r61Row}`);
+    assert.match(r61Row, /Ops\\\\\\\|Lead/, `R61 #20: pre-escaped backslash+pipe must keep pipe escaped: ${r61Row}`);
+    assert.match(r61Row, /Check a\\\\\\\|b/, `R61 #20: goal pre-escaped backslash+pipe must keep pipe escaped: ${r61Row}`);
 
     console.log(`DSAF_PERSONAS_SELF_TEST_PASSED (uncapped signal scaling: quick=5, auto=${autoRes.personaCount}, deep+custom=${dsPersonas.personaCount})`);
     return 0;

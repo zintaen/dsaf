@@ -2568,9 +2568,33 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
       }
       return copy;
     };
+    const materializeInheritedTypes = (node, inheritedType = "") => {
+      if (!node || typeof node !== "object" || Array.isArray(node)) return node;
+      const ownType = String(node.$type || (typeof node.type === "string" ? node.type : "") || "").trim();
+      const effType = ownType || inheritedType;
+      if (isRawTokenLeaf(node)) {
+        const leaf = structuredClone(node);
+        if (effType && !leaf.$type && !leaf.type) leaf.$type = effType;
+        return leaf;
+      }
+      const hasExtends = typeof node.$extends === "string";
+      const outNode = {};
+      for (const [k, v] of Object.entries(node)) {
+        if ((k === "$type" || (k === "type" && typeof v === "string")) && !hasExtends) continue;
+        if (k === "$extensions" || k === "extensions" || k.startsWith("$")) {
+          outNode[k] = v && typeof v === "object" ? structuredClone(v) : v;
+        } else if (v && typeof v === "object" && !Array.isArray(v)) {
+          outNode[k] = materializeInheritedTypes(v, effType);
+        } else {
+          outNode[k] = v;
+        }
+      }
+      return outNode;
+    };
     const combinedRawTree = {};
     for (const { parsed, fileMode } of rawJsonEntries) {
-      const qualified = fileMode ? qualifyParsedForFileMode(parsed, fileMode) : parsed;
+      const typed = materializeInheritedTypes(parsed);
+      const qualified = fileMode ? qualifyParsedForFileMode(typed, fileMode) : typed;
       const rootForMerge = fileMode ? { [fileMode]: qualified } : qualified;
       mergeRawTokenTrees(combinedRawTree, rootForMerge);
     }
@@ -2844,8 +2868,37 @@ export function scanCodeConnect(codeConnectDir) {
     for (const m of cleanTxt.matchAll(/\bexport\s+default\s*\{/g)) {
       let cur = m.index + m[0].length;
       let depth = 1;
+      let pD = 0;
+      let brD = 0;
       let q = null;
-      const objTopChars = [];
+      let entryStart = cur;
+      const topEntries = [];
+      const skipTplExpr = (openBraceIdx) => {
+        let j = openBraceIdx + 1;
+        let bDepth = 1;
+        let iq = null;
+        while (j < cleanTxt.length && bDepth > 0) {
+          const ic = cleanTxt[j];
+          if (iq) {
+            if (ic === "\\" && j + 1 < cleanTxt.length) {
+              j += 2;
+              continue;
+            }
+            if (iq === "`" && ic === "$" && j + 1 < cleanTxt.length && cleanTxt[j + 1] === "{") {
+              j = skipTplExpr(j + 1);
+              continue;
+            }
+            if (ic === iq || (iq !== "`" && ic === "\n")) iq = null;
+            j++;
+            continue;
+          }
+          if (ic === '"' || ic === "'" || ic === "`") iq = ic;
+          else if (ic === "{") bDepth++;
+          else if (ic === "}") bDepth--;
+          j++;
+        }
+        return j;
+      };
       while (cur < cleanTxt.length && depth > 0) {
         const ch = cleanTxt[cur];
         if (q) {
@@ -2853,26 +2906,41 @@ export function scanCodeConnect(codeConnectDir) {
             cur += 2;
             continue;
           }
+          if (q === "`" && ch === "$" && cur + 1 < cleanTxt.length && cleanTxt[cur + 1] === "{") {
+            cur = skipTplExpr(cur + 1);
+            continue;
+          }
           if (ch === q || (q !== "`" && ch === "\n")) q = null;
-          if (depth === 1) objTopChars.push(ch);
           cur++;
           continue;
         }
         if (ch === '"' || ch === "'" || ch === "`") {
           q = ch;
-          if (depth === 1) objTopChars.push(ch);
         } else if (ch === "{") {
           depth++;
         } else if (ch === "}") {
           depth--;
-        } else if (depth === 1) {
-          objTopChars.push(ch);
+          if (depth === 0) {
+            topEntries.push(cleanTxt.slice(entryStart, cur));
+            break;
+          }
+        } else if (ch === "(") {
+          pD++;
+        } else if (ch === ")") {
+          pD = Math.max(0, pD - 1);
+        } else if (ch === "[") {
+          brD++;
+        } else if (ch === "]") {
+          brD = Math.max(0, brD - 1);
+        } else if (ch === "," && depth === 1 && pD === 0 && brD === 0) {
+          topEntries.push(cleanTxt.slice(entryStart, cur));
+          entryStart = cur + 1;
         }
         cur++;
       }
-      const topOnly = objTopChars.join("");
-      for (const idM of topOnly.matchAll(/(?:^|[,{;\s])(?:["']id["']|\bid\b)\s*:\s*["']([A-Za-z0-9_.-]+)["']/g)) {
-        found.add(idM[1]);
+      for (const rawEntry of topEntries) {
+        const idM = /^(?:["']id["']|id)\s*:\s*(["'])([A-Za-z0-9_.-]+)\1(?:\s+(?:as|satisfies)\s+[^,;]+)?$/ .exec(rawEntry.trim());
+        if (idM) found.add(idM[2]);
       }
     }
 
@@ -5570,6 +5638,39 @@ function runSelfTest() {
       assert.equal(r59ArrCmp.summary.figmaVariables, 2);
       assert.equal(r59ArrCmp.summary.matchedCount, 2, "R59 #6: unwrapped array variables must match CSS tokens");
       assert.equal(r59ArrCmp.summary.codeOnlyCount, 0);
+    }
+
+    // R61 #15 (sibling file $type inheritance isolation) & #19 (Code Connect export default quoted strings):
+    {
+      const r61TokDir = join(scratch, "r61-multi-type");
+      mkdirSync(r61TokDir, { recursive: true });
+      const r61Fig = join(scratch, "r61-multi-type.fig.json");
+      writeFileSync(
+        join(r61TokDir, "a.tokens.json"),
+        JSON.stringify({ $type: "fontWeight", weights: { bold: { $value: 700 } } })
+      );
+      writeFileSync(
+        join(r61TokDir, "b.tokens.json"),
+        JSON.stringify({ $type: "dimension", spacing: { md: { $value: 16 } } })
+      );
+      writeFileSync(r61Fig, JSON.stringify({ "weights.bold": "700", "spacing.md": "16px" }));
+      const r61Cmp = compareVertices({ figmaPath: r61Fig, tokensArg: r61TokDir });
+      assert.equal(r61Cmp.summary.matchedCount, 2, "R61 #15: sibling root $type must not clobber unitless dimension across files");
+      assert.equal(r61Cmp.summary.valueDriftCount, 0, "R61 #15: b.tokens.json unitless dimension '16' must match Figma '16px'");
+
+      const r61CcDir = join(scratch, "r61-cc-export");
+      mkdirSync(r61CcDir, { recursive: true });
+      writeFileSync(
+        join(r61CcDir, "Badge.figma.tsx"),
+        [
+          "export default {",
+          '  id: "Badge",',
+          '  example: `const x = { "id": "fake-nested" };`,',
+          "};",
+        ].join("\n") + "\n"
+      );
+      const r61CcRes = scanCodeConnect(r61CcDir);
+      assert.deepEqual(r61CcRes.mappedComponents, ["Badge"], "R61 #19: export default string/template id: must not produce fake component");
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

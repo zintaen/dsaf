@@ -1301,7 +1301,7 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
   const rawLsIdx = s.lastIndexOf("\n", backtickIdx - 1) + 1;
   const rawLinePfx = s.slice(rawLsIdx, backtickIdx);
   const isJsOpPfx =
-    /(?:[=([,{:?+&|!~;<]|=>|\b(?:return|throw|case|yield|await|of|in|typeof|void|delete|default|else|do))\s*$/.test(
+    /(?:[=([,{:?+&|!~;<]|=>|\b(?:return|throw|case|yield|await|of|in|typeof|void|delete|default|else|do|extends|is|infer|as|satisfies))\s*$/.test(
       lPfx
     );
   const isGenericTpl = !isJsOpPfx && endsWithGenericTaggedTemplate(effCtx, effCtx.length);
@@ -1309,7 +1309,7 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
     const before = effCtx.trimEnd();
     if (before === "") return true;
     if (isGenericTpl) return true;
-    return /(?:[=([,{:?+&|!~;<]|=>|\b(?:return|throw|case|yield|await|of|in|typeof|void|delete|default|else|do))$/.test(
+    return /(?:[=([,{:?+&|!~;<]|=>|\b(?:return|throw|case|yield|await|of|in|typeof|void|delete|default|else|do|extends|is|infer|as|satisfies))$/.test(
       before
     );
   }
@@ -1356,7 +1356,7 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
         }
         const beforeChain = effCtx.slice(0, cp + 1).trimEnd();
         return (
-          /(?:[=([,{:?+&|!~;<]|=>|\b(?:return|throw|case|yield|await|of|in|typeof|void|delete|default|else|do))$/.test(
+          /(?:[=([,{:?+&|!~;<]|=>|\b(?:return|throw|case|yield|await|of|in|typeof|void|delete|default|else|do|extends|is|infer|as|satisfies))$/.test(
             beforeChain
           ) || beforeChain === ""
         );
@@ -1369,7 +1369,7 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
   if (tagM[1].length === 0 && cleanCtxEnd === ctxLen && rawLinePfx.length === rawLinePfx.trimEnd().length) return true;
   const strippedTag = lPfx.replace(/(?:[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*|\))[ \t]*$/, "").trimEnd();
   const checkPfx = strippedTag === "" ? effCtx.trimEnd() : strippedTag;
-  return /(?:[=([,{:?+&|!~;<]|=>|\b(?:return|throw|case|yield|await|of|in|typeof|void|delete|default|else|do))$/.test(
+  return /(?:[=([,{:?+&|!~;<]|=>|\b(?:return|throw|case|yield|await|of|in|typeof|void|delete|default|else|do|extends|is|infer|as|satisfies))$/.test(
     checkPfx
   );
 }
@@ -3047,7 +3047,7 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
 export function findHardcodedColorFunctions(src) {
   const s = String(src || "");
   const out = [];
-  const headRe = /\b(rgba?|hsla?|hwb|lch|oklch|lab|oklab|color-mix|color)\(/gi;
+  const headRe = /\b(rgba?|hsla?|hwb|lch|oklch|lab|oklab|color-mix|light-dark|color)\(/gi;
   let cursor = 0;
   let m;
   while ((m = headRe.exec(s)) !== null) {
@@ -3103,6 +3103,14 @@ export function findHardcodedColorFunctions(src) {
       if (!/^in\s+[a-z0-9-]+\b/i.test(inner) || !inner.includes(",")) {
         continue;
       }
+    } else if (fnName === "light-dark") {
+      if (
+        !inner.includes(",") ||
+        (!/(?:^|[\s,:(/])#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{4}|[0-9a-f]{3})(?![0-9a-f_-])/i.test(inner) &&
+          !/\b(?:rgba?|hsla?|hwb|lch|oklch|lab|oklab|color-mix|light-dark|color)\(/i.test(inner))
+      ) {
+        continue;
+      }
     } else if (!/(?:\d|from\s+|none\b|calc\(|var\()/i.test(inner)) {
       continue;
     }
@@ -3121,7 +3129,7 @@ function replaceBalancedCssVarCalls(str) {
     if (m.index < pos) continue;
     if (m.index > 0 && /[a-zA-Z0-9_-]/.test(s[m.index - 1])) continue;
     const openIdx = s.indexOf("(", m.index);
-    const closeIdx = findBalancedDelimEndSimple(s, openIdx, "(", ")");
+    const closeIdx = findBalancedDelimEndSimple(s, openIdx, "(", ")", false, false, true);
     if (closeIdx !== -1) {
       out += s.slice(pos, m.index) + "var(--_)";
       pos = closeIdx + 1;
@@ -3183,7 +3191,7 @@ function isSingleColorFnTokenized(fnName, inner) {
     if (/^var\(\s*--/i.test(rest) || /^currentcolor(?=$|[\s/])/i.test(rest)) return true;
     const fm = /^([a-z-]+)\(/i.exec(rest);
     if (fm) {
-      const closeIdx = findBalancedDelimEndSimple(rest, fm[0].length - 1, "(", ")");
+      const closeIdx = findBalancedDelimEndSimple(rest, fm[0].length - 1, "(", ")", false, false, true);
       if (closeIdx !== -1) return isTokenizedColorFn(rest.slice(0, closeIdx + 1));
     }
     return false;
@@ -3206,12 +3214,13 @@ function isSingleColorFnTokenized(fnName, inner) {
 export function isTokenizedColorFn(fnText) {
   const s = String(fnText || "");
   if (!/\bvar\(\s*--/i.test(s)) return false;
+  const checkedCompositeSpans = [];
   const re = /\b(color-mix|light-dark)\s*\(/gi;
   let m;
   while ((m = re.exec(s)) !== null) {
     if (m.index > 0 && /[a-zA-Z0-9_-]/.test(s[m.index - 1])) continue;
     const openIdx = s.indexOf("(", m.index);
-    const closeIdx = findBalancedDelimEndSimple(s, openIdx, "(", ")");
+    const closeIdx = findBalancedDelimEndSimple(s, openIdx, "(", ")", false, false, true);
     if (closeIdx === -1) continue;
     const inner = s.slice(openIdx + 1, closeIdx);
     const args = splitTopLevelCssCommaArgs(inner);
@@ -3230,21 +3239,23 @@ export function isTokenizedColorFn(fnText) {
       while ((ldm = subLdRe.exec(replaced)) !== null) {
         if (ldm.index > 0 && /[a-zA-Z0-9_-]/.test(replaced[ldm.index - 1])) continue;
         const ldOpen = replaced.indexOf("(", ldm.index);
-        const ldClose = findBalancedDelimEndSimple(replaced, ldOpen, "(", ")");
+        const ldClose = findBalancedDelimEndSimple(replaced, ldOpen, "(", ")", false, false, true);
         if (ldClose !== -1 && !isTokenizedColorFn(replaced.slice(ldm.index, ldClose + 1))) {
           return false;
         }
       }
     }
+    checkedCompositeSpans.push([m.index, closeIdx + 1]);
     re.lastIndex = closeIdx + 1;
   }
   for (const fn of findHardcodedColorFunctions(s)) {
+    if (checkedCompositeSpans.some(([cs, ce]) => fn.index >= cs && fn.index < ce)) continue;
     const fm = /^([a-z-]+)\s*\(/i.exec(fn.text);
     if (!fm) continue;
     const fnName = fm[1].toLowerCase();
     if (fnName === "color-mix" || fnName === "light-dark") continue;
     const openIdx = fn.text.indexOf("(");
-    const closeIdx = findBalancedDelimEndSimple(fn.text, openIdx, "(", ")");
+    const closeIdx = findBalancedDelimEndSimple(fn.text, openIdx, "(", ")", false, false, true);
     if (closeIdx !== -1 && !isSingleColorFnTokenized(fnName, fn.text.slice(openIdx + 1, closeIdx))) {
       return false;
     }
@@ -3298,7 +3309,7 @@ function isJsxStartAllowedAt(src, ltIdx, lastSig, minStart = 0) {
   return /(?:^|[^\w$.])(?:return|case|throw|else|default|yield|await|void)\s*$|=>\s*$/.test(pre96.slice(-24));
 }
 
-function findBalancedDelimEndSimple(s, openIdx, openCh, closeCh, allowJsx = false, stopOnUnmatchedCloseTag = false) {
+function findBalancedDelimEndSimple(s, openIdx, openCh, closeCh, allowJsx = false, stopOnUnmatchedCloseTag = false, isCss = false) {
   let depth = 1;
   let quote = null;
   let lastSig = openCh;
@@ -3378,13 +3389,13 @@ function findBalancedDelimEndSimple(s, openIdx, openCh, closeCh, allowJsx = fals
       i = ce + 1;
       continue;
     }
-    if (ch === "/" && s[i + 1] === "/") {
+    if (!isCss && ch === "/" && s[i + 1] === "/") {
       const nl = s.indexOf("\n", i + 2);
       if (nl === -1) return -1;
       i = nl;
       continue;
     }
-    const reEnd = skipJsRegexInExpr(s, i, lastSig, openIdx + 1);
+    const reEnd = isCss ? -1 : skipJsRegexInExpr(s, i, lastSig, openIdx + 1);
     if (reEnd !== -1) {
       i = reEnd - 1;
       lastSig = "/";
@@ -4267,7 +4278,7 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
     while (cur < sForCtx.length && /\s/.test(sForCtx[cur])) cur++;
     return { cur, ok: true };
   };
-  for (const m of sForCtx.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled\b|\bcss\b|\bcreateGlobalStyle\b)\s*/g)) {
+  for (const m of sForCtx.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled\b|\bcss\b|\bcreateGlobalStyle\b|\bkeyframes\b)\s*/g)) {
     if (inSpans(m.index, ctx.proseSpans) || inSpans(m.index, ctx.jsStringSpans) || inAttrValueSpan(m.index)) continue;
     let cur = m.index + m[0].length;
     if (/^styled(?:\s|$)/.test(m[0])) {
@@ -4858,7 +4869,9 @@ export function stripTrailingTsCastEnd(str, start, end, findBalFn = null) {
         const kwMatch = /^(?:as|satisfies)(?=\s)/.exec(str.slice(k, Math.min(r, k + 12)));
         if (kwMatch) {
           firstCastPos = k;
-          break;
+          k += kwMatch[0].length - 1;
+          lastSig = kwMatch[0][kwMatch[0].length - 1];
+          continue;
         }
       }
       if (!/\s/.test(c)) lastSig = c;
@@ -8752,6 +8765,38 @@ function runSelfTest() {
         assert.equal(isTokenizedColorFn(okFn), true, `R60 #10: tokenized channel '${okFn}' must pass`);
       }
       assert.equal(isTokenizedTwArbitraryColor("bg-[rgba(255,0,170,var(--alpha))]"), false, "R60 #10: TW arbitrary rgba with hardcoded channels + var(--alpha) must flag");
+
+      // R61 (#21 TS template literal types, #22 stripTrailingTsCastEnd after as/satisfies, #23 calc(% /) inside color-mix, #24 light-dark var fallbacks, #3 keyframes !important):
+      for (const [label, line1] of [
+        ["extends", "type Variant<T extends `sm`> = T;"],
+        ["is", 'function isSm(x: unknown): x is `sm` { return x === "sm"; }'],
+        ["infer", "type Tail<T> = T extends `${infer Head}x` ? Head : never;"],
+        ["as", "type Tag = 'a' as `sm`;"],
+      ]) {
+        const src = `${line1}\n// dsaf-ignore dsaf/hardcoded-color -- brand swatch\nexport const C = () => <div style={{ color: "#ff00aa" }} />;\n// <span className="transition-all" />\n`;
+        assert.equal(parseInlineIgnores(src, { filePath: "T.tsx" }).length, 1, `R61 #21 (${label}): TS template literal type must keep downstream dsaf-ignore`);
+        assert.doesNotMatch(stripCommentsPreservingLines(src, { filePath: "T.tsx" }), /transition-all/, `R61 #21 (${label}): trailing comment must strip`);
+      }
+
+      const r61CastTern = 'flag as boolean ? "13px" : "8px"';
+      assert.equal(stripTrailingTsCastEnd(r61CastTern, 0, r61CastTern.length), r61CastTern.length, "R61 #22: cast inside ternary test must preserve full ternary");
+      const r61CastPlain = '"none" as const';
+      assert.equal(r61CastPlain.slice(0, stripTrailingTsCastEnd(r61CastPlain, 0, r61CastPlain.length)), '"none"', "R61 #22: trailing cast must still trim");
+
+      const r61MixSlash = "color-mix(in srgb, hsl(var(--h) 100% 50% / calc(100% / 2)), oklch(0.6 0.2 30))";
+      assert.equal(isTokenizedColorFn(r61MixSlash), false, "R61 #23: calc(100% / 2) in first branch must not hide hardcoded oklch in second branch");
+      assert.equal(isTokenizedTwArbitraryColor(`bg-[${r61MixSlash.replaceAll(" ", "_")}]`), false, "R61 #23: TW arbitrary calc(100% / 2) variant must also flag");
+
+      const r61LdVarFb = "light-dark(var(--light, rgb(255, 255, 255)), var(--dark, rgb(0, 0, 0)))";
+      assert.equal(isTokenizedColorFn(r61LdVarFb), true, "R61 #24: light-dark with only var() fallbacks must be tokenized");
+      assert.equal(findHardcodedColorFunctions(`.a { color: ${r61LdVarFb}; }`).length, 1, "R61 #24: findHardcodedColorFunctions must emit 1 outer light-dark match");
+      assert.equal(findHardcodedColorFunctions(".a { color: light-dark(white, black); }").length, 0, "R61 #24: named light-dark(white, black) without hex/fn stays clean");
+
+      assert.match(
+        extractImportantStyleSurfacePreservingLines("const K = keyframes`from { background: #ff00aa !important; }`;\n", false),
+        /!important/,
+        "R61 #3: extractImportantStyleSurfacePreservingLines must include keyframes``"
+      );
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

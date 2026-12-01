@@ -3303,7 +3303,7 @@ function blankJsCustomPropEntriesPreservingLines(src, scanOptions = null, markup
   const chars = s.split("");
   const outerStrSpans = computeMarkupJsOuterStringSpans(s, scanOptions, markupCtx);
   const isInsideOuterString = (idx) => outerStrSpans.some(([s0, e0]) => idx > s0 && idx < e0);
-  for (const m of s.matchAll(/["']--[a-zA-Z0-9_-]+["']\s*:/g)) {
+  for (const m of s.matchAll(/(?:\[\s*(?:(["'])--[a-zA-Z0-9_-]+\1|`--[a-zA-Z0-9_-]+`)(?:\s+(?:as|satisfies)\s+[^\]\n]+)?\s*\]|(["'])--[a-zA-Z0-9_-]+\2)\s*:/g)) {
     if (isInsideOuterString(m.index) || !isValidJsObjKeyPos(s, m.index)) continue;
     let j = m.index + m[0].length;
     let pD = 0;
@@ -3415,16 +3415,29 @@ function extractCssInJsTemplateRanges(src, markupCtx = null) {
     while (cur < s.length && /\s/.test(s[cur])) cur++;
     return cur;
   };
-  for (const m of s.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled(?:\.[a-zA-Z0-9_$]+\b|\s*(?=\())|\bcss\b|\bcreateGlobalStyle\b|\bkeyframes\b)\s*/g)) {
+  for (const m of s.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled\b|\bcss\b|\bcreateGlobalStyle\b|\bkeyframes\b)\s*/g)) {
     if (markupCtx && (inSpans(m.index, markupCtx.proseSpans) || inSpans(m.index, markupCtx.jsStringSpans) || inAttrVal(m.index))) {
       continue;
     }
     let cur = m.index + m[0].length;
-    if (/^styled(?:\s|$)/.test(m[0]) && s[cur] === "(") {
-      const endP = findBalIdx(s, cur, "(", ")");
-      if (endP === -1) continue;
-      cur = endP + 1;
-      while (cur < s.length && /\s/.test(s[cur])) cur++;
+    if (/^styled(?:\s|$)/.test(m[0])) {
+      cur = skipGen(cur);
+      if (s[cur] === ".") {
+        const memM = /^\.\s*[a-zA-Z0-9_$]+\b\s*/.exec(s.slice(cur, cur + 128));
+        if (!memM) continue;
+        cur += memM[0].length;
+      } else if (s[cur] === "[") {
+        const brkM = /^\[\s*(?:"[^"\n]*"|'[^'\n]*')\s*\]\s*/.exec(s.slice(cur, cur + 128));
+        if (!brkM) continue;
+        cur += brkM[0].length;
+      } else if (s[cur] === "(") {
+        const endP = findBalIdx(s, cur, "(", ")");
+        if (endP === -1) continue;
+        cur = endP + 1;
+        while (cur < s.length && /\s/.test(s[cur])) cur++;
+      } else {
+        continue;
+      }
     }
     while (cur < s.length) {
       const cm = /^\s*\.(?:attrs|withConfig)\b\s*/.exec(s.slice(cur, cur + 64));
@@ -4397,9 +4410,9 @@ export function scanTarget(targetPath, options = {}) {
       }
       const rawOuterStrSpans = computeMarkupJsOuterStringSpans(commentFreeRaw, markupOpts, rawMarkupCtx);
       const isInsideRawOuterStr = (idx) => rawOuterStrSpans.some(([s0, e0]) => idx > s0 && idx < e0);
-      for (const m of commentFreeRaw.matchAll(/["']--([a-zA-Z0-9_-]+)["']\s*:/g)) {
+      for (const m of commentFreeRaw.matchAll(/(?:\[\s*(?:["']--([a-zA-Z0-9_-]+)["']|`--([a-zA-Z0-9_-]+)`)(?:\s+(?:as|satisfies)\s+[^\]\n]+)?\s*\]|["']--([a-zA-Z0-9_-]+)["'])\s*:/g)) {
         if (isInsideRawOuterStr(m.index) || !isValidJsObjKeyPos(commentFreeRaw, m.index)) continue;
-        const name = `--${m[1]}`;
+        const name = `--${m[1] || m[2] || m[3]}`;
         if (!isFrameworkInternalVar(name)) {
           definedVars.add(name);
           if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, line: offsetToLine(commentFreeRaw, m.index) });
@@ -4432,9 +4445,6 @@ export function scanTarget(targetPath, options = {}) {
     for (const m of varUsageSurface.matchAll(/var\(\s*--([a-zA-Z0-9_-]+)/g)) {
       const name = `--${m[1]}`;
       if (!isFrameworkInternalVar(name)) usedVars.add(name);
-      if (/^--(gray|slate|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|palette|raw)-?\d+/i.test(name)) {
-        primitiveVarsUsed.add(name);
-      }
     }
     for (const m of varUsageSurface.matchAll(/(?<=^|[\s"'`:!])-?[a-z][a-z0-9-]*-\((?:[a-z-]+:)?--([a-zA-Z0-9_-]+)\)/g)) {
       const name = `--${m[1]}`;
@@ -4455,6 +4465,7 @@ export function scanTarget(targetPath, options = {}) {
     }
 
     let linePreservingSurface = isStyle ? stripTokenBlocksPreservingLines(raw) : commentFreeRaw;
+    let preSvgStyleSurface = linePreservingSurface;
     const embeddedStyleRanges = [];
     if (!isStyle) {
       const surfChars = linePreservingSurface.split("");
@@ -4469,6 +4480,7 @@ export function scanTarget(targetPath, options = {}) {
         }
       }
       linePreservingSurface = surfChars.join("");
+      preSvgStyleSurface = linePreservingSurface;
       const svgCtx = scanMarkupContexts(linePreservingSurface, markupOpts);
       const svgRes = stripSvgColorBlocksPreservingLines(linePreservingSurface, markupOpts, svgCtx);
       svgPaletteHits += svgRes.hits;
@@ -4541,6 +4553,18 @@ export function scanTarget(targetPath, options = {}) {
       (varRefSurface.match(/var\(\s*--[a-zA-Z0-9_-]+/g) || []).length +
       (varRefSurface.match(/(?<=^|[\s"'`:!])-?[a-z][a-z0-9-]*-\((?:[a-z-]+:)?--[a-zA-Z0-9_-]+\)/g) || []).length;
     colorTokenRefs += varRefsInFile;
+    for (const m of varRefSurface.matchAll(/var\(\s*--([a-zA-Z0-9_-]+)/g)) {
+      const name = `--${m[1]}`;
+      if (!isFrameworkInternalVar(name) && /^--(gray|slate|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|palette|raw)-?\d+/i.test(name)) {
+        primitiveVarsUsed.add(name);
+      }
+    }
+    for (const m of varRefSurface.matchAll(/(?<=^|[\s"'`:!])-?[a-z][a-z0-9-]*-\((?:[a-z-]+:)?--([a-zA-Z0-9_-]+)\)/g)) {
+      const name = `--${m[1]}`;
+      if (!isFrameworkInternalVar(name) && /^--(gray|slate|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|palette|raw)-?\d+/i.test(name)) {
+        primitiveVarsUsed.add(name);
+      }
+    }
 
     const isHardcodedTwArbitraryColor = (tok) => {
       const bm = /\[([^\]]+)\]/.exec(String(tok || ""));
@@ -4570,14 +4594,17 @@ export function scanTarget(targetPath, options = {}) {
       return false;
     };
     const twArbColorRe =
-      /(?<=^|[\s"'`:!])((?:bg|text|border(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block|[trblxyse]))?|divide(?:-[xy])?|fill|stroke|(?:inset-)?ring(?:-offset)?|from|to|via|accent|outline|decoration|(?:drop-)?shadow|caret|placeholder)-\[[^\]\s]+\]!?|\[(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|box-shadow|fill|stroke|accent-color|caret-color):[^\]\s]+\]!?)/gi;
+      /(?<=^|[\s"'`:!])((?:bg|text|border(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block|[trblxyse]))?|divide(?:-[xy])?|fill|stroke|(?:inset-)?ring(?:-offset)?|from|to|via|accent|outline|decoration|(?:drop-|inset-|text-)?shadow|caret|placeholder)-\[[^\]\s]+\]!?|\[(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|box-shadow|fill|stroke|accent-color|caret-color):[^\]\s]+\]!?)/gi;
     const twArbSpaceRe =
       /(?<=^|[\s"'`:!])(-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\[-?\d+(?:\.\d+)?px\]!?|\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:\s*-?\d+(?:\.\d+)?px\]!?)/gi;
     const twPrimColorRe =
       /(?<=^|[\s"'`:!])(?:bg|text|border|ring)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-(?:50|[1-9]00|950)!?(?![a-zA-Z0-9_-])/g;
 
+    const twInputSurface = isStyle
+      ? linePreservingNonVar
+      : stripSwatchTablesPreservingLines(preSvgStyleSurface).masked;
     const twScanSurface = buildTailwindScanSurfacePreservingLines(
-      linePreservingSurface,
+      twInputSurface,
       isStyle,
       markupOpts,
       embeddedStyleRanges.map((r) => [r.start, r.end])
@@ -4619,10 +4646,7 @@ export function scanTarget(targetPath, options = {}) {
     }
     for (const m of findHardcodedColorFunctions(colorScanSurface)) {
       if (isTokenizedColorFn(m.text)) continue;
-      if (
-        /^color-mix\(/i.test(m.text) &&
-        hexSpansInFile.some(([hs, he]) => hs >= m.index && he <= m.index + m.text.length)
-      ) {
+      if (hexSpansInFile.some(([hs, he]) => hs >= m.index && he <= m.index + m.text.length)) {
         continue;
       }
       fileColorDrift++;
@@ -4799,7 +4823,7 @@ export function scanTarget(targetPath, options = {}) {
       }
       const jsSpacingSurface = jsChars.join("");
       const styleSpans = [];
-      for (const sm of jsSpacingSurface.matchAll(/(?<![a-zA-Z0-9_-])(?:style|sx)\s*=\s*\{/g)) {
+      for (const sm of jsSpacingSurface.matchAll(/(?<![a-zA-Z0-9_-])(?:style|sx|css)\s*=\s*\{/g)) {
         if (!isRealOpenTagAttrPos(spacingMarkupCtx, sm.index)) continue;
         const openB = jsSpacingSurface.indexOf("{", sm.index);
         const closeB = findBalIdx(jsSpacingSurface, openB, "{", "}");
@@ -4842,14 +4866,27 @@ export function scanTarget(targetPath, options = {}) {
         while (cur < srcStr.length && /\s/.test(srcStr[cur])) cur++;
         return cur;
       };
-      for (const cm of jsSpacingSurface.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled(?:\.[a-zA-Z0-9_$]+\b|\s*(?=\())|\bcss\b|\bcreateGlobalStyle\b)\s*/g)) {
+      for (const cm of jsSpacingSurface.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled\b|\bcss\b|\bcreateGlobalStyle\b|\bkeyframes\b)\s*/g)) {
         if (isSpProseOrStr(cm.index)) continue;
         let cur = cm.index + cm[0].length;
-        if (/^styled(?:\s|$)/.test(cm[0]) && jsSpacingSurface[cur] === "(") {
-          const ep = findBalIdx(jsSpacingSurface, cur, "(", ")");
-          if (ep === -1) continue;
-          cur = ep + 1;
-          while (cur < jsSpacingSurface.length && /\s/.test(jsSpacingSurface[cur])) cur++;
+        if (/^styled(?:\s|$)/.test(cm[0])) {
+          cur = skipTsGenLocal(jsSpacingSurface, cur);
+          if (jsSpacingSurface[cur] === ".") {
+            const memM = /^\.\s*[a-zA-Z0-9_$]+\b\s*/.exec(jsSpacingSurface.slice(cur, cur + 128));
+            if (!memM) continue;
+            cur += memM[0].length;
+          } else if (jsSpacingSurface[cur] === "[") {
+            const brkM = /^\[\s*(?:"[^"\n]*"|'[^'\n]*')\s*\]\s*/.exec(jsSpacingSurface.slice(cur, cur + 128));
+            if (!brkM) continue;
+            cur += brkM[0].length;
+          } else if (jsSpacingSurface[cur] === "(") {
+            const ep = findBalIdx(jsSpacingSurface, cur, "(", ")");
+            if (ep === -1) continue;
+            cur = ep + 1;
+            while (cur < jsSpacingSurface.length && /\s/.test(jsSpacingSurface[cur])) cur++;
+          } else {
+            continue;
+          }
         }
         while (cur < jsSpacingSurface.length) {
           const chainM = /^\s*\.(?:attrs|withConfig)\b\s*/.exec(jsSpacingSurface.slice(cur, cur + 64));
@@ -8016,6 +8053,65 @@ function runSelfTest() {
       const r60TwAlpha = r60AlphaActive.filter((f) => f.file === "Bad.tsx");
       assert.equal(r60TwAlpha.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 3, "R60 #10: TW rgba/oklch/rgb-from-hex var-alpha must emit 3 tailwind-arbitrary");
       assert.equal(r60TwAlpha.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 0);
+
+      // R61 (#7/#10/#13/#14/#16/#17/#18/#24):
+      const r61RelDir = join(scratch, "r61-rel-color");
+      mkdirSync(r61RelDir, { recursive: true });
+      writeFileSync(
+        join(r61RelDir, "app.css"),
+        ".a { color: rgb(from #ff00aa r g b / 0.5); }\n.b { color: oklch(from #1d4ed8 l c h / var(--alpha)); }\n"
+      );
+      const r61RelRes = scanTarget(r61RelDir);
+      assert.equal(r61RelRes.drift.hardcodedColorHits, 2, "R61 #13: relative color functions enclosing hex must not double-count");
+      assert.equal(r61RelRes.ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 2);
+
+      const r61CssInJsDir = join(scratch, "r61-styled-generics");
+      mkdirSync(r61CssInJsDir, { recursive: true });
+      writeFileSync(
+        join(r61CssInJsDir, "Comp.tsx"),
+        [
+          "const A = styled<Props>(Btn)`",
+          "  --local-bg: #ffffff;",
+          "  #feed { display: grid; }",
+          "  padding: 13px;",
+          "`;",
+          "const B = styled<Props>.div({ padding: 17 });",
+          "const C = styled<Props>(Btn)({ margin: 11 });",
+          'const D = styled["div"]({ gap: 15 });',
+          'export const Card = () => <div sx={{ padding: 13 }} css={{ margin: 17 }} style={{ ["--tok" as string]: "#112233", [`--tok2`]: "#445566" }} />;',
+        ].join("\n") + "\n"
+      );
+      const r61StyledRes = scanTarget(r61CssInJsDir);
+      assert.equal(r61StyledRes.drift.definedCssVariables, 3, "R61 #14/#10: styled<Props>(Btn) --local-bg plus computed/template --tok/--tok2 keys must count");
+      assert.equal(r61StyledRes.drift.offGridSpacingHits, 6, "R61 #14/#18: 4 styled spacing + sx + css={{ margin: 17 }} must total 6");
+      assert.equal(r61StyledRes.drift.hardcodedColorHits, 0, "R61 #14/#10: #feed in styled<Props>(Btn) and computed --tok/--tok2 must not FP");
+
+      const r61PrimDir = join(scratch, "r61-prim-leak");
+      mkdirSync(r61PrimDir, { recursive: true });
+      writeFileSync(
+        join(r61PrimDir, "tokens.css"),
+        ":root {\n  --blue-500: #1d4ed8;\n  --brand: var(--blue-500);\n}\n.btn { color: var(--brand); }\n"
+      );
+      assert.deepEqual(scanTarget(r61PrimDir).drift.primitiveLeakVariables, [], "R61 #16: semantic alias --brand referencing --blue-500 in :root must not leak");
+      writeFileSync(join(r61PrimDir, "btn.css"), ".raw { color: var(--blue-500); }\n");
+      assert.deepEqual(scanTarget(r61PrimDir).drift.primitiveLeakVariables, ["--blue-500"], "R61 #16: direct component consumption of --blue-500 must still report");
+
+      const r61TwSvgDir = join(scratch, "r61-tw-shadows-svg");
+      mkdirSync(r61TwSvgDir, { recursive: true });
+      writeFileSync(
+        join(r61TwSvgDir, "Shadows.tsx"),
+        [
+          'export const S = () => <svg className="shadow-[#111111] drop-shadow-[#222222] inset-shadow-[#ff00aa] text-shadow-[#00ff00]"><foreignObject><div className="bg-[#112233]" /></foreignObject></svg>;',
+        ].join("\n") + "\n"
+      );
+      const r61ShadRes = scanTarget(r61TwSvgDir);
+      assert.equal(r61ShadRes.drift.tailwind.arbitraryColors, 5, "R61 #17/#7: inset-shadow/text-shadow and <svg>/<foreignObject> TW colors must count");
+      assert.equal(r61ShadRes.drift.hardcodedColorHits, 0);
+
+      const r61LdDir = join(scratch, "r61-ld-var-fb");
+      mkdirSync(r61LdDir, { recursive: true });
+      writeFileSync(join(r61LdDir, "ld.css"), ".c { color: light-dark(var(--light, rgb(255, 255, 255)), var(--dark, rgb(0, 0, 0))); }\n");
+      assert.equal(scanTarget(r61LdDir).drift.hardcodedColorHits, 0, "R61 #24: light-dark var() fallbacks must not emit hardcoded-color");
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

@@ -57,7 +57,7 @@ const QUOTED_HEX_RE = /["']#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9
 const SVG_PROP_HEX_RE =
   /(?<![-\\w])(?:fill|stroke|stopColor|stop-color|floodColor|flood-color|lightingColor|lighting-color)\\s*(?:=|:)\\s*(?:\\{\\s*)?["']#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})["'](?:\\s*\\})?/gi;
 const TW_ARB_COLOR_RE =
-  /(?<=^|[\\s"'\`:!])(!?(?:bg|text|border(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block|[trblxyse]))?|divide(?:-[xy])?|shadow|drop-shadow|caret|(?:inset-)?ring(?:-offset)?|placeholder|fill|stroke|from|to|via|accent|outline|decoration)-\\[[^\\]\\s]+\\]!?|!?\\[(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|box-shadow|fill|stroke|accent-color|caret-color):[^\\]\\s]+\\]!?)/gi;
+  /(?<=^|[\\s"'\`:!])(!?(?:bg|text|border(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block|[trblxyse]))?|divide(?:-[xy])?|(?:drop-|inset-|text-)?shadow|caret|(?:inset-)?ring(?:-offset)?|placeholder|fill|stroke|from|to|via|accent|outline|decoration)-\\[[^\\]\\s]+\\]!?|!?\\[(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|box-shadow|fill|stroke|accent-color|caret-color):[^\\]\\s]+\\]!?)/gi;
 const TW_ARB_SPACE_RE =
   /(?<=^|[\\s"'\`:!])(!?-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\\[-?\\d+(?:\\.\\d+)?px\\]!?|!?\\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:\\s*-?\\d+(?:\\.\\d+)?px\\]!?)/gi;
 const TW_ARB_RE = new RegExp(TW_ARB_COLOR_RE.source + "|" + TW_ARB_SPACE_RE.source, "gi");
@@ -1072,6 +1072,7 @@ function isSingleColorFnTokenized(fnName, inner) {
 function isTokenizedColorFnExpr(fnText) {
   const s = String(fnText || "");
   if (!/\\bvar\\(\\s*--/i.test(s)) return false;
+  const checkedCompositeSpans = [];
   const re = /\\b(color-mix|light-dark)\\s*\\(/gi;
   let m;
   while ((m = re.exec(s)) !== null) {
@@ -1087,8 +1088,9 @@ function isTokenizedColorFnExpr(fnText) {
       if (/(?:^|[\\s,:(/])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/.test(stripped)) {
         return false;
       }
-      if (hasUntokenizedColorFnExpr(branch)) return false;
+      if (hasUntokenizedColorFnExpr(stripped)) return false;
     }
+    checkedCompositeSpans.push([m.index, closeIdx + 1]);
     re.lastIndex = closeIdx + 1;
   }
   const topRe = /\\b(rgba?|hsla?|hwb|lch|oklch|lab|oklab|color-mix|color|light-dark)\\(/gi;
@@ -1105,6 +1107,7 @@ function isTokenizedColorFnExpr(fnText) {
     tc = closeIdx + 1;
     topRe.lastIndex = tc;
     if (fnName === "color-mix" || fnName === "light-dark") continue;
+    if (checkedCompositeSpans.some(([cs, ce]) => tm.index >= cs && tm.index < ce)) continue;
     const innerFn = s.slice(openIdx + 1, closeIdx);
     if (!isSingleColorFnTokenized(fnName, innerFn)) return false;
   }
@@ -6250,7 +6253,10 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     const clean = stripComments(exprSrc, false, true, true, false, (kd, s0, e0, t0) => cmts.push({ kind: kd, start: s0, end: e0, text: t0 }), 0);
     if (cmts.length > 0) deferredTwWaivers.push({ src: exprSrc, comments: cmts, baseLine: baseLn });
     for (const ch of extractJsStringChunks(clean, false)) {
-      pushTwChunk(ch.text, baseLn + ch.lineDelta);
+      pushTwChunk(
+        String(ch.text || "").replace(/\\\\([\\\\nrtfv])/g, (m, c) => (c === "\\\\" ? m : "  ")),
+        baseLn + ch.lineDelta
+      );
     }
   };
   const maskRanges = [];
@@ -6693,6 +6699,110 @@ function countChunksUnwaived(chunks, re, ruleId, waivedByRule) {
   }
   return count;
 }
+function countStyleColorsUnwaived(chunks, waivedByRule) {
+  const waivedSet = waivedByRule.get("dsaf/hardcoded-color");
+  const gHex = new RegExp(HEX_RE.source, HEX_RE.flags.includes("g") ? HEX_RE.flags : HEX_RE.flags + "g");
+  const fnHeadRe = /\\b(rgba?|hsla?|hwb|lch|oklch|lab|oklab|color-mix|light-dark|color)\\(/gi;
+  const maskSupportsPreludesForFn = (str) => {
+    const chars = str.split("");
+    const sRe = /@supports\\b/gi;
+    let sm;
+    while ((sm = sRe.exec(str)) !== null) {
+      let k = sm.index + sm[0].length;
+      let pd = 0;
+      let q = null;
+      let hitOpen = false;
+      while (k < str.length) {
+        const ch = str[k];
+        if (q) {
+          if (ch === "\\\\" && k + 1 < str.length) { k += 2; continue; }
+          if (ch === q || ch === "\\n") q = null;
+        } else if (ch === '"' || ch === "'") {
+          q = ch;
+        } else if (ch === "(") {
+          pd++;
+        } else if (ch === ")") {
+          if (pd > 0) pd--;
+        } else if (pd === 0) {
+          if (ch === "{") { hitOpen = true; break; }
+          if (ch === ";" || ch === "}") break;
+        }
+        k++;
+      }
+      if (hitOpen) {
+        for (let p = sm.index; p < k; p++) {
+          if (chars[p] !== "\\n") chars[p] = " ";
+        }
+      }
+      sRe.lastIndex = Math.max(sRe.lastIndex, hitOpen ? k + 1 : sm.index + sm[0].length);
+    }
+    return chars.join("");
+  };
+  let count = 0;
+  for (const ch of chunks) {
+    if (!ch || !ch.text) continue;
+    const hexSpans = [];
+    gHex.lastIndex = 0;
+    let hm;
+    while ((hm = gHex.exec(ch.text)) !== null) {
+      hexSpans.push([hm.index, hm.index + hm[0].length]);
+      const ln = (ch.baseLine || 1) + lineAtOff(ch.text, hm.index) - 1;
+      if (!waivedSet || !waivedSet.has(ln)) count++;
+    }
+    const fnText = /@supports\\b/i.test(ch.text) ? maskSupportsPreludesForFn(ch.text) : ch.text;
+    fnHeadRe.lastIndex = 0;
+    let cur = 0;
+    let fm;
+    while ((fm = fnHeadRe.exec(fnText)) !== null) {
+      if (fm.index < cur) continue;
+      const prev = fm.index > 0 ? fnText[fm.index - 1] : "";
+      if (prev === "." || prev === "$" || prev === "-") continue;
+      const fnName = fm[1].toLowerCase();
+      const openIdx = fm.index + fm[0].length - 1;
+      const closeIdx = findColorFnParenEnd(fnText, openIdx);
+      if (closeIdx === -1) {
+        cur = openIdx + 1;
+        fnHeadRe.lastIndex = cur;
+        continue;
+      }
+      cur = closeIdx + 1;
+      fnHeadRe.lastIndex = cur;
+      const full = fnText.slice(fm.index, cur);
+      const innerFn = fnText.slice(openIdx + 1, closeIdx).trim();
+      if (!innerFn || /^["']/.test(innerFn)) continue;
+      if (
+        fnName === "color" &&
+        !/^(?:srgb|srgb-linear|display-p3(?:-linear)?|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?|--[a-z0-9_-]+)\\s+(?=[\\d.+-]|none\\b|(?:calc|min|max|clamp|var)\\()/i.test(
+          innerFn
+        )
+      ) {
+        continue;
+      }
+      if (fnName === "color-mix" && (!/^in\\s+[a-z0-9-]+\\b/i.test(innerFn) || !innerFn.includes(","))) continue;
+      if (
+        fnName === "light-dark" &&
+        (!innerFn.includes(",") ||
+          (!/(?:^|[\\s,:(/])#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{4}|[0-9a-f]{3})(?![0-9a-f_-])/i.test(innerFn) &&
+            !/\\b(?:rgba?|hsla?|hwb|lch|oklch|lab|oklab|color-mix|light-dark|color)\\(/i.test(innerFn)))
+      ) {
+        continue;
+      }
+      if (
+        fnName !== "color" &&
+        fnName !== "color-mix" &&
+        fnName !== "light-dark" &&
+        !/(?:\\d|from\\s+|none\\b|calc\\(|var\\()/i.test(innerFn)
+      ) {
+        continue;
+      }
+      if (isTokenizedColorFnExpr(full)) continue;
+      if (hexSpans.some(([hs, he]) => hs >= fm.index && he <= cur)) continue;
+      const ln = (ch.baseLine || 1) + lineAtOff(fnText, fm.index) - 1;
+      if (!waivedSet || !waivedSet.has(ln)) count++;
+    }
+  }
+  return count;
+}
 
 if (isStyle) {
     const rawComments = [];
@@ -6710,7 +6820,7 @@ if (isStyle) {
     const nonTwCss = ${checkTailwind}
       ? nonVarsNoQ.replace(/@apply\\b[^;{}]+/g, (seg) => seg.replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) ? t.replace(/[^\\n]/g, " ") : t)))
       : nonVarsNoQ;
-    sHits = countChunksUnwaived([{ text: maskCssNonColorHashes(nonTwCss), baseLine: 1 }], HEX_RE, "dsaf/hardcoded-color", waivedByRule);
+    sHits = countStyleColorsUnwaived([{ text: maskCssNonColorHashes(nonTwCss), baseLine: 1 }], waivedByRule);
     iHits = countChunksUnwaived([{ text: nonVarsNoQ, baseLine: 1 }], /!\\s*important\\b/gi, "dsaf/important-override", waivedByRule);
     var twHits = ${checkTailwind} ? countChunksUnwaived(applyChunks, TW_ARB_RE, "dsaf/tailwind-arbitrary", waivedByRule) : 0;
   } else {
@@ -6759,7 +6869,7 @@ if (isStyle) {
           baseLine: ch.baseLine,
         }))
       : styleChunks;
-    sHits = countChunksUnwaived(nonTwStyleChunks, HEX_RE, "dsaf/hardcoded-color", waivedByRule);
+    sHits = countStyleColorsUnwaived(nonTwStyleChunks, waivedByRule);
     iHits = countChunksUnwaived(importantChunks, /!\\s*important\\b/gi, "dsaf/important-override", waivedByRule);
 
     const twAnalysis = ${checkTailwind}
@@ -10379,6 +10489,45 @@ export const Logo = () => (
         assert.equal(bRes.status, 1, `R60 #10 (${label}) must fail guardrails: ${bRes.stdout}`);
         assert.match(bRes.stdout, /twArbitrary=1\b/, `R60 #10 (${label}) expected twArbitrary=1: ${bRes.stdout}`);
       }
+
+      // R61 (#11 functional styleColors, #12 escaped class ws, #13 single count on rgb(from #hex), #17 inset/text shadow, #24 light-dark var fallbacks):
+      const r61FnFile = join(r48Dir, "R61FnColors.css");
+      writeFileSync(r61FnFile, ".btn { color: oklch(0.6 0.2 250); background: rgb(255, 0, 128); }\n");
+      const r61FnRes = runGate(checker, r61FnFile);
+      assert.equal(r61FnRes.status, 1, `R61 #11: oklch/rgb in CSS must fail guardrails: ${r61FnRes.stdout}`);
+      assert.match(r61FnRes.stdout, /styleColors=2\b/, `R61 #11: expected styleColors=2: ${r61FnRes.stdout}`);
+
+      const r61RelFile = join(r48Dir, "R61RelHex.css");
+      writeFileSync(r61RelFile, ".rel { color: rgb(from #ff00aa r g b / 0.5); }\n");
+      const r61RelRes = runGate(checker, r61RelFile);
+      assert.equal(r61RelRes.status, 1);
+      assert.match(r61RelRes.stdout, /styleColors=1\b/, `R61 #13: rgb(from #ff00aa) must count styleColors=1, not 2: ${r61RelRes.stdout}`);
+
+      const r61OkFnFile = join(r48Dir, "R61OkFn.css");
+      writeFileSync(r61OkFnFile, ".ok { color: light-dark(var(--light, rgb(255, 255, 255)), var(--dark, rgb(0, 0, 0))); border-color: hsl(var(--primary) / 0.5); }\n");
+      const r61OkFnRes = runGate(checker, r61OkFnFile);
+      assert.equal(r61OkFnRes.status, 0, `R61 #24: tokenized light-dark var fallbacks must stay clean: ${r61OkFnRes.stdout}`);
+
+      const r61EscTwFile = join(r48Dir, "R61EscTw.tsx");
+      writeFileSync(r61EscTwFile, 'export const L = () => <button className={"outline-none\\ntransition-all\\tw-[100vw]\\tbg-[#ff00aa]"} />;\n');
+      const r61EscTwRes = runGate(checker, r61EscTwFile);
+      assert.equal(r61EscTwRes.status, 1, `R61 #12: escaped \\n/\\t className must catch bg-[#ff00aa]: ${r61EscTwRes.stdout}`);
+      assert.match(r61EscTwRes.stdout, /twArbitrary=1\b/, `R61 #12: expected twArbitrary=1: ${r61EscTwRes.stdout}`);
+
+      const r61ShadFile = join(r48Dir, "R61Shad.tsx");
+      writeFileSync(r61ShadFile, 'export const S = () => <div className="inset-shadow-[#ff00aa] text-shadow-[#00ff00]" />;\n');
+      const r61ShadRes = runGate(checker, r61ShadFile);
+      assert.equal(r61ShadRes.status, 1, `R61 #17: inset-shadow/text-shadow arbitrary colors must fail guardrails: ${r61ShadRes.stdout}`);
+      assert.match(r61ShadRes.stdout, /twArbitrary=2\b/, `R61 #17: expected twArbitrary=2: ${r61ShadRes.stdout}`);
+
+      const r61SupportsOkFile = join(r48Dir, "R61SupportsOk.css");
+      writeFileSync(r61SupportsOkFile, "@supports (color: oklch(0 0 0)) { .a { color: var(--fg); } }\n");
+      assert.equal(runGate(checker, r61SupportsOkFile).status, 0, "R61: @supports (color: oklch(0 0 0)) capability probe must stay styleColors=0");
+      const r61SupportsFailFile = join(r48Dir, "R61SupportsFail.css");
+      writeFileSync(r61SupportsFailFile, "@supports (color: oklch(0 0 0)) { .a { color: oklch(0.6 0.2 250); } }\n");
+      const r61SupportsFailRes = runGate(checker, r61SupportsFailFile);
+      assert.equal(r61SupportsFailRes.status, 1);
+      assert.match(r61SupportsFailRes.stdout, /styleColors=1\b/, `R61: body oklch() inside @supports must still count styleColors=1: ${r61SupportsFailRes.stdout}`);
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)
