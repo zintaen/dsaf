@@ -2608,15 +2608,18 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
       const outNode = {};
       if (!isRoot && !ownType && effType && !hasExtends) {
         outNode.$type = effType;
+      } else if (hasExtends && !ownType && inheritedType) {
+        outNode.$__dsafFallbackType = inheritedType;
       }
+      const childType = hasExtends ? ownType : effType;
       for (const [k, v] of Object.entries(node)) {
         if (isRoot && (k === "$type" || (k === "type" && typeof v === "string")) && !hasExtends) continue;
         if (k === "$root" && v && typeof v === "object" && !Array.isArray(v)) {
-          outNode[k] = materializeInheritedTypes(v, effType, false);
+          outNode[k] = materializeInheritedTypes(v, childType, false);
         } else if (k === "$extensions" || k === "extensions" || k.startsWith("$")) {
           outNode[k] = v && typeof v === "object" ? structuredClone(v) : v;
         } else if (v && typeof v === "object" && !Array.isArray(v)) {
-          outNode[k] = materializeInheritedTypes(v, effType, false);
+          outNode[k] = materializeInheritedTypes(v, childType, false);
         } else {
           outNode[k] = v;
         }
@@ -5881,6 +5884,29 @@ function runSelfTest() {
       const r63ExtCmp = compareVertices({ figmaPath: r63ExtFig, tokensArg: r63ExtTok });
       assert.equal(r63ExtCmp.summary.matchedCount, 2, "R63 #10: $extends target group must retain $type fontWeight instead of converting 900 to 900px");
       assert.equal(r63ExtCmp.summary.valueDriftCount, 0);
+
+      const r64ExtTok = join(scratch, "r64-extends-nested-type.tokens.json");
+      const r64ExtFig = join(scratch, "r64-extends-nested-type.fig.json");
+      writeFileSync(
+        r64ExtTok,
+        JSON.stringify({
+          $type: "fontWeight",
+          scale: { $type: "dimension", base: { sm: { $value: 4 } } },
+          spacing: { $extends: "{scale.base}", md: { $value: 8 }, sub: { lg: { $value: 16 } } },
+        })
+      );
+      writeFileSync(
+        r64ExtFig,
+        JSON.stringify({
+          "scale.base.sm": "4px",
+          "spacing.sm": "4px",
+          "spacing.md": "8px",
+          "spacing.sub.lg": "16px",
+        })
+      );
+      const r64ExtCmp = compareVertices({ figmaPath: r64ExtFig, tokensArg: r64ExtTok });
+      assert.equal(r64ExtCmp.summary.matchedCount, 4, "R64 #7: $extends group must inherit base $type dimension instead of enclosing fontWeight");
+      assert.equal(r64ExtCmp.summary.valueDriftCount, 0);
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

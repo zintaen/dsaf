@@ -586,13 +586,21 @@ function countLocalOutdated(localState) {
   return c;
 }
 
+function resolveEffectiveCachePath(opts = {}) {
+  if (opts.cachePath !== undefined) return opts.cachePath;
+  if (typeof opts.home === "string" && opts.home.trim() && !process.env.DSAF_UPDATE_CACHE && !process.env.DSAF_UPDATE_CACHE_DIR) {
+    return join(opts.home.trim(), ".dsaf", "update-check.json");
+  }
+  return undefined;
+}
+
 export async function inspectProjectUpdates(targetDir = ".", opts = {}) {
   const local = inspectLocalUpdateState(targetDir, opts);
   const cli = await checkLatestVersion({
     currentVersion: opts.currentVersion || UPDATE_VERSION,
     cacheOnly: Boolean(opts.offline),
     forceRefresh: !opts.offline && Boolean(opts.refresh),
-    cachePath: opts.cachePath,
+    cachePath: resolveEffectiveCachePath(opts),
     fetchImpl: opts.fetchImpl,
   });
 
@@ -625,7 +633,7 @@ export async function runUpdate(targetDir = ".", opts = {}) {
     currentVersion: opts.currentVersion || UPDATE_VERSION,
     cacheOnly: Boolean(opts.offline),
     forceRefresh: !opts.offline && Boolean(opts.refresh),
-    cachePath: opts.cachePath,
+    cachePath: resolveEffectiveCachePath(opts),
     fetchImpl: opts.fetchImpl,
   });
   const before = {
@@ -769,6 +777,9 @@ async function runSelfTest() {
   try {
     const repo = join(scratch, "ext-repo");
     const fakeHome = join(scratch, "home");
+    const selfTestCache = join(scratch, "self-test-empty-cache.json");
+    const selfTestEnv = { ...process.env, HOME: fakeHome, DSAF_UPDATE_CACHE: selfTestCache };
+    delete selfTestEnv.DSAF_UPDATE_CACHE_DIR;
     mkdirSync(join(repo, ".dsaf"), { recursive: true });
     mkdirSync(join(repo, ".dsaf-guardrails"), { recursive: true });
     mkdirSync(join(repo, ".github/workflows"), { recursive: true });
@@ -845,7 +856,7 @@ async function runSelfTest() {
     mkdirSync(join(r2Repo, ".dsaf"), { recursive: true });
     mkdirSync(join(r2Repo, ".github/workflows"), { recursive: true });
     writeFileSync(join(r2Repo, ".dsaf/personas.json"), "{ invalid-json");
-    await assert.rejects(() => inspectProjectUpdates(r2Repo, { offline: true }), /invalid JSON/);
+    await assert.rejects(() => inspectProjectUpdates(r2Repo, { offline: true, cachePath: selfTestCache }), /invalid JSON/);
 
     writeFileSync(
       join(r2Repo, ".dsaf/personas.json"),
@@ -883,7 +894,7 @@ async function runSelfTest() {
     mkdirSync(join(r5Repo, ".dsaf-guardrails"), { recursive: true });
     writeFileSync(join(r5Repo, ".dsaf/personas.json"), JSON.stringify({ schema: "dsaf-personas/1", version: "9.9.9", personas: [] }));
     writeFileSync(join(r5Repo, ".dsaf-guardrails/check-design-discipline.mjs"), "// DSAF v9.9.9\n");
-    const r5Check = await inspectProjectUpdates(r5Repo, { offline: true });
+    const r5Check = await inspectProjectUpdates(r5Repo, { offline: true, cachePath: selfTestCache });
     assert.equal(r5Check.personas.status, "up_to_date");
     assert.equal(r5Check.guardrails.status, "up_to_date");
 
@@ -923,10 +934,10 @@ async function runSelfTest() {
       JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: ["-y", "@zintaen/dsaf@0.9.1", "mcp"] } } })
     );
     symlinkSync(r9RealRepo, r9LinkRepo);
-    const r9SymCheck = await inspectProjectUpdates(r9LinkRepo, { home: r9RealRepo, allAgents: true, offline: true });
+    const r9SymCheck = await inspectProjectUpdates(r9LinkRepo, { home: r9RealRepo, allAgents: true, offline: true, cachePath: selfTestCache });
     assert.equal(r9SymCheck.skills.length, 1);
     assert.equal(r9SymCheck.mcpConfigs.length, 1);
-    const r9Done = await runUpdate(r9RealRepo, { home: r9RealRepo, allAgents: true, offline: true });
+    const r9Done = await runUpdate(r9RealRepo, { home: r9RealRepo, allAgents: true, offline: true, cachePath: selfTestCache });
     assert.equal(r9Done.mcpConfigs[0].status, "up_to_date");
 
     // Round 24 (A1 L1, A1 L2, A4 M9): workflow shell operators && / |, mcpServers: [], case-normalized --scope
@@ -936,7 +947,7 @@ async function runSelfTest() {
       join(r24WfRepo, ".github/workflows/ci.yml"),
       "steps:\n  - run: npx @zintaen/dsaf@0.9.1&&echo ok\n  - run: npx @zintaen/dsaf@0.9.1|cat\n  - uses: zintaen/dsaf/action@v0.9.1\n"
     );
-    const r24WfRes = await runUpdate(r24WfRepo, { offline: true, home: fakeHome });
+    const r24WfRes = await runUpdate(r24WfRepo, { offline: true, home: fakeHome, cachePath: selfTestCache });
     assert.equal(r24WfRes.outdatedCount, 0);
     const r24WfAfter = readFileSync(join(r24WfRepo, ".github/workflows/ci.yml"), "utf8");
     assert.match(r24WfAfter, new RegExp(`@zintaen/dsaf@${UPDATE_VERSION.replaceAll(".", "\\.")}&&echo ok`));
@@ -946,24 +957,24 @@ async function runSelfTest() {
     const r24BadMcp = join(scratch, "r24-bad-mcp");
     mkdirSync(join(r24BadMcp, ".cursor"), { recursive: true });
     writeFileSync(join(r24BadMcp, ".cursor/mcp.json"), '{"mcpServers": []}');
-    await assert.rejects(() => inspectProjectUpdates(r24BadMcp, { offline: true, home: fakeHome }), /mcpServers/);
+    await assert.rejects(() => inspectProjectUpdates(r24BadMcp, { offline: true, home: fakeHome, cachePath: selfTestCache }), /mcpServers/);
 
     const r24DirPersonas = join(scratch, "r24-dir-personas");
     mkdirSync(join(r24DirPersonas, ".dsaf/personas.json"), { recursive: true });
-    await assert.rejects(() => inspectProjectUpdates(r24DirPersonas, { offline: true, home: fakeHome }), /not a regular file/);
+    await assert.rejects(() => inspectProjectUpdates(r24DirPersonas, { offline: true, home: fakeHome, cachePath: selfTestCache }), /not a regular file/);
 
     const r23SymUp = join(scratch, "r23-sym-up");
     mkdirSync(join(r23SymUp, ".dsaf-guardrails"), { recursive: true });
     const r23OutGuard = join(scratch, "r23-out-guard.mjs");
     writeFileSync(r23OutGuard, "// Generated by DSAF v0.9.1\n");
     symlinkSync(r23OutGuard, join(r23SymUp, ".dsaf-guardrails/check-design-discipline.mjs"));
-    await assert.rejects(() => runUpdate(r23SymUp, { offline: true, dryRun: false, home: scratch }), /escapes/i);
+    await assert.rejects(() => runUpdate(r23SymUp, { offline: true, dryRun: false, home: scratch, cachePath: selfTestCache }), /escapes/i);
 
     const updateSelfPath = fileURLToPath(import.meta.url);
-    assert.equal(spawnSync(process.execPath, [updateSelfPath, r24WfRepo, "--scope", "PROJECT", "--offline", "--check"], { encoding: "utf8" }).status, 0);
-    assert.equal(spawnSync(process.execPath, [updateSelfPath, r24WfRepo, "--scope", "", "--offline"], { encoding: "utf8" }).status, 2);
-    assert.equal(spawnSync(process.execPath, [updateSelfPath, "", "--offline"], { encoding: "utf8" }).status, 2);
-    assert.equal(spawnSync(process.execPath, [updateSelfPath, r24WfRepo, r24WfRepo, "--offline", "--check"], { encoding: "utf8" }).status, 2);
+    assert.equal(spawnSync(process.execPath, [updateSelfPath, r24WfRepo, "--scope", "PROJECT", "--offline", "--check"], { encoding: "utf8", env: selfTestEnv }).status, 0);
+    assert.equal(spawnSync(process.execPath, [updateSelfPath, r24WfRepo, "--scope", "", "--offline"], { encoding: "utf8", env: selfTestEnv }).status, 2);
+    assert.equal(spawnSync(process.execPath, [updateSelfPath, "", "--offline"], { encoding: "utf8", env: selfTestEnv }).status, 2);
+    assert.equal(spawnSync(process.execPath, [updateSelfPath, r24WfRepo, r24WfRepo, "--offline", "--check"], { encoding: "utf8", env: selfTestEnv }).status, 2);
 
     // Round 26 regression (A1-M1): intra-repo live symlink under .dsaf-guardrails fails upfront on --dry-run and apply without mutating skills/personas
     const r26IntraSymRepo = join(scratch, "r26-intra-sym");
@@ -974,8 +985,8 @@ async function runSelfTest() {
     mkdirSync(join(r26IntraSymRepo, ".dsaf-guardrails"), { recursive: true });
     writeFileSync(join(r26IntraSymRepo, "real-guard.mjs"), "// DSAF Guardrail v0.0.1\n");
     symlinkSync(join(r26IntraSymRepo, "real-guard.mjs"), join(r26IntraSymRepo, ".dsaf-guardrails/check-design-discipline.mjs"));
-    assert.equal(spawnSync(process.execPath, [updateSelfPath, r26IntraSymRepo, "--scope", "project", "--dry-run", "--offline"], { encoding: "utf8" }).status, 2);
-    assert.equal(spawnSync(process.execPath, [updateSelfPath, r26IntraSymRepo, "--scope", "project", "--offline"], { encoding: "utf8" }).status, 2);
+    assert.equal(spawnSync(process.execPath, [updateSelfPath, r26IntraSymRepo, "--scope", "project", "--dry-run", "--offline"], { encoding: "utf8", env: selfTestEnv }).status, 2);
+    assert.equal(spawnSync(process.execPath, [updateSelfPath, r26IntraSymRepo, "--scope", "project", "--offline"], { encoding: "utf8", env: selfTestEnv }).status, 2);
     assert.match(readFileSync(join(r26IntraSymRepo, ".claude/skills/dsaf/SKILL.md"), "utf8"), /v0\.0\.1/);
     assert.equal(JSON.parse(readFileSync(join(r26IntraSymRepo, ".dsaf/personas.json"), "utf8")).version, "0.0.1");
 
@@ -985,8 +996,8 @@ async function runSelfTest() {
     mkdirSync(join(r26IntraDirSymRepo, "real-gr-dir"), { recursive: true });
     writeFileSync(join(r26IntraDirSymRepo, "real-gr-dir/check-design-discipline.mjs"), "// DSAF Guardrail v0.0.1\n");
     symlinkSync(join(r26IntraDirSymRepo, "real-gr-dir"), join(r26IntraDirSymRepo, ".dsaf-guardrails"));
-    assert.equal(spawnSync(process.execPath, [updateSelfPath, r26IntraDirSymRepo, "--scope", "project", "--dry-run", "--offline"], { encoding: "utf8" }).status, 2);
-    assert.equal(spawnSync(process.execPath, [updateSelfPath, r26IntraDirSymRepo, "--scope", "project", "--offline"], { encoding: "utf8" }).status, 2);
+    assert.equal(spawnSync(process.execPath, [updateSelfPath, r26IntraDirSymRepo, "--scope", "project", "--dry-run", "--offline"], { encoding: "utf8", env: selfTestEnv }).status, 2);
+    assert.equal(spawnSync(process.execPath, [updateSelfPath, r26IntraDirSymRepo, "--scope", "project", "--offline"], { encoding: "utf8", env: selfTestEnv }).status, 2);
     assert.match(readFileSync(join(r26IntraDirSymRepo, ".claude/skills/dsaf/SKILL.md"), "utf8"), /v0\.0\.1/);
 
     // R30 (A1-M1): intra-repo live leaf symlink at .mcp.json must still inspect via --check, but fail upfront on --dry-run and apply without mutating target or skills/personas
@@ -999,10 +1010,10 @@ async function runSelfTest() {
     const r30OrigMcp = JSON.stringify({ mcpServers: { dsaf: { command: "npx", args: ["-y", "@zintaen/dsaf@0.9.1", "mcp"] } } }, null, 2) + "\n";
     writeFileSync(r30SharedMcp, r30OrigMcp);
     symlinkSync(r30SharedMcp, join(r30McpSymRepo, ".mcp.json"));
-    const r30Check = await inspectProjectUpdates(r30McpSymRepo, { offline: true, scope: "project", home: fakeHome });
+    const r30Check = await inspectProjectUpdates(r30McpSymRepo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
     assert.ok(r30Check.mcpConfigs.some((m) => m.status === "outdated"), "R30 A1-M1: --check should report outdated symlinked MCP config");
-    assert.equal(spawnSync(process.execPath, [updateSelfPath, r30McpSymRepo, "--scope", "project", "--dry-run", "--offline"], { encoding: "utf8" }).status, 2);
-    assert.equal(spawnSync(process.execPath, [updateSelfPath, r30McpSymRepo, "--scope", "project", "--offline"], { encoding: "utf8" }).status, 2);
+    assert.equal(spawnSync(process.execPath, [updateSelfPath, r30McpSymRepo, "--scope", "project", "--dry-run", "--offline"], { encoding: "utf8", env: selfTestEnv }).status, 2);
+    assert.equal(spawnSync(process.execPath, [updateSelfPath, r30McpSymRepo, "--scope", "project", "--offline"], { encoding: "utf8", env: selfTestEnv }).status, 2);
     assert.equal(readFileSync(r30SharedMcp, "utf8"), r30OrigMcp);
     assert.match(readFileSync(join(r30McpSymRepo, ".claude/skills/dsaf/SKILL.md"), "utf8"), /v0\.0\.1/);
     assert.equal(JSON.parse(readFileSync(join(r30McpSymRepo, ".dsaf/personas.json"), "utf8")).version, "0.0.1");
@@ -1014,12 +1025,12 @@ async function runSelfTest() {
       join(r31FracRepo, ".dsaf/personas.json"),
       JSON.stringify({ version: "0.9.2", maxCap: 4.5, personas: [{ id: "p1", name: "Keep" }] }, null, 2)
     );
-    const r31CheckRes = await inspectProjectUpdates(r31FracRepo, { offline: true, scope: "project", home: fakeHome });
+    const r31CheckRes = await inspectProjectUpdates(r31FracRepo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
     assert.equal(r31CheckRes.personas.maxCap, null, "R31 A1-L3: inspectPersonas must ignore fractional maxCap");
-    const r31DryRun = await runUpdate(r31FracRepo, { offline: true, scope: "project", dryRun: true, home: fakeHome });
+    const r31DryRun = await runUpdate(r31FracRepo, { offline: true, scope: "project", dryRun: true, home: fakeHome, cachePath: selfTestCache });
     assert.equal(r31DryRun.mode, "dry-run");
     assert.ok(r31DryRun.updated.some((u) => u.includes(".dsaf/personas.json")));
-    const r31ApplyRun = await runUpdate(r31FracRepo, { offline: true, scope: "project", dryRun: false, home: fakeHome });
+    const r31ApplyRun = await runUpdate(r31FracRepo, { offline: true, scope: "project", dryRun: false, home: fakeHome, cachePath: selfTestCache });
     assert.equal(r31ApplyRun.mode, "applied");
     assert.equal(r31ApplyRun.outdatedCount, 0);
     assert.equal(JSON.parse(readFileSync(join(r31FracRepo, ".dsaf/personas.json"), "utf8")).version, UPDATE_VERSION);
@@ -1030,7 +1041,7 @@ async function runSelfTest() {
       join(r31IntRepo, ".dsaf/personas.json"),
       JSON.stringify({ version: "0.9.2", maxCap: 5, personas: [{ id: "p1", name: "Keep" }] }, null, 2)
     );
-    const r31IntCheck = await inspectProjectUpdates(r31IntRepo, { offline: true, scope: "project", home: fakeHome });
+    const r31IntCheck = await inspectProjectUpdates(r31IntRepo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
     assert.equal(r31IntCheck.personas.maxCap, 5, "R31 A1-L3: valid integer maxCap must still be preserved");
 
     // Round 32 regressions (A1-M1 custom symlink escape, A1-L2 invalid surfaceMode/mode, A1-L3 YAML comment pin ignore)
@@ -1041,7 +1052,7 @@ async function runSelfTest() {
     writeFileSync(r32SecretCustom, JSON.stringify({ personas: [{ name: "Secret External Persona", axis: "Ext" }] }));
     symlinkSync(r32SecretCustom, join(r32SymCustomRepo, ".dsaf/personas.custom.json"));
     await assert.rejects(
-      () => runUpdate(r32SymCustomRepo, { offline: true, scope: "project", home: fakeHome }),
+      () => runUpdate(r32SymCustomRepo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache }),
       /symlink|escapes/i,
       "R32 A1-M1: update must refuse symlinked/escaping .dsaf/personas.custom.json"
     );
@@ -1053,10 +1064,10 @@ async function runSelfTest() {
       join(r32BadModesRepo, ".dsaf/personas.json"),
       JSON.stringify({ version: "0.9.0", surfaceMode: "   ", recommendedMode: "INVALID", personas: [] })
     );
-    const r32BadModesCheck = await inspectProjectUpdates(r32BadModesRepo, { offline: true, scope: "project", home: fakeHome });
+    const r32BadModesCheck = await inspectProjectUpdates(r32BadModesRepo, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache });
     assert.equal(r32BadModesCheck.personas.surfaceMode, null);
     assert.equal(r32BadModesCheck.personas.mode, null);
-    await runUpdate(r32BadModesRepo, { offline: true, scope: "project", dryRun: false, home: fakeHome });
+    await runUpdate(r32BadModesRepo, { offline: true, scope: "project", dryRun: false, home: fakeHome, cachePath: selfTestCache });
     const r32RegenPersonas = JSON.parse(readFileSync(join(r32BadModesRepo, ".dsaf/personas.json"), "utf8"));
     assert.ok(["persuade", "operate", "read", "experience"].includes(r32RegenPersonas.surfaceMode));
     assert.ok(["S", "C", "P"].includes(r32RegenPersonas.recommendedMode));
@@ -1074,13 +1085,13 @@ async function runSelfTest() {
       "      # comment zintaen/dsaf@0.9.0 and @zintaen/dsaf@0.9.0",
     ].join("\n") + "\n";
     writeFileSync(r32WfPath, r32WfOrig);
-    const r32WfCheck = await inspectProjectUpdates(r32WfRepo, { offline: true, home: fakeHome });
+    const r32WfCheck = await inspectProjectUpdates(r32WfRepo, { offline: true, home: fakeHome, cachePath: selfTestCache });
     assert.equal(r32WfCheck.outdatedCount, 0, "R32 A1-L3: commented-out workflow pins must not mark workflow outdated");
     assert.equal(
-      spawnSync(process.execPath, [updateSelfPath, r32WfRepo, "--check", "--offline", "--fail-if-outdated"], { encoding: "utf8" }).status,
+      spawnSync(process.execPath, [updateSelfPath, r32WfRepo, "--check", "--offline", "--fail-if-outdated"], { encoding: "utf8", env: selfTestEnv }).status,
       0
     );
-    await runUpdate(r32WfRepo, { offline: true, dryRun: false, home: fakeHome });
+    await runUpdate(r32WfRepo, { offline: true, dryRun: false, home: fakeHome, cachePath: selfTestCache });
     assert.equal(readFileSync(r32WfPath, "utf8"), r32WfOrig, "R32 A1-L3: update must not rewrite commented workflow refs");
 
     // Round 33 (A1-M3): reject escaping symlinks during inspect/check & even when external files look up_to_date
@@ -1121,12 +1132,12 @@ async function runSelfTest() {
     ];
     for (const r33Dir of r33Cases) {
       await assert.rejects(
-        () => inspectProjectUpdates(r33Dir, { offline: true, scope: "project", home: fakeHome }),
+        () => inspectProjectUpdates(r33Dir, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache }),
         /symlink|escapes/i,
         `R33 A1-M3: inspectProjectUpdates must reject symlink in ${r33Dir}`
       );
       await assert.rejects(
-        () => runUpdate(r33Dir, { offline: true, scope: "project", home: fakeHome }),
+        () => runUpdate(r33Dir, { offline: true, scope: "project", home: fakeHome, cachePath: selfTestCache }),
         /symlink|escapes/i,
         `R33 A1-M3: runUpdate must reject symlink in ${r33Dir}`
       );
@@ -1144,7 +1155,7 @@ async function runSelfTest() {
     writeFileSync(join(r43ExtSkill, "SKILL.md"), "---\nname: dsaf\nversion: 0.1.0\n---\n");
     symlinkSync(r43ExtSkill, join(r43Home, ".cursor/skills/dsaf"));
     await assert.rejects(
-      () => runUpdate(r43Proj, { offline: true, allAgents: true, home: r43Home }),
+      () => runUpdate(r43Proj, { offline: true, allAgents: true, home: r43Home, cachePath: selfTestCache }),
       /symlink/i,
       "R43 A1-M2: symlinked user-scope outdated skill must fail upfront"
     );
@@ -1168,9 +1179,9 @@ async function runSelfTest() {
       "",
     ].join("\n");
     writeFileSync(r55WfPath, r55WfOrig);
-    const r55Check = await inspectProjectUpdates(r55WfRepo, { offline: true, home: fakeHome });
+    const r55Check = await inspectProjectUpdates(r55WfRepo, { offline: true, home: fakeHome, cachePath: selfTestCache });
     assert.equal(r55Check.outdatedCount, 0, "R55 #15: apostrophe in unquoted scalar must not expose comment pin as outdated");
-    await runUpdate(r55WfRepo, { offline: true, dryRun: false, home: fakeHome });
+    await runUpdate(r55WfRepo, { offline: true, dryRun: false, home: fakeHome, cachePath: selfTestCache });
     assert.equal(readFileSync(r55WfPath, "utf8"), r55WfOrig, "R55 #15: comments after apostrophe or after quoted scalar must remain untouched");
 
     // Round 57 (A1-M4 empty HOME must reject explicit --scope user and skip user targets in project/all-agents mode):
@@ -1179,8 +1190,36 @@ async function runSelfTest() {
       /HOME is empty/,
       "R57 A1-M4: explicit user scope with empty home must throw"
     );
-    const r57NoHomeProj = await runUpdate(r55WfRepo, { offline: true, allAgents: true, check: true, home: "" });
+    const r57NoHomeProj = await runUpdate(r55WfRepo, { offline: true, allAgents: true, check: true, home: "", cachePath: selfTestCache });
     assert.equal(r57NoHomeProj.skills.length, 0, "R57 A1-M4: empty home with allAgents must skip user-scope without scanning cwd as HOME");
+
+    // Round 64 (#1): opts.home isolates update cache when cachePath is omitted & self-test stays isolated from host HOME
+    const r64DirtyHome = join(scratch, "r64-dirty-home");
+    mkdirSync(join(r64DirtyHome, ".dsaf"), { recursive: true });
+    writeFileSync(
+      join(r64DirtyHome, ".dsaf/update-check.json"),
+      JSON.stringify({ checkedAt: new Date().toISOString(), latestVersion: "0.9.9" })
+    );
+    const savedUpdateCache = process.env.DSAF_UPDATE_CACHE;
+    const savedUpdateCacheDir = process.env.DSAF_UPDATE_CACHE_DIR;
+    delete process.env.DSAF_UPDATE_CACHE;
+    delete process.env.DSAF_UPDATE_CACHE_DIR;
+    try {
+      const r64DirtyCheck = await inspectProjectUpdates(r32WfRepo, { offline: true, home: r64DirtyHome });
+      assert.equal(r64DirtyCheck.cli.outdated, true, "R64 #1: opts.home must resolve isolated HOME cache when cachePath is omitted");
+      const r64CleanCheck = await inspectProjectUpdates(r32WfRepo, { offline: true, home: fakeHome });
+      assert.equal(r64CleanCheck.cli.outdated, false, "R64 #1: clean opts.home without cache file must not report host outdated cache");
+    } finally {
+      if (savedUpdateCache !== undefined) process.env.DSAF_UPDATE_CACHE = savedUpdateCache;
+      if (savedUpdateCacheDir !== undefined) process.env.DSAF_UPDATE_CACHE_DIR = savedUpdateCacheDir;
+    }
+    const r64CliEnv = { ...selfTestEnv, HOME: r64DirtyHome };
+    delete r64CliEnv.DSAF_UPDATE_CACHE;
+    const r64CliOutdated = spawnSync(process.execPath, [updateSelfPath, r32WfRepo, "--check", "--offline", "--fail-if-outdated"], {
+      encoding: "utf8",
+      env: r64CliEnv,
+    });
+    assert.equal(r64CliOutdated.status, 1, "R64 #1: CLI --fail-if-outdated must read HOME/.dsaf/update-check.json");
 
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");
     return 0;

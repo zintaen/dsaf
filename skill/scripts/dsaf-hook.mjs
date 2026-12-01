@@ -37,6 +37,7 @@ import {
   isDirectCliEntry,
   isRealOpenTagAttrPos as ciIsRealOpenTagAttrPos,
   isTokenizedColorFn,
+  isNonCallHelperDecl,
   isTokenizedTwArbitraryColor,
   isValidJsObjKeyPos,
   maskCssQuotedStringsPreservingLines,
@@ -8740,7 +8741,23 @@ export function scanUiContent(raw, filePath, options = {}) {
           } else if (nonStyleClean[cur] === "[") {
             const kEnd = findBal(nonStyleClean, cur, "[", "]");
             if (kEnd === -1 || kEnd >= len) break;
-            rawKey = nonStyleClean.slice(cur, kEnd + 1);
+            let innerKey = nonStyleClean.slice(cur + 1, kEnd).trim();
+            while (innerKey) {
+              const cut = stripTrailingTsCastEnd(innerKey, 0, innerKey.length);
+              if (cut !== innerKey.length) {
+                innerKey = innerKey.slice(0, cut).trim();
+                continue;
+              }
+              if (innerKey.startsWith("(") && findBal(innerKey, 0, "(", ")") === innerKey.length - 1) {
+                innerKey = innerKey.slice(1, -1).trim();
+                continue;
+              }
+              break;
+            }
+            const staticStrM = /^(?:"((?:\\.|[^"\\\n])*)"|'((?:\\.|[^'\\\n])*)'|`((?:\\.|[^`\\$]|\$(?!\{))*)`)$/.exec(innerKey);
+            rawKey = staticStrM
+              ? (staticStrM[1] ?? staticStrM[2] ?? staticStrM[3] ?? "").replace(/\\(.)/g, "$1")
+              : nonStyleClean.slice(cur, kEnd + 1);
             cur = kEnd + 1;
           } else {
             const kStart = cur;
@@ -9707,7 +9724,8 @@ export function scanUiContent(raw, filePath, options = {}) {
         styledTemplateRanges.some((r) => sOff >= r.start && eOff <= r.end);
       for (const m of nonStyleClean.matchAll(styledRe)) {
         if (isInNonCodeCssInJsCtx(m.index)) continue;
-        if (/\bfunction\s+$/.test(nonStyleClean.slice(Math.max(0, m.index - 20), m.index))) continue;
+        const isBareHelper = !/^styled(?:\s|$)/.test(m[0]);
+        if (isBareHelper && /\bfunction\s*\*?\s*$/.test(nonStyleClean.slice(Math.max(0, m.index - 24), m.index))) continue;
         const isKeyframesCall = /^keyframes\b/.test(m[0]);
         let cur = m.index + m[0].length;
         if (/^styled(?:\s|$)/.test(m[0])) {
@@ -9751,7 +9769,7 @@ export function scanUiContent(raw, filePath, options = {}) {
         cur = gRes.cur;
         if (nonStyleClean[cur] === "(") {
           const endObj = findBal(nonStyleClean, cur, "(", ")");
-          if (endObj !== -1) {
+          if (endObj !== -1 && !(isBareHelper && isNonCallHelperDecl(nonStyleClean, m.index, cur, endObj, findBal))) {
             pendingStyledCalls.push({ callStart: m.index, argsStart: cur + 1, argsEnd: endObj, callEnd: endObj + 1, isKeyframesCall });
           }
           continue;
@@ -14324,6 +14342,67 @@ function runSelfTest() {
         scanUiContent('<div class:bg-[#ff00aa]={active} />\n', "R63LiveDir.svelte", { tier: "all" }).counts.reflex,
         1,
         "R63 #6: dynamic Svelte class directive must still trigger Reflex"
+      );
+
+      // R64 #3 (static computed CSS-in-JS keys) & #4 (non-call css/keyframes declarations):
+      assert.equal(
+        scanUiContent(
+          'const ok = css({ outline: "none", ["&:focus-visible"]: { outline: "2px solid var(--ring)" } });\n',
+          "R64CompFocus.ts",
+          { tier: "all" }
+        ).active.length,
+        0,
+        "R64 #3: static computed &:focus-visible key in css() must suppress outline-none"
+      );
+      assert.equal(
+        scanUiContent(
+          'const b1 = css({ ["outline"]: "none", ["width" as const]: "100vw", [`transition`]: "all 200ms" });\n',
+          "R64CompCss.ts",
+          { tier: "all" }
+        ).counts.floor,
+        3,
+        "R64 #3: static computed floor keys inside css() must emit 3 Floor findings"
+      );
+      assert.equal(
+        scanUiContent(
+          'export const E = () => <div style={{ ["outline"]: "none", [("width")]: "100vw", [`transition`]: "all 200ms" }} />;\n',
+          "R64CompJsx.tsx",
+          { tier: "all" }
+        ).counts.floor,
+        3,
+        "R64 #3: static computed floor keys inside style={{...}} must emit 3 Floor findings"
+      );
+      assert.equal(
+        scanUiContent(
+          [
+            'const api = { css(opts = { outline: "none", color: "#ff00aa !important" }) { return opts; } };',
+            'function* css(opts = { outline: "none", color: "#ff00aa !important" }) { yield opts; }',
+            'function keyframes(opts = { outline: "none", color: "#ff00aa !important" }) { return opts; }',
+            'class B { css(opts = { outline: "none", color: "#ff00aa !important" }): VeryLongReturnTypeNameHereExceeding64CharactersEasilyForTest { return opts as any; } }',
+            'interface I { css(opts: { color: "#ff00aa !important" }): void; }',
+          ].join("\n") + "\n",
+          "R64NonCalls.ts",
+          { tier: "all" }
+        ).active.length,
+        0,
+        "R64 #4: non-call css/keyframes declarations and interface signatures must stay clean"
+      );
+      const r64Ternary = scanUiContent(
+        'const v = isDark ? css({ outline: "none", color: "#ff00aa !important" }) : null;\n',
+        "R64Ternary.ts",
+        { tier: "all" }
+      );
+      assert.equal(r64Ternary.counts.floor, 1, "R64 #4: real ternary css() call must still fire Floor");
+      assert.equal(r64Ternary.counts.reflex, 2, "R64 #4: real ternary css() call must still fire Reflex color + !important");
+      const r64StyleJsx = scanUiContent(
+        "export const S = () => <style jsx>{`a { content: \"${x ? 'a\"' : 'b'}\"; color: #ff00aa !important; }`}</style>;\n",
+        "R64StyleJsx.tsx",
+        { tier: "all" }
+      );
+      assert.deepEqual(
+        r64StyleJsx.active.map((f) => f.ruleId).sort(),
+        ["dsaf/hardcoded-color", "dsaf/important-override"],
+        "R64 #10: <style jsx> with escaped quote in template CSS string must still catch color and !important"
       );
     }
 

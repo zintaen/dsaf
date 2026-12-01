@@ -5080,7 +5080,7 @@ function computeMarkupRegions(src, isMarkupSfc = false, ext = "") {
     }
     if (proseStart !== -1 && s.length > proseStart) flushProse(s.length);
   } else {
-    scanRange(0, s.length, "", !ext || ext === ".tsx" || ext === ".jsx");
+    scanRange(0, s.length, "", !ext || ext === ".tsx" || ext === ".jsx" || ext === ".js");
   }
   return { strSpans: spans, openTags, proseSpans };
 }
@@ -5426,6 +5426,79 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         !t.attrStrSpans.some(([as, ae]) => idx >= as && idx < ae) &&
         !t.exprSpans.some(([es, ee]) => idx >= es && idx < ee)
     );
+  const isNonCallHelperDecl = (src, matchIndex, openParen, closeParen) => {
+    const BT = String.fromCharCode(96);
+    const s = String(src || "");
+    const pre = s.slice(Math.max(0, matchIndex - 48), matchIndex);
+    if (/\\bfunction\\s*\\*?\\s*$/.test(pre)) return true;
+    if (/(?:^|[{;,\\n])[ \\t]*\\*\\s*$/.test(pre)) return true;
+    if (/(?:^|[^\\w$.])(?:async|static|public|private|protected|readonly|abstract|override|get|set)\\s*\\*?\\s*$/.test(pre)) return true;
+    let pos = closeParen + 1;
+    while (pos < s.length && /\\s/.test(s[pos])) pos++;
+    if (pos >= s.length) return false;
+    if (s[pos] === "{") return true;
+    if (s[pos] !== ":") return false;
+    let p = pos + 1;
+    const limit = Math.min(s.length, pos + 1024);
+    while (p < limit) {
+      while (p < limit && (s[p] === " " || s[p] === "\\t" || s[p] === "\\r")) p++;
+      if (p >= limit) break;
+      const c = s[p];
+      if (c === '"' || c === "'" || c === BT) {
+        const q = c;
+        p++;
+        while (p < limit) {
+          if (s[p] === "\\\\" && p + 1 < limit) { p += 2; continue; }
+          if (s[p] === q || (q !== BT && s[p] === "\\n")) { p++; break; }
+          p++;
+        }
+        continue;
+      }
+      if (c === "(" || c === "[" || c === "<") {
+        const cc = c === "(" ? ")" : c === "[" ? "]" : ">";
+        const endD = c === "<"
+          ? (() => {
+              let d = 1;
+              let k = p + 1;
+              let gq = null;
+              while (k < limit && d > 0) {
+                const gc = s[k];
+                if (gq) { if (gc === "\\\\" && k + 1 < limit) { k += 2; continue; } if (gc === gq) gq = null; k++; continue; }
+                if (gc === '"' || gc === "'" || gc === BT) gq = gc;
+                else if (gc === "<") d++;
+                else if (gc === ">" && s[k - 1] !== "=") d--;
+                k++;
+              }
+              return d === 0 ? k - 1 : -1;
+            })()
+          : findBalancedDelimEnd(s, p, c, cc, false);
+        if (endD === -1 || endD >= limit) return false;
+        p = endD + 1;
+        continue;
+      }
+      if (c === "{") {
+        const beforeBrace = s.slice(pos + 1, p).trim();
+        if (beforeBrace.length > 0 && !/[|&(?=,]$/.test(beforeBrace) && !/=>$/.test(beforeBrace)) {
+          return true;
+        }
+        const endB = findBalancedDelimEnd(s, p, "{", "}", false);
+        if (endB === -1 || endB >= limit) return false;
+        let afterB = endB + 1;
+        while (afterB < limit && /\\s/.test(s[afterB])) afterB++;
+        if (afterB < limit && s[afterB] === "{") return true;
+        p = endB + 1;
+        continue;
+      }
+      if (c === ";" || c === "," || c === "}" || c === "\\n") {
+        const isMemberBoundary = /(?:^|[{;,\\n])[ \\t]*$/.test(pre);
+        const argInner = s.slice(openParen + 1, closeParen).trim();
+        const looksLikeParamList = argInner === "" || /^(?:\\.\\.\\.|[A-Za-z_$][\\w$]*\\s*[?:,=)]|this\\s*:)/.test(argInner);
+        return isMemberBoundary && looksLikeParamList;
+      }
+      p++;
+    }
+    return false;
+  };
   let taggedCursor = 0;
   for (const m of afterStyleTags.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled|css|createGlobalStyle|keyframes)(?![a-zA-Z0-9_$])/g)) {
     if (m.index < taggedCursor || inJsStr(m.index) || inProse(m.index) || inPreSvg(m.index)) continue;
@@ -5505,8 +5578,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
     if (afterStyleTags[afterGen] === "(") {
       const callEnd = findBalancedParenEnd(afterStyleTags, afterGen);
       if (callEnd === -1) continue;
-      const postCall = afterStyleTags.slice(callEnd + 1, callEnd + 64);
-      if (isBareHelper && /^(?:\\s*:\\s*[^{;=]+)?\\s*\\{/.test(postCall)) continue;
+      if (isBareHelper && isNonCallHelperDecl(afterStyleTags, m.index, afterGen, callEnd)) continue;
       const callInner = afterStyleTags.slice(afterGen + 1, callEnd);
       const callBaseLine = lineAtSrc(afterStyleTags, afterGen + 1);
       const cleanedCall = stripComments(callInner, false, true, true, false);
@@ -7054,11 +7126,11 @@ if (isStyle) {
     const onRawCmt = (kind, s0, e0, text0) => rawComments.push({ kind, start: s0, end: e0, text: text0 });
     const cleanRaw = isMarkupSfc
       ? stripHtmlSource(raw, lowerRel.endsWith(".svelte"), lowerRel.endsWith(".vue"), lowerRel.endsWith(".astro"), onRawCmt)
-      : stripComments(raw, false, true, true, fileExt === ".tsx" || fileExt === ".jsx", onRawCmt, 0);
+      : stripComments(raw, false, true, true, fileExt === ".tsx" || fileExt === ".jsx" || fileExt === ".js", onRawCmt, 0);
     const waivedByRule = collectWaivedReflexLines(
       raw,
       rawComments,
-      fileExt === ".tsx" || fileExt === ".jsx" || fileExt === ".astro",
+      fileExt === ".tsx" || fileExt === ".jsx" || fileExt === ".js" || fileExt === ".astro",
       fileExt === ".astro"
     );
     const preSvgRanges = findSvgBlockRanges(cleanRaw, isMarkupSfc, fileExt);
@@ -10806,6 +10878,61 @@ export const Logo = () => (
       const r63CvaBadRes = runGate(checker, r63CvaTvBad);
       assert.equal(r63CvaBadRes.status, 1, `R63 #5: real cva/tv arbitrary classes in base/variants/compoundVariants.class must fail: ${r63CvaBadRes.stdout}`);
       assert.match(r63CvaBadRes.stdout, /twArbitrary=5\b/, `R63 #5: expected twArbitrary=5: ${r63CvaBadRes.stdout}`);
+
+      // R64 #2 (.js JSX support + waiver) & #5 (non-call css/keyframes decls with long/unspaced/interface signatures vs ternary):
+      const r64JsFail = join(r48Dir, "R64JsxFail.js");
+      writeFileSync(
+        r64JsFail,
+        'export const Btn = () => <button className="p-[13px]" style={{ color: "#ff00aa !important" }}>Go</button>;\n'
+      );
+      const r64JsFailRes = runGate(checker, r64JsFail);
+      assert.equal(r64JsFailRes.status, 1, `R64 #2: .js file with JSX violations must fail guardrails: ${r64JsFailRes.stdout}`);
+      assert.match(r64JsFailRes.stdout, /styleColors=1\b/, `R64 #2: expected styleColors=1: ${r64JsFailRes.stdout}`);
+      assert.match(r64JsFailRes.stdout, /important=1\b/, `R64 #2: expected important=1: ${r64JsFailRes.stdout}`);
+      assert.match(r64JsFailRes.stdout, /twArbitrary=1\b/, `R64 #2: expected twArbitrary=1: ${r64JsFailRes.stdout}`);
+
+      const r64JsWaived = join(r48Dir, "R64JsxWaived.js");
+      writeFileSync(
+        r64JsWaived,
+        [
+          "export const Ok = () => (",
+          "  <div>",
+          "    {/* dsaf-ignore dsaf/hardcoded-color -- justified legacy brand swatch */}",
+          '    <span style={{ color: "#ff00aa" }} />',
+          "  </div>",
+          ");",
+        ].join("\n") + "\n"
+      );
+      assert.equal(runGate(checker, r64JsWaived).status, 0, "R64 #2: .js file with JSX {/* dsaf-ignore ... */} waiver must pass");
+
+      for (const [label, fname, code] of [
+        [
+          "long-return-type",
+          "longRet.ts",
+          'class B { css(y = { color: "#ff00aa !important" }): VeryLongReturnTypeNameHereExceeding64CharactersEasilyForTest { return y; } }\n',
+        ],
+        [
+          "unspaced-object-return",
+          "noSpaceObjRet.ts",
+          'class B2 { keyframes(y = { color: "#ff00aa !important" }):{ a: string } { return { a: String(y) }; } }\n',
+        ],
+        [
+          "interface-signature",
+          "interfaceSig.ts",
+          'interface CssApi { css(opts: { color: "#ff00aa !important" }): void; }\n',
+        ],
+      ]) {
+        const declFile = join(r48Dir, fname);
+        writeFileSync(declFile, code);
+        assert.equal(runGate(checker, declFile).status, 0, `R64 #5 (${label}): non-call declaration must not trigger guardrails`);
+      }
+
+      const r64TernaryFile = join(r48Dir, "ternaryCssCall.tsx");
+      writeFileSync(r64TernaryFile, 'const x = cond ? css({ color: "#ff00aa !important" }) : fallback;\n');
+      const r64TernaryRes = runGate(checker, r64TernaryFile);
+      assert.equal(r64TernaryRes.status, 1, `R64 #5: ternary css() call must still fail guardrails: ${r64TernaryRes.stdout}`);
+      assert.match(r64TernaryRes.stdout, /styleColors=1\b/);
+      assert.match(r64TernaryRes.stdout, /important=1\b/);
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

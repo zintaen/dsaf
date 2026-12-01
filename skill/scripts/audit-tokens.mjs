@@ -403,9 +403,10 @@ export function resolveDtcgExtends(root, issuesOut = null) {
         }
       }
     }
+    const fallbackType = typeof node.$__dsafFallbackType === "string" && node.$__dsafFallbackType ? node.$__dsafFallbackType : null;
     let localCopy = {};
     for (const [k, v] of Object.entries(node)) {
-      if (k === "$extends") continue;
+      if (k === "$extends" || k === "$__dsafFallbackType") continue;
       localCopy[k] =
         v && typeof v === "object" && !Array.isArray(v) && !k.startsWith("$")
           ? resolveGroup(v, stack, [...pathSegs, k])
@@ -419,6 +420,9 @@ export function resolveDtcgExtends(root, issuesOut = null) {
         localCopy.extensions = structuredClone(node.extensions);
       }
       localCopy = mergeResolvedDtcgGroups(resolvedBase, localCopy);
+    }
+    if (!getOwnGroupType(localCopy) && fallbackType && !isTokenLeafObject(localCopy)) {
+      localCopy.$type = fallbackType;
     }
     partialInherited.delete(node);
     stack.delete(node);
@@ -446,18 +450,23 @@ function prepareFileTreeForMerge(json) {
       if (!ownType && nextType != null) node.$type = nextType;
       return;
     }
-    if (!isRoot && !ownType && nextType != null) {
+    const hasExtends = typeof node.$extends === "string";
+    if (!isRoot && !ownType && !hasExtends && nextType != null) {
       node.$type = nextType;
     }
+    if (hasExtends && !ownType && inheritedType != null) {
+      node.$__dsafFallbackType = inheritedType;
+    }
+    const childType = hasExtends ? ownType : nextType;
     for (const [k, v] of Object.entries(node)) {
       if (k === "$root" && v && typeof v === "object" && !Array.isArray(v)) {
-        materialize(v, nextType, false);
+        materialize(v, childType, false);
         continue;
       }
       if (k.startsWith("$") || k === "extensions") continue;
       if ((k === "type" || k === "description") && (v == null || typeof v !== "object")) continue;
       if (v && typeof v === "object" && !Array.isArray(v)) {
-        materialize(v, nextType, false);
+        materialize(v, childType, false);
       }
     }
   };
@@ -8189,6 +8198,42 @@ function runSelfTest() {
       const darkReport = (r63OriginRes.dtcgFiles || []).find((f) => f.file === "dark.tokens.json");
       assert.ok(darkReport, "R63 #11: dark.tokens.json report must exist");
       assert.equal(darkReport.tokenCount, 2, "R63 #11: $extends-inherited $root token dark.card must attribute to dark.tokens.json");
+
+      // R64 #6 ($extends must prefer target base $type over enclosing group $type, falling back lexical only when base lacks $type):
+      const r64ExtDir = join(scratch, "r64-extends-type-order");
+      mkdirSync(r64ExtDir, { recursive: true });
+      writeFileSync(
+        join(r64ExtDir, "tokens.tokens.json"),
+        JSON.stringify({
+          $type: "fontWeight",
+          palette: { $type: "color", base: { fallback: { $value: "#888888" } } },
+          surface: { $extends: "{palette.base}", light: { $value: "#ffffff" }, dark: { $value: "#000000" } },
+        })
+      );
+      const r64ExtRes = scanTarget(r64ExtDir);
+      assert.equal(r64ExtRes.dtcgModes.parity.hasModes, true, "R64 #6: surface modes under $extends color group must activate mode parity");
+      assert.equal(r64ExtRes.dtcgModes.parity.lightCount, 1);
+      assert.equal(r64ExtRes.dtcgModes.parity.darkCount, 1);
+      assert.equal(r64ExtRes.dtcg.missingTypeIssues.length, 0);
+
+      const r64CrossDir = join(scratch, "r64-cross-extends-fallback");
+      mkdirSync(r64CrossDir, { recursive: true });
+      writeFileSync(
+        join(r64CrossDir, "01-base.tokens.json"),
+        JSON.stringify({ base: { sm: { $value: 4 } } })
+      );
+      writeFileSync(
+        join(r64CrossDir, "02-scale.tokens.json"),
+        JSON.stringify({ $type: "dimension", spacing: { $extends: "{base}", md: { $value: 8 } } })
+      );
+      const r64CrossRes = scanTarget(r64CrossDir);
+      assert.equal(r64CrossRes.dtcg.tokenCount, 3, "R64 #6: cross-file $extends fallback expected 3 tokens");
+      assert.equal(r64CrossRes.dtcg.typedCount, 2, "R64 #6: spacing.sm and spacing.md must fall back to 02-scale $type='dimension'");
+      assert.deepEqual(
+        r64CrossRes.dtcg.missingTypeIssues.map((i) => i.path),
+        ["base.sm"],
+        "R64 #6: only untyped source token base.sm should report missing_type"
+      );
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");
