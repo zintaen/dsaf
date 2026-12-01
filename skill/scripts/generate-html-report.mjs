@@ -121,7 +121,10 @@ export function renderHtmlReport(summary, opts = {}) {
       : personas
           .map((p) => {
             const rawRules = Array.isArray(p.findingRules) ? p.findingRules : [];
-            const rawImp = p.impactedCount != null && String(p.impactedCount).trim() !== "" ? Number(p.impactedCount) : NaN;
+            const rawImp =
+              typeof p.impactedCount === "number" || (typeof p.impactedCount === "string" && p.impactedCount.trim() !== "")
+                ? Number(p.impactedCount)
+                : NaN;
             const impactCount = Number.isFinite(rawImp) && rawImp >= 0 ? (rawImp === 0 && rawRules.length > 0 ? rawRules.length : rawImp) : rawRules.length;
             const rulesList = rawRules.slice(0, 3).map((x) => `<code>${esc(x)}</code>`).join(", ");
             const impactCell =
@@ -938,6 +941,25 @@ function runSelfTest() {
   assert.match(r43RegHtml, /Regression Diff/);
   assert.match(r43RegHtml, /Scorecard regressed: before\.total dropped by 12\.0/);
   assert.ok(!nullHtml.includes("Regression Diff"), "Default HTML report without regressionDiff must omit Regression Diff banner");
+
+  // R57 A4-L3: boolean/array/empty-string impactedCount must NOT coerce to 1 or 0
+  const r57Html = renderHtmlReport({
+    target: "/workspace/my-dsaf-app",
+    personas: {
+      count: 4,
+      items: [
+        { id: "p-bool", name: "Bool Persona", axis: "a11y", impactedCount: true, findingRules: [] },
+        { id: "p-arr", name: "Arr Persona", axis: "contrast", impactedCount: [1], findingRules: [] },
+        { id: "p-empty", name: "Empty Persona", axis: "motion", impactedCount: "", findingRules: ["dsaf/rule-1", "dsaf/rule-2"] },
+        { id: "p-str", name: "StrNum Persona", axis: "touch", impactedCount: "5", findingRules: [] },
+      ],
+    },
+  });
+  assert.doesNotMatch(r57Html, />1 issue</, "R57 A4-L3: boolean true / [1] impactedCount must not coerce to 1");
+  assert.match(r57Html, /Bool Persona[\s\S]*?>Clean</, "R57 A4-L3: Bool Persona with [] findingRules falls back to Clean");
+  assert.match(r57Html, /Arr Persona[\s\S]*?>Clean</, "R57 A4-L3: Arr Persona with [] findingRules falls back to Clean");
+  assert.match(r57Html, /Empty Persona[\s\S]*?>2 issues</, "R57 A4-L3: Empty Persona must fall back to findingRules.length (2)");
+  assert.match(r57Html, /StrNum Persona[\s\S]*?>5 issues</, "R57 A4-L3: numeric string impactedCount '5' still parses cleanly");
 
   console.log("HTML_REPORT_SELF_TEST_PASSED (offline editorial report + XSS escaping + accessible tabs/table)");
   return 0;

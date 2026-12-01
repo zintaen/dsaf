@@ -784,6 +784,25 @@ export function validateDtcgTokens(source) {
           break;
         }
       }
+    } else if (
+      tok.type == null &&
+      typeof tok.value === "string" &&
+      /^(?:light-dark|color-mix)\s*\(/i.test(tok.value.trim())
+    ) {
+      let hasColorRef = false;
+      let hasNonColorRef = false;
+      for (const entry of baseRefsByPath.get(tok.path) ?? []) {
+        const modeTargets = resolveRefTargets(entry.target, tok.path, entry.modeKey);
+        for (const mt of modeTargets) {
+          if (mt === tok.path || stack.includes(mt)) continue;
+          const candType = resolveType(byPath.get(mt), [...stack, tok.path]);
+          if (candType === "color") hasColorRef = true;
+          else if (candType) hasNonColorRef = true;
+        }
+      }
+      if (hasColorRef && !hasNonColorRef) {
+        resolved = "color";
+      }
     }
     const finalType = tok.type ?? resolved ?? null;
     typeByPath.set(tok.path, finalType);
@@ -2370,7 +2389,9 @@ export function analyzeDtcgModesAndContrast(source) {
   for (const fg of resolvedColors) {
     if (!isFgPath(fg.path)) continue;
     if (primitiveNamespaceRe.test(fg.path)) continue;
+    if ((fg.alpha ?? 1) <= 0) continue;
     const fgNormPath = splitCamel(fg.path);
+    if (/(?:^|[._-])(?:disabled|inactive|transparent)(?:$|[._-])/.test(fgNormPath)) continue;
     const fgRolePath = stripModePath(fg.path, fg.mode, fg.isInvariant);
     const fgComp = extractCompSlug(fgRolePath);
     if (isNonFillPath(fg.path) || numericScaleStepRe.test(fgNormPath)) continue;
@@ -4274,6 +4295,7 @@ export function scanTarget(targetPath, options = {}) {
     const markupOpts = isStyle
       ? null
       : {
+          filePath: rel,
           isMarkupSfc: /\.(?:html?|vue|svelte|astro)$/i.test(lowerCf),
           braceExprs: !/\.(?:html?|vue)$/i.test(lowerCf),
           mustacheExprs: /\.vue$/i.test(lowerCf),
@@ -4521,7 +4543,7 @@ export function scanTarget(targetPath, options = {}) {
       maskRangePreservingLines(nonTwChars, m.index, m.index + m[0].length);
     }
     const linePreservingNonTw = nonTwChars.join("");
-    const colorScanSurface = maskNonColorHashContextsPreservingLines(
+    const preColorSurface = maskNonColorHashContextsPreservingLines(
       linePreservingNonTw,
       isStyle,
       [...embeddedStyleRanges, ...cssInJsRanges],
@@ -4529,6 +4551,9 @@ export function scanTarget(targetPath, options = {}) {
       cssInJsRanges,
       markupOpts
     );
+    const colorScanSurface = isStyle
+      ? preColorSurface
+      : extractImportantStyleSurfacePreservingLines(preColorSurface, false, markupOpts || {});
     const fileCiFindings = [];
 
     let fileColorDrift = 0;
@@ -5654,7 +5679,7 @@ function runSelfTest() {
       join(r6JsScss, "Retries.tsx"),
       [
         `export const X = ({ flag, retries }: { flag: boolean; retries: number }) => (`,
-        `  <span data-c={flag ? --retries : "#ff00aa"} />`,
+        `  <span style={{ color: flag ? String(--retries) : "#ff00aa" }} />`,
         `);`,
       ].join("\n")
     );
@@ -6622,7 +6647,7 @@ function runSelfTest() {
       [
         'export const Docs = () => (<><button title={"Example: p-[12px] bg-[#ff00aa]"}>Tip</button><code>{"<div className=\\"p-[12px] bg-[#ff00aa]\\">"}</code><p>p-[12px] bg-[#ff00aa]</p></>);',
         'const guide = \'Avoid style="color: #ff00aa" and bg-[#ff00aa]\';',
-        'export const Real = () => <span data-c={true ? "x" : "#ff00aa"} />;',
+        'export const Real = () => <span style={{ color: true ? "x" : "#ff00aa" }} />;',
       ].join("\n") + "\n"
     );
     const r24DocScan = scanTarget(r24DocDir);
@@ -6896,9 +6921,16 @@ function runSelfTest() {
     assert.ok(Array.isArray(r37OkNone) && r37OkNone[3] === 0, "R37 A2-L2: oklch(... / none) must parse alpha 0");
     const r37NoneContrast = analyzeDtcgModesAndContrast({
       surface: { bg: { $type: "color", $value: "#ffffff" } },
-      text: { noneAlpha: { $type: "color", $value: "rgb(0 0 0 / none)" } },
+      text: {
+        noneChannel: { $type: "color", $value: "rgb(none 0 0 / 0.8)" },
+        noneAlpha: { $type: "color", $value: "rgb(0 0 0 / none)" },
+        disabled: { $type: "color", $value: "#9ca3af" },
+        inactive: { $type: "color", $value: "#a3a3a3" },
+        transparent: { $type: "color", $value: "#00000000" },
+      },
     });
-    assert.ok(r37NoneContrast.contrast.pairsEvaluated >= 1, "R37 A2-L2: rgb(0 0 0 / none) token must be evaluated in contrast check");
+    assert.equal(r37NoneContrast.contrast.pairsEvaluated, 1, "R37 A2-L2 / R57 A2-H1: only non-exempt noneChannel token must be evaluated in contrast check");
+    assert.equal(r37NoneContrast.contrast.wcagFailures, 0, "R57 A2-H1: zero-alpha and disabled/inactive/transparent tokens must not fail contrast");
     const r37AppVueDir = join(scratch, "r37-app-vue");
     mkdirSync(r37AppVueDir, { recursive: true });
     writeFileSync(
@@ -7464,24 +7496,23 @@ function runSelfTest() {
     assert.equal(parseCssColorToRgba("oklch(0.6 0.15 calc(90deg + 50%))"), null, "R49 A2-L1: mixed deg + % in hue must be rejected");
     assert.deepEqual(parseCssColorToRgba("hsl(calc(90deg + 0.25turn) 100% 50%)"), [0, 255, 255, 1], "R49 A2-L1: valid angle addition in hue must still resolve");
 
-    // Round 51 (R51-A2-M2 DTCG alpha:"none" contrast + R51-A2-L2 scanTarget scope containment):
+    // Round 51 (R51-A2-M2 DTCG alpha:"none" zero-alpha exemption per R57 A2-H1 + R51-A2-L2 scanTarget scope containment):
     const r51Contrast = analyzeDtcgModesAndContrast({
       bg: { $type: "color", $value: { colorSpace: "srgb", components: [0.06, 0.09, 0.16] } },
       fgNone: { $type: "color", $value: { colorSpace: "srgb", components: [1, 1, 1], alpha: "none" } },
       fgOklchNone: { $type: "color", $value: { colorSpace: "oklch", components: [0.98, 0.01, 250], alpha: "none" } },
       fgZero: { $type: "color", $value: { colorSpace: "srgb", components: [1, 1, 1], alpha: 0 } },
     });
-    assert.equal(r51Contrast.contrast.pairsEvaluated, 3);
-    assert.equal(r51Contrast.contrast.wcagFailures, 3, "R51 A2-M2: alpha:'none' on white text must compose against bg and fail contrast");
-    const r51FgNone = r51Contrast.contrast.failingPairs.find((p) => p.fg === "fgNone");
-    const r51FgOklchNone = r51Contrast.contrast.failingPairs.find((p) => p.fg === "fgOklchNone");
-    assert.ok(r51FgNone && r51FgOklchNone, "R51 A2-M2: failingPairs must include fgNone and fgOklchNone");
-    assert.equal(r51FgNone.wcagRatio, 1, "R51 A2-M2: srgb alpha:'none' must resolve to 0 alpha (1:1)");
-    assert.equal(r51FgNone.apcaLc, 0);
-    assert.equal(r51FgNone.wcagPassAA, false);
-    assert.equal(r51FgOklchNone.wcagRatio, 1, "R51 A2-M2: oklch alpha:'none' must resolve to 0 alpha (1:1)");
-    assert.equal(r51FgOklchNone.apcaLc, 0);
-    assert.equal(r51FgOklchNone.wcagPassAA, false);
+    assert.equal(r51Contrast.contrast.pairsEvaluated, 0, "R51 A2-M2 / R57 A2-H1: alpha:'none' (0) and alpha:0 tokens must skip contrast evaluation");
+    assert.equal(r51Contrast.contrast.wcagFailures, 0, "R57 A2-H1: zero-alpha tokens must never produce unwaivable Floor failures");
+
+    const r51SemiContrast = analyzeDtcgModesAndContrast({
+      bg: { $type: "color", $value: { colorSpace: "srgb", components: [0.06, 0.09, 0.16] } },
+      fgNone: { $type: "color", $value: { colorSpace: "srgb", components: [1, 1, 1], alpha: "none" } },
+      fgSemi: { $type: "color", $value: { colorSpace: "srgb", components: [1, 1, 1], alpha: 0.2 } },
+    });
+    assert.equal(r51SemiContrast.contrast.pairsEvaluated, 1, "R51 A2-M2 / R57 A2-H1: only semi-transparent alpha>0 token evaluates");
+    assert.equal(r51SemiContrast.contrast.wcagFailures, 1, "R51 A2-M2: semi-transparent low-contrast foreground still fails WCAG");
 
     const r51ScopeBase = join(scratch, "r51-scope-base");
     const r51ScopeSub = join(r51ScopeBase, "sub");
@@ -7712,6 +7743,59 @@ function runSelfTest() {
     assert.equal(r56L2Scan.drift.definedCssVariables, 2, "R56 A2-L2: createGlobalStyle --brand-used/--brand-orphan register without counting ${...} --fake");
     assert.equal(r56L2Scan.drift.semanticOrphanCount, 1, "R56 A2-L2: only --brand-orphan counts as orphan (not ${...} --fake)");
     assert.ok(!r56L2Scan.drift.semanticOrphansSample.includes("--fake"), "R56 A2-L2 negative: ${...} interpolation must not emit --fake orphan");
+
+    // R57 (A2-H1 zero-alpha/exempt tokens, A2-L2 light-dark/color-mix $type inference, A2-L3 non-style JS color exclusion, A4-H3 .ts cast):
+    const r57L2 = validateDtcgTokens({
+      brand: {
+        lightBg: { $type: "color", $value: "#ffffff" },
+        darkBg: { $type: "color", $value: "#111111" },
+        autoBg: { $value: "light-dark({brand.lightBg}, {brand.darkBg})" },
+        mixed: { $value: "color-mix(in oklch, {brand.lightBg} 70%, {brand.darkBg})" },
+      },
+    });
+    assert.equal(r57L2.missingTypeIssues.length, 0, "R57 A2-L2: light-dark()/color-mix() referencing color aliases must infer $type='color'");
+    assert.equal(r57L2.typedCount, 4, "R57 A2-L2: all 4 tokens must have inferred color type");
+
+    const r57UiDir = join(scratch, "r57-ui-color");
+    mkdirSync(r57UiDir, { recursive: true });
+    writeFileSync(
+      join(r57UiDir, "Data.tsx"),
+      [
+        'const paletteConfig = { accent: "#112233", bg: "rgb(1, 2, 3)" };',
+        'export const Card = () => <div className="p-4">{paletteConfig.accent}</div>;',
+      ].join("\n") + "\n"
+    );
+    writeFileSync(
+      join(r57UiDir, "Comp.svelte"),
+      [
+        "<script>",
+        'const themeHex = "#445566";',
+        "</script>",
+        '<div style="color: var(--fg)">{themeHex}</div>',
+      ].join("\n") + "\n"
+    );
+    writeFileSync(
+      join(r57UiDir, "Cast.ts"),
+      [
+        "export const castFn = (raw: unknown) => {",
+        '  const el = <HTMLElement>raw; // dsaf-ignore dsaf/important-override -- intentional dom cast comment',
+        '  const y = <Record<string, any>>raw;',
+        '  const s = "color: #abcdef !important";',
+        "  return { el, y, s };",
+        "};",
+      ].join("\n") + "\n"
+    );
+    writeFileSync(
+      join(r57UiDir, "StyleHit.tsx"),
+      [
+        'import styled from "styled-components";',
+        "const Box = styled.div`${borderMixin('#ff00aa')} color: #223344;`;",
+        'export const Inline = () => <div style={{ color: "#334455" }} />;',
+      ].join("\n") + "\n"
+    );
+    const r57UiScan = scanTarget(r57UiDir);
+    assert.equal(r57UiScan.drift.hardcodedColorHits, 3, "R57 A2-L3: non-style JS/script hex must be ignored while styled.div + inline style count cleanly (3)");
+    assert.equal(r57UiScan.drift.importantOverrides, 0, "R57 A4-H3: .ts cast <HTMLElement> must not expose JS string !important");
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");
     return 0;

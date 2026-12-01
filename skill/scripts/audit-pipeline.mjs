@@ -173,7 +173,7 @@ export function buildRuntimeArgs(opts = {}, rtPath = null) {
   const urlVal = opts.url ? String(opts.url).trim() : "";
   const cdpVal = opts.cdp ? String(opts.cdp).trim() : "";
   const sbVal = opts.storybook ? String(opts.storybook).trim() : "";
-  if (urlVal) rtArgs.push("--live");
+  if (/^https?:\/\//i.test(urlVal)) rtArgs.push("--live");
   if (cdpVal) rtArgs.push("--cdp", cdpVal);
   if (opts.cdpTarget) rtArgs.push("--target", opts.cdpTarget);
   if (opts.extendedViewports) rtArgs.push("--extended-viewports");
@@ -425,7 +425,7 @@ export function runAuditPipeline(opts = {}) {
       if (stUrl.isDirectory()) {
         let hasHtml = false;
         for (const name of readdirSync(absUrl)) {
-          if (!name.toLowerCase().endsWith(".html")) continue;
+          if (!/\.html?$/i.test(name)) continue;
           try {
             if (statSync(join(absUrl, name)).isFile()) {
               hasHtml = true;
@@ -1471,18 +1471,18 @@ function runSelfTest() {
     symlinkSync(r25PipeSelf, r25PipeCliSym);
     assert.equal(spawnSync(process.execPath, [r25PipeCliSym, "--help"], { encoding: "utf8" }).status, 0);
 
-    // Round 27 (A1-M1): --url <dir> accepts only top-level regular .html files (matching audit-runtime) and aborts before creating --out
+    // Round 27 (A1-M1): --url <dir> accepts only top-level regular .html/.htm files (matching audit-runtime) and aborts before creating --out
     const r27SubHtml = join(scratch, "r27-sub-html");
-    const r27HtmOnly = join(scratch, "r27-htm-only");
+    const r27TxtOnly = join(scratch, "r27-txt-only");
     const r27BrokenUrlDir = join(scratch, "r27-broken-html-dir");
     const r27AbortOut = join(scratch, "r27-abort-out");
     mkdirSync(join(r27SubHtml, "sub"), { recursive: true });
-    mkdirSync(r27HtmOnly, { recursive: true });
+    mkdirSync(r27TxtOnly, { recursive: true });
     mkdirSync(r27BrokenUrlDir, { recursive: true });
     writeFileSync(join(r27SubHtml, "sub/index.html"), "<html><body>sub</body></html>");
-    writeFileSync(join(r27HtmOnly, "index.htm"), "<html><body>htm</body></html>");
+    writeFileSync(join(r27TxtOnly, "notes.txt"), "not html");
     symlinkSync(join(scratch, "missing-r27.html"), join(r27BrokenUrlDir, "broken.html"));
-    for (const badUrlDir of [r27SubHtml, r27HtmOnly, r27BrokenUrlDir]) {
+    for (const badUrlDir of [r27SubHtml, r27TxtOnly, r27BrokenUrlDir]) {
       const r27Run = spawnSync(
         process.execPath,
         [r25PipeSelf, r23App, "--url", badUrlDir, "--out", r27AbortOut],
@@ -1492,13 +1492,15 @@ function runSelfTest() {
     }
     assert.equal(existsSync(r27AbortOut), false, "R27 A1-M1: failed --url dir check must not create --out");
 
-    // R30 (A1-L3): buildRuntimeArgs must place '--' before opts.url so leading-dash paths like '-page.html' parse cleanly in audit-runtime
+    // R30 (A1-L3) & R57 (A3-M6): buildRuntimeArgs must place '--' before opts.url, and only pass --live for http(s) URLs
     {
       const r30RtArgs = buildRuntimeArgs({ url: "-page.html", routes: "/a" }, null);
       assert.deepEqual(r30RtArgs.slice(-2), ["--", "-page.html"]);
       const r30Parsed = parseRuntimeArgs(r30RtArgs);
       assert.deepEqual(r30Parsed.targets, ["-page.html"]);
-      assert.equal(r30Parsed.live, true);
+      assert.equal(r30Parsed.live, false, "R57 A3-M6: local file -page.html must not enable --live");
+      const r57LiveParsed = parseRuntimeArgs(buildRuntimeArgs({ url: "https://example.com", routes: "/a" }, null));
+      assert.equal(r57LiveParsed.live, true, "R57 A3-M6: https:// URL must enable --live");
     }
 
     // R31 (A1-L2, A1-L4): renderAuditMarkdown table escaping and whitespace-padded URL/Storybook handling
@@ -1794,6 +1796,37 @@ function runSelfTest() {
       assert.equal(existsSync(r56BadOut3), false, "R56 A3-L3: failed --cdp must not create --out");
     }
 
+    // R57 (A3-M7 flag-shaped option values & A3-L2 .htm URL directory detection):
+    {
+      const plSelfPath = fileURLToPath(import.meta.url);
+      for (const badCliArgs of [
+        [r23App, "--out", "--json"],
+        [r23App, "--url", "--scope"],
+        [r23App, "--ds-css", "--compact"],
+        [r23App, "--format", "-h"],
+        ["--out"],
+      ]) {
+        const res = spawnSync(process.execPath, [plSelfPath, ...badCliArgs], { encoding: "utf8" });
+        assert.equal(res.status, 2, `R57 A3-M7: '${badCliArgs.join(" ")}' must exit 2`);
+      }
+      const r57NoHtmlDir = join(scratch, "r57-no-html-dir");
+      mkdirSync(r57NoHtmlDir, { recursive: true });
+      writeFileSync(join(r57NoHtmlDir, "notes.txt"), "not html\n");
+      assert.throws(
+        () => runAuditPipeline({ target: r23App, url: r57NoHtmlDir, storybook: join(scratch, "r57-missing-sb.json") }),
+        /contains no HTML files/i,
+        "R57 A3-L2: --url directory without .html/.htm must fail HTML check"
+      );
+      const r57HtmDir = join(scratch, "r57-htm-dir");
+      mkdirSync(r57HtmDir, { recursive: true });
+      writeFileSync(join(r57HtmDir, "page.HTM"), "<!doctype html><html><body>ok</body></html>");
+      assert.throws(
+        () => runAuditPipeline({ target: r23App, url: r57HtmDir, storybook: join(scratch, "r57-missing-sb.json") }),
+        /Storybook path not found/i,
+        "R57 A3-L2: .HTM file in --url directory must pass HTML check and reach --storybook validation"
+      );
+    }
+
     console.log("AUDIT_PIPELINE_SELF_TEST_PASSED (recon + scoped tokens + personas + html + figma-diff + SARIF)");
     return 0;
   } finally {
@@ -1870,6 +1903,40 @@ function main() {
     console.error("Error: non-empty <target> directory is required unless --self-test is passed.");
     process.exit(2);
   }
+  const assertNotFlagValue = (val, flagName) => {
+    const trimmed = String(val ?? "").trim();
+    if (trimmed.startsWith("--") || trimmed === "-h") {
+      console.error(`Error: invalid value '${val}' for ${flagName} (looks like a CLI flag; provide an explicit value instead).`);
+      process.exit(2);
+    }
+  };
+  for (const [k, flag] of [
+    ["url", "--url"],
+    ["routes", "--routes"],
+    ["cdp", "--cdp"],
+    ["target", "--target"],
+    ["figma", "--figma"],
+    ["code-connect", "--code-connect"],
+    ["prefix", "--prefix"],
+    ["storybook", "--storybook"],
+    ["baseline", "--baseline"],
+    ["current", "--current"],
+    ["axe", "--axe"],
+    ["executable-path", "--executable-path"],
+    ["theme-toggle", "--theme-toggle"],
+    ["sarif", "--sarif"],
+    ["scope", "--scope"],
+    ["out", "--out"],
+    ["html", "--html"],
+    ["preview-href", "--preview-href"],
+    ["format", "--format"],
+  ]) {
+    if (values[k] !== undefined) assertNotFlagValue(values[k], flag);
+  }
+  for (const cssPath of values["ds-css"] || []) {
+    assertNotFlagValue(cssPath, "--ds-css");
+  }
+  assertNotFlagValue(target, "<target>");
 
   const summary = runAuditPipeline({
     target,

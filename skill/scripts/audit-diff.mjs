@@ -192,9 +192,9 @@ export function diffScorecards(baseline, current, currentPhase = "before") {
       reason: `Newly introduced Hard Floor blocker: ${nb}`,
     });
   }
-  const baseCapped = Boolean(baseline.phases.before.prose_only_capped);
+  const baseProseOnly = Boolean(baseline.phases.before.prose_only || baseline.phases.before.prose_only_capped);
   const curCapped = Boolean(curPhaseObj.prose_only_capped);
-  if (!baseCapped && curCapped) {
+  if (!baseProseOnly && curCapped) {
     const capDelta =
       baseTotal != null && curTotal != null
         ? normZero(Number((curTotal - baseTotal).toFixed(2)))
@@ -589,6 +589,32 @@ function runSelfTest() {
   assert.ok(r47CapRow, "R47 A4-L4: CAP:prose-only row must exist");
   assert.ok(!String(r47CapRow.pre).includes("undefined"), "R47 A4-L4: pre must not emit literal 'undefined'");
   assert.equal(r47CapRow.delta, -1, "R47 A4-L4: undefined baseTotal must yield delta -1");
+
+  // R57 A4-H1: pure score improvement on two prose-only phases (before below cap, after capped) must NOT emit CAP:prose-only regression
+  const r57ProseBase = compute({
+    type: "system",
+    before: Object.fromEntries(
+      dsIds.map((c, idx) => [
+        c,
+        { score: idx < 4 ? 1 : 0, findings: ["F-01"], bands: { prose: 25, artifacts: 0, verification: 0 } },
+      ])
+    ),
+  });
+  const r57ProseCur = compute({
+    type: "system",
+    before: Object.fromEntries(
+      dsIds.map((c) => [c, { score: 1, findings: ["F-01"], bands: { prose: 40, artifacts: 0, verification: 0 } }])
+    ),
+  });
+  assert.equal(r57ProseBase.phases.before.prose_only, true);
+  assert.equal(r57ProseBase.phases.before.prose_only_capped, undefined);
+  assert.equal(r57ProseCur.phases.before.prose_only_capped, true);
+  const r57ProseDiff = diffScorecards(r57ProseBase, r57ProseCur, "before");
+  assert.equal(
+    r57ProseDiff.regressions.some((r) => r.id === "CAP:prose-only"),
+    false,
+    "R57 A4-H1: before prose_only=true rising into cap must not trigger false CAP:prose-only regression"
+  );
 
   console.log("AUDIT_DIFF_SELF_TEST_PASSED (improvements + regression lock + override log)");
   return 0;

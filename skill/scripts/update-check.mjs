@@ -7,6 +7,7 @@
  */
 
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -63,9 +64,13 @@ export function compareSemver(a, b) {
 }
 
 export function getDefaultCachePath() {
-  if (process.env.DSAF_UPDATE_CACHE) return resolve(process.env.DSAF_UPDATE_CACHE);
-  const dir = process.env.DSAF_UPDATE_CACHE_DIR ? resolve(process.env.DSAF_UPDATE_CACHE_DIR) : join(homedir(), ".dsaf");
-  return join(dir, "update-check.json");
+  const explicitFile = String(process.env.DSAF_UPDATE_CACHE || "").trim();
+  if (explicitFile) return resolve(explicitFile);
+  const explicitDir = String(process.env.DSAF_UPDATE_CACHE_DIR || "").trim();
+  if (explicitDir) return join(resolve(explicitDir), "update-check.json");
+  const homeDir = String(homedir() || "").trim();
+  if (!homeDir) return null;
+  return join(resolve(homeDir), ".dsaf", "update-check.json");
 }
 
 export function shouldSuppressUpdateCheck({ command = "", argv = [], env = process.env } = {}) {
@@ -164,7 +169,7 @@ export function readCachedUpdate(
 
 export async function checkLatestVersion(opts = {}) {
   const currentVersion = opts.currentVersion || UPDATE_CHECK_VERSION;
-  const cachePath = opts.cachePath || getDefaultCachePath();
+  const cachePath = opts.cachePath !== undefined ? opts.cachePath : getDefaultCachePath();
   const ttlMs = typeof opts.ttlMs === "number" && opts.ttlMs >= 0 ? opts.ttlMs : DEFAULT_TTL_MS;
   const timeoutMs = typeof opts.timeoutMs === "number" && opts.timeoutMs > 0 ? opts.timeoutMs : 1500;
   const cacheOnly = Boolean(opts.cacheOnly);
@@ -235,19 +240,21 @@ export async function checkLatestVersion(opts = {}) {
       throw new Error("Invalid version in npm registry response");
     }
     const checkedAt = new Date().toISOString();
-    const tmpCachePath = `${cachePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
-    try {
-      mkdirSync(dirname(cachePath), { recursive: true });
-      writeFileSync(
-        tmpCachePath,
-        JSON.stringify({ schema: "dsaf-update-cache/1", latestVersion, checkedAt, registryUrl }, null, 2) + "\n",
-        "utf8"
-      );
-      renameSync(tmpCachePath, cachePath);
-    } catch {
+    if (cachePath) {
+      const tmpCachePath = `${cachePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 8)}.tmp`;
       try {
-        rmSync(tmpCachePath, { force: true });
-      } catch {}
+        mkdirSync(dirname(cachePath), { recursive: true });
+        writeFileSync(
+          tmpCachePath,
+          JSON.stringify({ schema: "dsaf-update-cache/1", latestVersion, checkedAt, registryUrl }, null, 2) + "\n",
+          "utf8"
+        );
+        renameSync(tmpCachePath, cachePath);
+      } catch {
+        try {
+          rmSync(tmpCachePath, { force: true });
+        } catch {}
+      }
     }
     const cmp = compareSemver(currentVersion, latestVersion);
     return {
@@ -407,6 +414,24 @@ async function runSelfTest() {
     assert.equal(shouldSuppressUpdateCheck({ command: "figma-diff", argv: ["--tokens", "t"], env: {} }), true, "R46 A1-L1: figma-diff default json suppresses update check");
     assert.equal(shouldSuppressUpdateCheck({ command: "figma-diff", argv: ["--format=json"], env: {} }), true, "R46 A1-L1: figma-diff --format=json suppresses update check");
     assert.equal(shouldSuppressUpdateCheck({ command: "figma-diff", argv: ["--format", "markdown"], env: {} }), false, "R46 A1-L1: figma-diff markdown mode allows update check");
+
+    // Round 57 (A1-M4 empty HOME must not fall back to .dsaf/ in cwd):
+    const r57Cwd = join(scratch, "r57-empty-home-cwd");
+    mkdirSync(r57Cwd, { recursive: true });
+    const r57Cli = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--offline", "--json"], {
+      cwd: r57Cwd,
+      env: { ...process.env, HOME: "", DSAF_UPDATE_CACHE: "", DSAF_UPDATE_CACHE_DIR: "" },
+      encoding: "utf8",
+    });
+    assert.equal(r57Cli.status, 0, r57Cli.stderr);
+    assert.equal(existsSync(join(r57Cwd, ".dsaf")), false, "R57 A1-M4: empty HOME must not create .dsaf/ inside cwd");
+    const r57NoCacheFetch = await checkLatestVersion({
+      currentVersion: UPDATE_CHECK_VERSION,
+      cachePath: null,
+      fetchImpl: mockFetch,
+    });
+    assert.equal(r57NoCacheFetch.ok, true);
+    assert.equal(r57NoCacheFetch.latestVersion, "0.9.9");
 
     console.log("UPDATE_CHECK_SELF_TEST_PASSED (semver + suppression + 24h cache + offline fail-open + stderr notice)");
     return 0;

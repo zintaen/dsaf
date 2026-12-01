@@ -69,6 +69,9 @@ function resolveTargets({ agent = "all", scope = "user", dir, cwd = process.cwd(
   if (cwd !== undefined && (typeof cwd !== "string" || cwd.trim().length === 0)) {
     throw new Error("Parameter '--cwd' must be a non-empty path.");
   }
+  if (normScope === "user" && (typeof home !== "string" || home.trim().length === 0)) {
+    throw new Error("User home directory could not be resolved (HOME is empty).");
+  }
   const base = normScope === "user" ? resolve(home) : resolve(cwd);
   const seen = new Set();
   const out = [];
@@ -260,7 +263,18 @@ function installSkillTo(destPath, { dryRun = false, projectRoot = null } = {}) {
 
 function installSkills(opts = {}) {
   const targets = resolveTargets(opts);
-  const projectRoot = targets.some((t) => t.scope === "project") ? resolve(opts.cwd ?? process.cwd()) : null;
+  const projectRoot = opts.dir === undefined && targets.some((t) => t.scope === "project") ? resolve(opts.cwd ?? process.cwd()) : null;
+  if (projectRoot !== null) {
+    try {
+      lstatSync(projectRoot);
+    } catch (err) {
+      if (err?.code === "ENOENT") throw new Error(`Target directory not found: ${projectRoot}`);
+      throw err;
+    }
+    if (!existsSync(projectRoot) || !statSync(projectRoot).isDirectory()) {
+      throw new Error(`Target path is not a directory: ${projectRoot}`);
+    }
+  }
   for (const t of targets) {
     validateInstallTarget(t.path, t.scope === "project" ? projectRoot : null);
   }
@@ -384,6 +398,20 @@ function runSelfTest() {
     ]) {
       assert.equal(spawnSync(process.execPath, [fileURLToPath(import.meta.url), ...badCli], { encoding: "utf8" }).status, 2);
     }
+
+    // Round 57 (A1-M4 empty HOME rejection & A1-L2 missing project cwd rejection):
+    assert.throws(
+      () => installSkills({ agent: "claude", scope: "user", home: "" }),
+      /HOME is empty/,
+      "R57 A1-M4: user-scope with empty home must fail instead of falling back to cwd"
+    );
+    const r57MissingCwd = join(scratch, "does-not-exist-cwd");
+    assert.throws(
+      () => installSkills({ agent: "claude", scope: "project", cwd: r57MissingCwd }),
+      /Target directory not found/,
+      "R57 A1-L2: project-scope with nonexistent cwd must throw before mkdirSync"
+    );
+    assert.equal(existsSync(r57MissingCwd), false, "R57 A1-L2: nonexistent cwd must not be created");
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

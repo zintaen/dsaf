@@ -70,7 +70,7 @@ function listAllFiles(dir) {
 
 function checkLinks(mdFiles) {
   const errors = [];
-  const linkRe = /\[[^\]]+\]\((?!https?:|mailto:|tel:|data:|#|\/)([^)#\s]+(?:#[^)\s]*)?)\)/gi;
+  const linkRe = /\[[^\]]+\]\((?!https?:|mailto:|tel:|data:|#|\/)([^)#\s]+(?:#[^)\s]*)?)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)/gi;
   for (const file of mdFiles) {
     const body = readFileSync(file, "utf8");
     for (const m of body.matchAll(linkRe)) {

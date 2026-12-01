@@ -413,6 +413,7 @@ function evaluatePhase(auditType, pillars, weights, scores, blockers) {
   }
 
   let total = scoredWeightSum > 0 ? normZero(Number((weightedPointsSum * normFactor).toFixed(2))) : null;
+  let proseOnly = false;
   let proseOnlyCapped = false;
   if (auditType === "system" && total !== null) {
     const positiveEntries = Object.values(scores).filter((e) => e && e.score !== "N/A" && e.score > 0);
@@ -422,6 +423,7 @@ function evaluatePhase(auditType, pillars, weights, scores, blockers) {
       positiveEntries.length > 0 &&
       positiveEntries.every((e) => e.bands === null || (e.bands.artifacts === 0 && e.bands.verification === 0));
     if (hasProseCapTrigger) {
+      proseOnly = true;
       if (total > 39.9) {
         proseOnlyCapped = true;
         total = 39.9;
@@ -432,6 +434,7 @@ function evaluatePhase(auditType, pillars, weights, scores, blockers) {
     pillars: pillarResults,
     scored_weight_sum: Number(scoredWeightSum.toFixed(2)),
     total,
+    ...(proseOnly ? { prose_only: true } : {}),
     ...(proseOnlyCapped ? { prose_only_capped: true } : {}),
     hard_floor_blockers: blockers,
     grade: gradeFor(auditType, total, blockers),
@@ -1493,6 +1496,26 @@ function runSelfTest() {
     /removes all 3-band 'bands'/i,
     "R55 #14: downgrading the sole banded criterion while promoting another without bands must throw"
   );
+
+  // R57 A4-H1: pure score improvement on two prose-only phases below cap emits prose_only: true without false prose_only_capped
+  const r57ProseBelowCap = compute({
+    type: "system",
+    before: Object.fromEntries(
+      sIds.map((c, idx) => [
+        c,
+        { score: idx < 4 ? 1 : 0, findings: ["F-PROSE"], bands: { prose: 25, artifacts: 0, verification: 0 } },
+      ])
+    ),
+    after_track_a: Object.fromEntries(
+      sIds.map((c, idx) => [
+        c,
+        { score: idx < 6 ? 1 : 0, findings: ["F-PROSE"], bands: { prose: 25, artifacts: 0, verification: 0 } },
+      ])
+    ),
+  });
+  assert.equal(r57ProseBelowCap.phases.before.prose_only, true, "R57 A4-H1: before below cap must record prose_only: true");
+  assert.equal(r57ProseBelowCap.phases.before.prose_only_capped, undefined, "R57 A4-H1: before below cap must not set prose_only_capped");
+  assert.equal(r57ProseBelowCap.phases.after_track_a.prose_only, true, "R57 A4-H1: after below cap must record prose_only: true");
 
   console.log("COMPUTE_SCORECARD_SELF_TEST_PASSED (usability + visual + system 3-band cap + blocker + cross-phase + waivers)");
   return 0;

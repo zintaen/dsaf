@@ -1131,7 +1131,12 @@ export function splitTailwindVariants(token) {
       suffix: rawInner.slice(lastSplit + 1),
     };
   };
+  let partIdx = -1;
+  let selfFocusIdx = -1;
+  let targetIdx = -1;
+  let embeddedTargetFocus = false;
   for (const rawV of parts) {
+    partIdx++;
     const v = rawV.replace(/^!+/, "");
     const lv = v.toLowerCase();
     if (/^focus-visible$/i.test(v)) {
@@ -1140,6 +1145,7 @@ export function splitTailwindVariants(token) {
       } else {
         selfFocusKind = lv;
         focusKind = "focus-visible";
+        if (selfFocusIdx === -1) selfFocusIdx = partIdx;
       }
     } else if (/^focus$/i.test(v)) {
       if (relScope !== null) {
@@ -1147,6 +1153,7 @@ export function splitTailwindVariants(token) {
       } else {
         if (!selfFocusKind || selfFocusKind === "focus-within") selfFocusKind = lv;
         if (!focusKind) focusKind = "focus";
+        if (selfFocusIdx === -1) selfFocusIdx = partIdx;
       }
     } else if (/^focus-within$/i.test(v)) {
       if (relScope !== null) {
@@ -1249,6 +1256,7 @@ export function splitTailwindVariants(token) {
           condPrefixes.add(`${gp}-[${extraPred}]${nm ? `/${nm}` : ""}`);
         }
       } else if (isTargetVariant(v)) {
+        if (targetIdx === -1) targetIdx = partIdx;
         const targNotFv = isTargetNotFvGuarded(v);
         isSafeNotFocusVisible = targNotFv;
         if (!targNotFv && lv.startsWith("[") && lv.endsWith("]") && !lv.slice(1, -1).trimStart().startsWith("@")) {
@@ -1260,6 +1268,7 @@ export function splitTailwindVariants(token) {
           if (!sufHasHoverOrActive && (sufHasFv || sufHasF)) {
             if (sufHasFv) focusKind = "focus-visible";
             else if (!focusKind) focusKind = "focus";
+            embeddedTargetFocus = true;
             const cleanSuffix = suffix.replace(/(?<!\\):focus(?:-visible)?(?![a-z-])/gi, "");
             targetPrefixes.add(`[${prefix}${cleanSuffix}]`);
           } else {
@@ -1293,6 +1302,7 @@ export function splitTailwindVariants(token) {
           if (innerHasFv || innerHasF || innerHasFw) {
             if (innerHasFv) focusKind = "focus-visible";
             else if (!focusKind) focusKind = innerHasF ? "focus" : "focus-within";
+            if ((innerHasFv || innerHasF) && relScope === null && selfFocusIdx === -1) selfFocusIdx = partIdx;
             const hasPureFocusBranch = splitTopLevelCommas(inner).some((br) => {
               const brNoAmp = br.trim().replace(/^&+/, "").trim();
               const unwrapped = unwrapOuterIsWhereLoop(brNoAmp);
@@ -1315,7 +1325,14 @@ export function splitTailwindVariants(token) {
       }
     }
   }
-  return { focusKind, hasInner, relScope, relFocusPrefix, condPrefixes, targetPrefixes, isSafeNotFocusVisible: isSafeNotFocusVisible && focusKind !== "focus-visible" };
+  const focusTargetOrder = embeddedTargetFocus
+    ? "after"
+    : selfFocusIdx !== -1 && targetIdx !== -1
+    ? selfFocusIdx < targetIdx
+      ? "before"
+      : "after"
+    : null;
+  return { focusKind, hasInner, relScope, relFocusPrefix, condPrefixes, targetPrefixes, focusTargetOrder, isSafeNotFocusVisible: isSafeNotFocusVisible && focusKind !== "focus-visible" };
 }
 
 const TW_NESTED_BRACKET = "\\[(?:[^\\[\\]\\s`;]|\\[[^\\[\\]\\s`;]*\\])+\\]";
@@ -2011,6 +2028,7 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
         isRingFamily(rb.family) && ev.family === "shadow" && (ev.killsWidth || ev.killsStyle || ev.killsColor);
       if (ev.family !== rb.family && !crossShadowKill) return false;
       if (!sameSet(ev.targetPrefixes, rep.targetPrefixes)) return false;
+      if (ev.focusTargetOrder && rep.focusTargetOrder && ev.focusTargetOrder !== rep.focusTargetOrder) return false;
       if (ev.relScope !== null && ev.relScope !== rep.relScope) return false;
       if (ev.focusKind === rep.focusKind) return true;
       if (rep.focusKind === "focus" && ev.focusKind === "focus-visible") return true;
@@ -2094,6 +2112,7 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
         isRingFamily(rb.family) && ev.family === "shadow" && (ev.killsWidth || ev.killsStyle || ev.killsColor);
       if (ev.family !== rb.family && !crossShadowKill) return false;
       if (!sameSet(ev.targetPrefixes, rep.targetPrefixes)) return false;
+      if (ev.focusTargetOrder && rep.focusTargetOrder && ev.focusTargetOrder !== rep.focusTargetOrder) return false;
       if (!condSubset(ev.condPrefixes, rep.condPrefixes)) return false;
       if (ev.relScope !== null && ev.relScope !== rep.relScope) return false;
       if (ev.focusKind === rep.focusKind) return true;
@@ -2186,7 +2205,11 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
       wrapperMatch =
         rep.targetPrefixes.size === 0 &&
         (rep.focusKind === "focus-within" || (rep.focusKind === "has-focus" && hasArgCoversTargets(rep.hasInner, rem.targetPrefixes)));
-      const sameTargetMatch = rep.focusKind !== "focus-within" && rep.focusKind !== "has-focus" && sameSet(rep.targetPrefixes, rem.targetPrefixes);
+      const sameTargetMatch =
+        rep.focusKind !== "focus-within" &&
+        rep.focusKind !== "has-focus" &&
+        sameSet(rep.targetPrefixes, rem.targetPrefixes) &&
+        (rem.focusTargetOrder ? rep.focusTargetOrder === rem.focusTargetOrder : rep.focusTargetOrder !== "before");
       if (!wrapperMatch && !sameTargetMatch) return false;
     } else {
       if (rep.targetPrefixes.size > 0) return false;
@@ -4183,8 +4206,8 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
   const events = [];
   if (applyMatches.length > 0) {
     const nonOutlineEntries = [];
-    const appOutlineRemRe = new RegExp(`(?:^|\\s)(!?(?:${TW_VARIANT_SEG})*!?${TW_OUTLINE_REM_BODY}!?)(?=$|[\\s;])`, "g");
-    const appOutlineVisRe = new RegExp(`(?:^|\\s)(!?(?:${TW_VARIANT_SEG})*!?${TW_OUTLINE_VIS_BODY}!?(?=$|[\\s;]))`, "g");
+    const appOutlineRemRe = new RegExp(`(?:^|\\s)(!?(?:${TW_VARIANT_SEG})*!?${TW_OUTLINE_REM_BODY}!?)(?=$|[\\s;])`, "gi");
+    const appOutlineVisRe = new RegExp(`(?:^|\\s)(!?(?:${TW_VARIANT_SEG})*!?${TW_OUTLINE_VIS_BODY}!?(?=$|[\\s;]))`, "gi");
     const extBorderImpSet = new Set(options.borderImportantSuppressedProps || []);
     const extBorderNormSet = new Set(options.borderSuppressedProps || []);
     const borderUnrecoverable = (options.borderUnrecoverableProps || []).length > 0;
@@ -4854,7 +4877,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     });
     let hasApplyFocusOrFvRemoval = false;
     if (blkApplies.length > 0) {
-      const twAppRemRe = new RegExp(`(?:^|[\\s"'\`])(!?(?:${TW_VARIANT_SEG})*!?${TW_OUTLINE_REM_BODY}!?)(?=$|[\\s"'\`;])`, "g");
+      const twAppRemRe = new RegExp(`(?:^|[\\s"'\`])(!?(?:${TW_VARIANT_SEG})*!?${TW_OUTLINE_REM_BODY}!?)(?=$|[\\s"'\`;])`, "gi");
       for (const rawStmt of blkApplies) {
         const stmtImp = /\s*!\s*important\s*$/i.test(rawStmt);
         const appNoImp = stmtImp ? rawStmt.replace(/\s*!\s*important\s*$/i, "") : rawStmt;
@@ -5208,7 +5231,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
       if (impFilter === "important-only" && !info.isImportant) continue;
       applyEvents.push({ offset: m.index, kind: "css", prop, info });
     }
-    const appOutlineVisRe = new RegExp(`(?:^|\\s)(!?(?:${TW_VARIANT_SEG})*!?${TW_OUTLINE_VIS_BODY}!?(?=$|[\\s;]))`, "g");
+    const appOutlineVisRe = new RegExp(`(?:^|\\s)(!?(?:${TW_VARIANT_SEG})*!?${TW_OUTLINE_VIS_BODY}!?(?=$|[\\s;]))`, "gi");
     for (const am of maskedBody.matchAll(applyRe)) {
       const appStart = am.index + am[0].indexOf(am[1]);
       const rawStmt = body.slice(appStart, appStart + am[1].length);
@@ -6508,6 +6531,7 @@ export function scanUiContent(raw, filePath, options = {}) {
   const markupOpts = isStyle
     ? null
     : {
+        filePath,
         isMarkupSfc: /\.(?:html?|vue|svelte|astro)$/i.test(filePath),
         braceExprs: !/\.(?:html?|vue)$/i.test(filePath),
         mustacheExprs: /\.vue$/i.test(filePath),
@@ -12738,6 +12762,31 @@ function runSelfTest() {
       ),
       "R56 A4-H1: PascalCase <Link> children must not let literal /* comment out nested JSX attributes",
     );
+
+    // R57 (A2-H2 focus/target order, A2-H3 uppercase @apply arbitrary outline regexes, A4-H3 .ts cast):
+    {
+      for (const badCls of [
+        "focus-visible:*:outline-none *:focus-visible:ring-2",
+        "*:focus-visible:outline-none focus-visible:*:ring-2",
+        "[&>button]:focus-visible:outline-none focus-visible:[&>button]:ring-2",
+      ]) {
+        const res = scanUiContent(`<div className="${badCls}">x</div>\n`, "BadOrder.tsx", { tier: "floor" });
+        assert.ok(res.active.some((f) => f.ruleId === "dsaf/no-outline-none-naked"), `R57 A2-H2: mismatched focus/target order '${badCls}' must flag Floor`);
+      }
+      for (const okCls of [
+        "focus-visible:*:outline-none focus-visible:*:ring-2",
+        "*:outline-none *:focus-visible:ring-2",
+      ]) {
+        const res = scanUiContent(`<div className="${okCls}">x</div>\n`, "OkOrder.tsx", { tier: "floor" });
+        assert.equal(res.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 0, `R57 A2-H2: matching focus/target order '${okCls}' must pass`);
+      }
+      const upperKill = scanUiContent(".btn:focus-visible { outline: none; @apply focus-visible:outline-2 focus-visible:[OUTLINE-STYLE:none]; }\n", "upperKill.css", { tier: "floor" });
+      assert.ok(upperKill.active.some((f) => f.ruleId === "dsaf/no-outline-none-naked"), "R57 A2-H3: uppercase [OUTLINE-STYLE:none] must still trigger");
+      const upperVis = scanUiContent(".btn:focus-visible { outline: none; @apply focus-visible:[OUTLINE:2px_solid_blue]; }\n", "upperVis.css", { tier: "floor" });
+      assert.equal(upperVis.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 0, "R57 A2-H3: uppercase [OUTLINE:2px_solid_blue] must satisfy visible focus");
+      const tsCast = scanUiContent('export const f = (x: unknown) => { const el = <HTMLElement>x; return "outline: none"; };\n', "Helper.ts", { tier: "all" });
+      assert.equal(tsCast.active.length, 0, "R57 A4-H3: .ts angle-bracket type assertion must not corrupt JSX scanner");
+    }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");
     return 0;

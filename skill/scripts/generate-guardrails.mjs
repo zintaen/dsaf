@@ -156,6 +156,7 @@ function findSvgBlockRanges(src, isMarkupSfc = false, ext = "") {
     if (i >= s.length || !/[\\s/>]/.test(s[i])) return -1;
     let q = null;
     let sawEq = false;
+    let brack = 0;
     while (i < s.length) {
       const ch = s[i];
       if (q) {
@@ -167,6 +168,14 @@ function findSvgBlockRanges(src, isMarkupSfc = false, ext = "") {
         const bEnd = skipExprBraces(i);
         if (bEnd !== -1) { sawEq = false; i = bEnd; continue; }
       }
+      if (brack > 0) {
+        if (ch === '"' || ch === "'") { q = ch; sawEq = false; i++; continue; }
+        if (ch === "[") { brack++; i++; continue; }
+        if (ch === "]") { brack--; sawEq = false; i++; continue; }
+        i++;
+        continue;
+      }
+      if (ch === "[") { brack++; sawEq = false; i++; continue; }
       if (ch === "=") { sawEq = true; i++; continue; }
       if (ch === '"' || ch === "'") {
         if (!sawEq) return -1;
@@ -933,6 +942,20 @@ function advanceTemplateEscapeOutsideQuote(s, idx, end) {
   return idx + (bs % 2 === 1 && idx + bs < end ? bs + 1 : bs);
 }
 
+function advanceTemplateEscapeInsideQuote(s, idx, end, quoteChar) {
+  let bs = 0;
+  while (idx + bs < end && s[idx + bs] === "\\\\") bs++;
+  if (bs === 0) return { nextIdx: idx, escapedQuote: false };
+  const afterBs = idx + bs < end ? s[idx + bs] : "";
+  if (afterBs === quoteChar) {
+    if (bs % 4 === 2 || bs % 4 === 3) {
+      return { nextIdx: idx + bs + 1, escapedQuote: true };
+    }
+    return { nextIdx: idx + bs, escapedQuote: false };
+  }
+  return { nextIdx: idx + (bs % 2 === 1 && idx + bs < end ? bs + 1 : bs), escapedQuote: false };
+}
+
 function isTokenizedTwArbitraryColor(tok) {
   const bm = /\\[([^\\]]+)\\]/.exec(String(tok || ""));
   if (!bm) return false;
@@ -1237,7 +1260,7 @@ function isHtmlAttrAssign(outArr) {
     if (brace === 0 && c === "\\n" && dirBrack > 0) {
       dirBrack = 0;
     }
-    if (brace > 0) {
+    if (brace > 0 || !(lastLt > lastGt)) {
       if (c === "/" && tail[k + 1] === "*") {
         const ce = tail.indexOf("*/", k + 2);
         k = ce === -1 ? tail.length : ce + 1;
@@ -1290,10 +1313,10 @@ function isHtmlAttrAssign(outArr) {
         brace--;
         lastSig = "}";
       }
-    } else if (c === "(" && brace > 0) {
+    } else if (c === "(" && (brace > 0 || !(lastLt > lastGt))) {
       parenStack.push(isCtrlParenBefore(tail.slice(Math.max(0, k - 64), k)));
       lastSig = "(";
-    } else if (c === ")" && brace > 0) {
+    } else if (c === ")" && (brace > 0 || !(lastLt > lastGt))) {
       lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
     } else if (brace === 0 && dirBrack === 0 && lastLt > lastGt && c === "(") {
       tagParen++;
@@ -1424,6 +1447,15 @@ function stripComments(text, isCss = true, allowLineComments = !isCss, allowBack
         if (endE !== -1) {
           out.push(text.slice(i, endE + 1));
           i = endE;
+          continue;
+        }
+      }
+      if (!escaped && inCssTpl() && ch === "\\\\") {
+        const qChar = inSingle ? "'" : '"';
+        const escRes = advanceTemplateEscapeInsideQuote(text, i, text.length, qChar);
+        if (escRes.nextIdx > i) {
+          for (let ek = i; ek < escRes.nextIdx; ek++) out.push(text[ek]);
+          i = escRes.nextIdx - 1;
           continue;
         }
       }
@@ -1992,6 +2024,17 @@ function stripTokenBlocks(css, allowLineComments = false, allowBacktickStrings =
           continue;
         }
       }
+      if (allowBacktickStrings && (!top || top.kind === "css-tpl") && ch === "\\\\") {
+        const escRes = advanceTemplateEscapeInsideQuote(stripped, idx, stripped.length, quote);
+        if (escRes.nextIdx > idx) {
+          for (let k = idx; k < escRes.nextIdx; k++) {
+            pushChar(stripped[k]);
+            curHeader += stripped[k];
+          }
+          idx = escRes.nextIdx;
+          continue;
+        }
+      }
       pushChar(ch);
       curHeader += ch;
       if (ch === "\\\\" && idx + 1 < stripped.length) {
@@ -2118,6 +2161,15 @@ function stripCssCustomPropDefs(text, isJsx = false, allowBackticks = isJsx) {
         if (endE !== -1) {
           out.push(text.slice(i, endE + 1));
           i = endE + 1;
+          continue;
+        }
+      }
+      if (!esc && !isJsx && allowBackticks && (!top || top.kind === "css-tpl") && ch === "\\\\") {
+        const qChar = inS ? "'" : '"';
+        const escRes = advanceTemplateEscapeInsideQuote(text, i, text.length, qChar);
+        if (escRes.nextIdx > i) {
+          for (let ek = i; ek < escRes.nextIdx; ek++) out.push(text[ek]);
+          i = escRes.nextIdx;
           continue;
         }
       }
@@ -2505,7 +2557,8 @@ function maskRange(chars, start, end) {
   }
 }
 
-function maskCssUrls(src) {
+function maskCssUrls(src, allowBackticks = false) {
+  const BT = String.fromCharCode(96);
   const s = String(src || "");
   const out = [];
   let i = 0;
@@ -2517,15 +2570,26 @@ function maskCssUrls(src) {
       continue;
     }
     if (ch === '"' || ch === "'") {
+      if (ch === "'" && i > 0 && /[A-Za-z0-9]/.test(s[i - 1]) && /[A-Za-z]/.test(s[i + 1] || "")) {
+        out.push(ch);
+        i++;
+        continue;
+      }
       const q = ch;
       let k = i + 1;
       while (k < s.length) {
         if (s[k] === "\\\\" && k + 1 < s.length) { k += 2; continue; }
-        if (s[k] === q || s[k] === "\\n") { k++; break; }
+        if (s[k] === q) { k++; break; }
+        if (s[k] === "\\n") break;
         k++;
       }
       const lit = s.slice(i, k);
-      if (lit.length >= 2 && lit[lit.length - 1] === q && /url\\(/i.test(lit)) {
+      if (lit.length < 2 || lit[lit.length - 1] !== q) {
+        out.push(ch);
+        i++;
+        continue;
+      }
+      if (/url\\(/i.test(lit)) {
         const inner = lit.slice(1, -1);
         const maskedInner = [];
         let ui = 0;
@@ -2538,12 +2602,20 @@ function maskCssUrls(src) {
               const uc = inner[uj];
               if (uq2) {
                 if (uc === "\\\\" && uj + 1 < inner.length) { uj += 2; continue; }
-                if (uc === uq2 || uc === "\\n") uq2 = null;
+                if (uq2 === BT && uc === "$" && inner[uj + 1] === "{") {
+                  const endE = findBalancedDelimEnd(inner, uj + 1, "{", "}");
+                  if (endE !== -1) { uj = endE + 1; continue; }
+                }
+                if (uc === uq2 || (uq2 !== BT && uc === "\\n")) uq2 = null;
                 uj++;
                 continue;
               }
               if (uc === "\\\\" && uj + 1 < inner.length) { uj += 2; continue; }
-              if (uc === '"' || uc === "'") { uq2 = uc; uj++; continue; }
+              if (uc === "$" && inner[uj + 1] === "{") {
+                const endE = findBalancedDelimEnd(inner, uj + 1, "{", "}");
+                if (endE !== -1) { uj = endE + 1; continue; }
+              }
+              if (uc === '"' || uc === "'" || (allowBackticks && uc === BT)) { uq2 = uc; uj++; continue; }
               if (uc === "(") ud++;
               else if (uc === ")") ud--;
               uj++;
@@ -2573,12 +2645,20 @@ function maskCssUrls(src) {
         const c = s[j];
         if (uq) {
           if (c === "\\\\" && j + 1 < s.length) { j += 2; continue; }
-          if (c === uq || c === "\\n") uq = null;
+          if (uq === BT && c === "$" && s[j + 1] === "{") {
+            const endE = findBalancedDelimEnd(s, j + 1, "{", "}");
+            if (endE !== -1) { j = endE + 1; continue; }
+          }
+          if (c === uq || (uq !== BT && c === "\\n")) uq = null;
           j++;
           continue;
         }
         if (c === "\\\\" && j + 1 < s.length) { j += 2; continue; }
-        if (c === '"' || c === "'") { uq = c; j++; continue; }
+        if (c === "$" && s[j + 1] === "{") {
+          const endE = findBalancedDelimEnd(s, j + 1, "{", "}");
+          if (endE !== -1) { j = endE + 1; continue; }
+        }
+        if (c === '"' || c === "'" || (allowBackticks && c === BT)) { uq = c; j++; continue; }
         if (c === "(") depth++;
         else if (c === ")") depth--;
         j++;
@@ -2598,7 +2678,7 @@ function maskCssUrls(src) {
 
 function maskCssNonColorHashes(cssSrc, allowBackticks = false) {
   const BT = String.fromCharCode(96);
-  const noUrls = maskCssUrls(cssSrc);
+  const noUrls = maskCssUrls(cssSrc, allowBackticks);
   const chars = noUrls.split("");
   let headerStart = 0;
   let quote = null;
@@ -2666,6 +2746,13 @@ function maskCssNonColorHashes(cssSrc, allowBackticks = false) {
       continue;
     }
     if (quote) {
+      if (allowBackticks && (!top || top.kind === "css-tpl") && ch === "\\\\") {
+        const escRes = advanceTemplateEscapeInsideQuote(noUrls, i, noUrls.length, quote);
+        if (escRes.nextIdx > i) {
+          i = escRes.nextIdx - 1;
+          continue;
+        }
+      }
       if (ch === "\\\\" && i + 1 < noUrls.length) {
         i++;
         continue;
@@ -3634,12 +3721,17 @@ function extractImportantFromTplCss(innerCss, onNestedCss = null, depth = 0) {
   while (i < s.length) {
     const ch = s[i];
     if (cssQuote) {
-      if (ch === "\\\\" && i + 1 < s.length) {
-        const nextNl = s[i + 1] === "\\n";
-        if (nextNl) srcNl++;
-        out.push(nextNl ? "\\n" : "  ");
-        i += 2;
-        continue;
+      if (ch === "\\\\") {
+        const escRes = advanceTemplateEscapeInsideQuote(s, i, s.length, cssQuote);
+        if (escRes.nextIdx > i) {
+          for (let ek = i; ek < escRes.nextIdx; ek++) {
+            const ec = s[ek];
+            if (ec === "\\n") { srcNl++; out.push("\\n"); }
+            else out.push(" ");
+          }
+          i = escRes.nextIdx;
+          continue;
+        }
       }
       if (ch === "$" && s[i + 1] === "{") {
         const endE = findBalancedDelimEnd(s, i + 1, "{", "}");
@@ -3726,12 +3818,17 @@ function extractColorsFromTplCss(innerCss, onNestedCss = null, depth = 0) {
   while (i < s.length) {
     const ch = s[i];
     if (cssQuote) {
-      if (ch === "\\\\" && i + 1 < s.length) {
-        const nextNl = s[i + 1] === "\\n";
-        if (nextNl) srcNl++;
-        out.push(nextNl ? "\\n" : "  ");
-        i += 2;
-        continue;
+      if (ch === "\\\\") {
+        const escRes = advanceTemplateEscapeInsideQuote(s, i, s.length, cssQuote);
+        if (escRes.nextIdx > i) {
+          for (let ek = i; ek < escRes.nextIdx; ek++) {
+            const ec = s[ek];
+            if (ec === "\\n") { srcNl++; out.push("\\n"); }
+            else out.push(" ");
+          }
+          i = escRes.nextIdx;
+          continue;
+        }
       }
       if (ch === "$" && s[i + 1] === "{") {
         const endE = findBalancedDelimEnd(s, i + 1, "{", "}");
@@ -4160,8 +4257,18 @@ function stripCommentsInSvgStyleTags(svgSeg, isSvelte, isMarkupSfc, ext) {
       const chunks = [];
       let ki = 0;
       let segStart = 0;
+      let lastSig = "";
+      const parenStack = [];
       while (ki < jsCleaned.length) {
         const ch = jsCleaned[ki];
+        if (ch === "/") {
+          const reEnd = skipJsRegexLiteral(jsCleaned, ki, lastSig, 0);
+          if (reEnd !== -1) {
+            lastSig = "/";
+            ki = reEnd;
+            continue;
+          }
+        }
         if (ch === '"' || ch === "'") {
           let qe = ki + 1;
           while (qe < jsCleaned.length) {
@@ -4175,6 +4282,7 @@ function stripCommentsInSvgStyleTags(svgSeg, isSvelte, isMarkupSfc, ext) {
             chunks.push(ch);
             ki = qe + 1;
             segStart = ki;
+            lastSig = ch;
             continue;
           }
         }
@@ -4186,8 +4294,17 @@ function stripCommentsInSvgStyleTags(svgSeg, isSvelte, isMarkupSfc, ext) {
             chunks.push(BT);
             ki = btEnd + 1;
             segStart = ki;
+            lastSig = BT;
             continue;
           }
+        }
+        if (ch === "(") {
+          parenStack.push(isCtrlParenBefore(jsCleaned.slice(Math.max(0, ki - 512), ki)));
+          lastSig = "(";
+        } else if (ch === ")") {
+          lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+        } else if (!/\\s/.test(ch)) {
+          lastSig = ch === ">" && ki > 0 && jsCleaned[ki - 1] === "=" ? "=>" : ch;
         }
         ki++;
       }
@@ -6423,7 +6540,7 @@ if (isStyle) {
     for (const r of findSvgBlockRanges(noTwRemainder, isMarkupSfc, fileExt)) {
       const seg = noTwRemainder.slice(r.start, r.end);
       const cleanSvgSeg = stripCommentsInSvgStyleTags(seg, lowerRel.endsWith(".svelte"), isMarkupSfc, fileExt);
-      const svgNoUrls = maskCssUrls(cleanSvgSeg).replace(
+      const svgNoUrls = maskCssUrls(cleanSvgSeg, !/^\\.(?:html?|vue)$/i.test(fileExt)).replace(
         /(?<![-\\w])(?:(?:xlink:)?href|xlinkHref|src)\\s*=\\s*(?:["']#[0-9a-fA-F]{3,8}["']|\\{\\s*["']#[0-9a-fA-F]{3,8}["']\\s*\\})/gi,
         (m) => m.replace(/[^\\n]/g, " ")
       );
@@ -9783,6 +9900,103 @@ export const Logo = () => (
       const res = runGate(checker, f);
       assert.equal(res.status, 0, `R56 ${label} must pass cleanly: ${res.stdout}`);
       assert.match(res.stdout, /styleColors=0\b.*important=0\b.*twArbitrary=0\b/);
+    }
+
+    // Round 57 (A3-M1 bracket close in tag, A3-H2 regex before JSX/attr, A3-H1 bs%4 template quotes, A3-M2 SVG title apostrophe, A3-M3 template url(), A3-L1 SVG <style>{expr} regex):
+    const r57Tpl = (body) => `export const T = styled.div\`\n${body}\n\`;\n`;
+    for (const [label, fname, src, pat] of [
+      [
+        "A3-H2 /<div>/ before JSX",
+        "R57H2RegexFail.tsx",
+        'export const B = () => (<div data-x={/<div>/} style={{ color: "#ff00aa" }} />);\n',
+        /styleColors=1\b/,
+      ],
+      [
+        "A3-H1 bs=1 closes tpl quote",
+        "R57H1Bs1.tsx",
+        r57Tpl(String.raw`p { content: 'x\'; color: #ff00aa !important; --v: 'y'; }`),
+        /styleColors=1\b.*important=1\b/,
+      ],
+      [
+        "A3-H1 bs=4 closes tpl quote",
+        "R57H1Bs4.tsx",
+        r57Tpl(String.raw`p { content: 'x\\\\'; color: #ff00aa !important; --v: 'y'; }`),
+        /styleColors=1\b.*important=1\b/,
+      ],
+    ]) {
+      const f = join(r48Dir, fname);
+      writeFileSync(f, src);
+      const res = runGate(checker, f);
+      assert.equal(res.status, 1, `R57 ${label} must fail: ${res.stdout}`);
+      assert.match(res.stdout, pat, `R57 ${label} mismatch: ${res.stdout}`);
+    }
+
+    for (const [label, fname, src] of [
+      [
+        "A3-M1 bracketed </svg> attr (rect fill)",
+        "R57M1SvelteSvg.svelte",
+        '<svg><path class:[&_</svg>]:block="1" /><rect fill="#ff00aa" /></svg>\n',
+      ],
+      [
+        "A3-M1 bracketed </svg> attr (inline style inside svg)",
+        "R57M1SvelteSvgStyle.svelte",
+        '<svg><path class:[&_</svg>]:block="1" style="color:#ff00aa" /></svg>\n',
+      ],
+      [
+        "A3-L1 SVG <style> regex + real fill",
+        "R57L1SvgStyleDetect.tsx",
+        'export const S = () => (<svg><style>{`*`.replace(/"/g, "") + ".a { fill: #ff00aa; }"}</style></svg>);\n',
+      ],
+    ]) {
+      const f = join(r48Dir, fname);
+      writeFileSync(f, src);
+      const res = runGate(checker, f);
+      assert.equal(res.status, 0, `R57 ${label} must report info-only svgColors: ${res.stdout}`);
+      assert.match(res.stdout, /styleColors=0\b.*svgColors=1\b/, `R57 ${label} mismatch: ${res.stdout}`);
+    }
+
+    for (const [label, fname, src] of [
+      [
+        "A3-H2 /<div/ before string",
+        "R57H2RegexPass.tsx",
+        'const rx = /<div/; const style = "color: #ff00aa";\nexport const C = () => <span>{String(rx) + style}</span>;\n',
+      ],
+      [
+        "A3-H1 bs=2 keeps tpl quote open",
+        "R57H1Bs2.tsx",
+        r57Tpl(String.raw`--v: 'x\\' #ff00aa !important'; p { content: 'y\\' #ff00aa !important'; color: var(--v); }`),
+      ],
+      [
+        "A3-H1 bs=3 keeps tpl quote open",
+        "R57H1Bs3.tsx",
+        r57Tpl(String.raw`--v: 'x\\\' #ff00aa !important'; p { content: 'y\\\' #ff00aa !important'; color: var(--v); }`),
+      ],
+      [
+        "A3-M2 SVG title apostrophe before url(#id)",
+        "R57M2TitleUrl.html",
+        `<svg><title>User's chart</title><path fill="url(#deadbeef)" /></svg>\n`,
+      ],
+      [
+        "A3-M3 template url() in styled.div",
+        "R57M3CssUrl.tsx",
+        "export const C = styled.div`background: url(${ok ? `a)` : `b`}#ff00aa);`;\n",
+      ],
+      [
+        "A3-M3 template url() in SVG",
+        "R57M3SvgUrl.tsx",
+        "export const S = ({ ok }: any) => (<svg><path fill={`url(${ok ? `a)` : `b`}#ff00aa)`} /></svg>);\n",
+      ],
+      [
+        "A3-L1 SVG <style> regex inside expr",
+        "R57L1SvgStylePass.tsx",
+        'export const S = () => (<svg><style>{`*`.replace(/"/g, "") + "/* #ff00aa */ #deadbeef { color: var(--x); }"}</style><circle fill="currentColor" /></svg>);\n',
+      ],
+    ]) {
+      const f = join(r48Dir, fname);
+      writeFileSync(f, src);
+      const res = runGate(checker, f);
+      assert.equal(res.status, 0, `R57 ${label} must pass cleanly: ${res.stdout}`);
+      assert.match(res.stdout, /styleColors=0\b.*important=0\b.*twArbitrary=0\b.*svgColors=0\b/);
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

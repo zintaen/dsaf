@@ -185,7 +185,7 @@ function buildAutoUpdateWorkflowYml() {
     "        run: |",
     '          PATHS=()',
     '          for p in .dsaf .dsaf-guardrails .claude .cursor .codex .agent .agents .mcp.json; do',
-    '            [ -e "$p" ] && PATHS+=("$p")',
+    '            [ -e "$p" ] && ! git check-ignore -q -- "$p" && PATHS+=("$p")',
     '          done',
     '          if [ "${#PATHS[@]}" -eq 0 ] || [ -z "$(git status --porcelain -- "${PATHS[@]}")" ]; then',
     '            echo "DSAF configuration is already up to date."',
@@ -226,8 +226,18 @@ export function runSetup(options = {}) {
   if (options.targetDir !== undefined && (typeof options.targetDir !== "string" || options.targetDir.trim().length === 0)) {
     throw new Error("Target directory must be a non-empty path.");
   }
+  const rawScope = options.scope === undefined ? "user" : options.scope;
+  const scope = typeof rawScope === "string" ? rawScope.trim().toLowerCase() : rawScope;
+  if (scope !== "user" && scope !== "project") {
+    throw new Error(`Unsupported --scope '${rawScope}'. Expected 'user' or 'project'.`);
+  }
   const cwd = resolve(options.targetDir ?? process.cwd());
-  const home = resolve(options.home || homedir());
+  const rawHome = options.home !== undefined ? options.home : homedir();
+  const hasHome = typeof rawHome === "string" && rawHome.trim().length > 0;
+  if (scope === "user" && !hasHome) {
+    throw new Error("User home directory could not be resolved (HOME is empty).");
+  }
+  const home = hasHome ? resolve(rawHome) : undefined;
   const agent = options.agent === undefined ? "claude" : options.agent;
   if (typeof agent !== "string" || agent.trim().length === 0) {
     throw new Error(`Unsupported --agent '${agent}'. Expected claude|cursor|codex|antigravity|agents|all.`);
@@ -235,11 +245,6 @@ export function runSetup(options = {}) {
   const agentList = agent.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean);
   if (agentList.length === 0 || agentList.some((a) => !VALID_AGENTS.has(a))) {
     throw new Error(`Unsupported --agent '${agent}'. Expected claude|cursor|codex|antigravity|agents|all.`);
-  }
-  const rawScope = options.scope === undefined ? "user" : options.scope;
-  const scope = typeof rawScope === "string" ? rawScope.trim().toLowerCase() : rawScope;
-  if (scope !== "user" && scope !== "project") {
-    throw new Error(`Unsupported --scope '${rawScope}'. Expected 'user' or 'project'.`);
   }
   const dryRun = Boolean(options.dryRun);
   const withHook = Boolean(options.withHook);
@@ -327,11 +332,13 @@ export function runSetup(options = {}) {
     if (withHook) {
       for (const ha of hookAgents) {
         const previewPath = ha === "claude" ? ".claude/settings.json" : ha === "cursor" ? ".cursor/hooks.json" : ".codex/hooks.json";
+        const existedBefore = existsSync(join(cwd, previewPath));
         if (dryRun) {
-          created.push(previewPath);
+          (existedBefore ? skipped : created).push(previewPath);
         } else {
           const hr = installAgentHook({ agent: ha, dir: cwd });
-          created.push(relative(cwd, hr.file).replace(/\\/g, "/"));
+          const relHook = relative(cwd, hr.file).replace(/\\/g, "/");
+          (existedBefore ? skipped : created).push(relHook);
         }
       }
     }
@@ -660,6 +667,30 @@ function runSelfTest() {
     assert.match(r43DryCli.stdout, /would be created/);
     assert.doesNotMatch(r43DryCli.stdout, /\bfiles created\b/);
 
+    // Round 57 (A1-L1 existing hook config -> skipped, A1-M2 auto-update git check-ignore, A1-M4 empty HOME):
+    const r57HookRepo = join(scratch, "r57-existing-hook");
+    mkdirSync(join(r57HookRepo, ".claude"), { recursive: true });
+    writeFileSync(join(r57HookRepo, "package.json"), JSON.stringify({ name: "r57-hook" }));
+    writeFileSync(join(r57HookRepo, ".claude/settings.json"), JSON.stringify({ hooks: {} }, null, 2));
+    const r57HookDry = runSetup({ targetDir: r57HookRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true, dryRun: true });
+    assert.deepEqual(r57HookDry.ci.created, []);
+    assert.deepEqual(r57HookDry.ci.skipped, [".claude/settings.json"]);
+    const r57HookApply = runSetup({ targetDir: r57HookRepo, home: fakeHome, agent: "claude", scope: "project", noSkill: true, noMcp: true, withHook: true, dryRun: false });
+    assert.deepEqual(r57HookApply.ci.created, []);
+    assert.deepEqual(r57HookApply.ci.skipped, [".claude/settings.json"]);
+    const r57HookCli = spawnSync(
+      process.execPath,
+      [fileURLToPath(import.meta.url), r57HookRepo, "--scope", "project", "--no-skill", "--no-mcp", "--with-hook", "--dry-run"],
+      { encoding: "utf8", env: { ...process.env, HOME: fakeHome } }
+    );
+    assert.equal(r57HookCli.status, 0, r57HookCli.stderr);
+    assert.match(r57HookCli.stdout, /0 files would be created, 1 skipped/);
+
+    assert.match(buildAutoUpdateWorkflowYml(), /! git check-ignore -q -- "\$p"/, "R57 A1-M2: auto-update workflow must skip gitignored paths before git add");
+    assert.throws(() => runSetup({ targetDir: r57HookRepo, home: "", agent: "claude", scope: "user" }), /HOME is empty/, "R57 A1-M4: user scope must reject empty home");
+    const r57ProjNoHome = runSetup({ targetDir: r57HookRepo, home: "", agent: "claude", scope: "project", noSkill: true, noMcp: true, dryRun: true });
+    assert.equal(r57ProjNoHome.scope, "project");
+
     console.log("DSAF_SETUP_SELF_TEST_PASSED (skill + mcp + optional hooks & CI)");
     return 0;
   } finally {
@@ -727,7 +758,10 @@ if (isEntry) {
       console.log(`DSAF Setup v${res.version}${res.dryRun ? " (DRY RUN)" : ""}`);
       for (const s of res.skills) console.log(`  Skill (${s.agent}/${s.scope}): ${s.path}`);
       for (const m of res.mcp) console.log(`  MCP (${m.agent}/${m.scope}): ${m.path}`);
-      if (res.ci) console.log(`  CI & hooks: Mode ${res.ci.mode} (${res.ci.created.length} files ${res.dryRun ? "would be created" : "created"})`);
+      if (res.ci) {
+        const skipNote = res.ci.skipped.length > 0 ? `, ${res.ci.skipped.length} skipped` : "";
+        console.log(`  CI & hooks: Mode ${res.ci.mode} (${res.ci.created.length} files ${res.dryRun ? "would be created" : "created"}${skipNote})`);
+      }
       console.log("Next: run `npx @zintaen/dsaf check` inside your project directory.");
     }
   } catch (err) {

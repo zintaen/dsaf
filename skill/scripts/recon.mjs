@@ -255,7 +255,9 @@ function inspectEnvKeysOnly(rootDir, relFiles) {
  * - "operate": dashboards, tables, admins, editors, settings, workspaces
  * - "persuade": marketing, landing, pricing, product homepages
  */
-export function detectSurfaceMode({ relFiles = [], deps = new Set(), appRoutes = [], componentFiles = [], isDesignSystem = false } = {}) {
+export function detectSurfaceMode(input) {
+  const { relFiles = [], deps = new Set(), appRoutes = [], componentFiles = [], isDesignSystem = false } =
+    input && typeof input === "object" ? input : {};
   const depSet = new Set([...deps].map((d) => String(d).toLowerCase()));
   const docsDeps = ["docusaurus", "@docusaurus/core", "vitepress", "nextra", "fumadocs-core", "mintlify", "@astrojs/starlight"];
   const docsHits = relFiles.filter((r) => /(^|\/)(docs?|guides?|blog|articles?|reference|changelog)\//i.test(r)).length;
@@ -636,6 +638,7 @@ export function analyzeDirectory(inputDir) {
 export function analyzeUrlTarget(targetUrl) {
   let hostname = "";
   let pathname = "/";
+  let safeTarget = "";
   try {
     const parsedUrl = new URL(targetUrl);
     if ((parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") || !parsedUrl.hostname) {
@@ -643,8 +646,23 @@ export function analyzeUrlTarget(targetUrl) {
     }
     hostname = parsedUrl.hostname.toLowerCase();
     pathname = parsedUrl.pathname || "/";
+    const safeUrl = new URL(parsedUrl.href);
+    safeUrl.username = "";
+    safeUrl.password = "";
+    safeUrl.search = "";
+    safeUrl.hash = "";
+    safeTarget = safeUrl.href;
   } catch {
-    throw new Error(`Invalid URL: ${targetUrl}`);
+    let cleanErr = String(targetUrl || "");
+    try {
+      const p = new URL(targetUrl);
+      p.username = "";
+      p.password = "";
+      p.search = "";
+      p.hash = "";
+      cleanErr = p.href;
+    } catch {}
+    throw new Error(`Invalid URL: ${cleanErr}`);
   }
   const cleanHost = hostname.replace(/^\[|\]$/g, "");
   const hostLabels = cleanHost.split(".");
@@ -655,6 +673,8 @@ export function analyzeUrlTarget(targetUrl) {
     cleanHost === "localhost" ||
     cleanHost === "::1" ||
     /^127\./.test(cleanHost) ||
+    /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/i.test(cleanHost) ||
+    /^::ffff:127\./i.test(cleanHost) ||
     cleanHost === "0.0.0.0" ||
     cleanHost.endsWith(".localhost") ||
     cleanHost.endsWith(".local");
@@ -669,7 +689,7 @@ export function analyzeUrlTarget(targetUrl) {
   return {
     schema: "dsaf-recon/1",
     generated: new Date().toISOString(),
-    target: targetUrl,
+    target: safeTarget,
     kind: "url",
     hostname,
     recommendedMode: /storybook/i.test(urlPathSignal) ? "S" : "P",
@@ -1258,6 +1278,17 @@ function runSelfTest() {
       { dtcg: false, valid: false },
       "R54 #3: JSON Schema with $ref must still be rejected"
     );
+
+    // R57 (A4-L4 & A4-M6): detectSurfaceMode null/undefined safety + URL credential/query stripping & IPv4-mapped IPv6 loopback
+    assert.doesNotThrow(() => detectSurfaceMode(null), "R57 A4-L4: detectSurfaceMode(null) must not throw");
+    assert.doesNotThrow(() => detectSurfaceMode(undefined), "R57 A4-L4: detectSurfaceMode(undefined) must not throw");
+    assert.equal(detectSurfaceMode(null).surfaceMode, "persuade", "R57 A4-L4: detectSurfaceMode(null) must return default surfaceMode");
+    const r57SanitizedUrl = analyzeUrlTarget("https://user:secret-pass@example.com/app?token=abc#frag");
+    assert.equal(r57SanitizedUrl.target, "https://example.com/app", "R57 A4-M6: analyzeUrlTarget must strip credentials, query, and fragment");
+    assert.doesNotMatch(r57SanitizedUrl.target, /secret-pass|token=abc|frag/);
+    const r57MappedV6 = analyzeUrlTarget("http://[::ffff:127.0.0.1]:3000/");
+    assert.equal(r57MappedV6.t2MockRequired, true, "R57 A4-M6: ::ffff:127.0.0.1 must be detected as loopback");
+    assert.equal(analyzeUrlTarget("http://[::ffff:7f00:1]:3000/").t2MockRequired, true, "R57 A4-M6: ::ffff:7f00:1 must be detected as loopback");
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");
     return 0;

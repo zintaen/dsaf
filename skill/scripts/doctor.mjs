@@ -240,7 +240,11 @@ export function runDoctor(targetDir = ".", options = {}) {
   };
 
   // 1. CLI & guardrail parity
-  const guardrailPaths = [".dsaf-guardrails/check-design-discipline.mjs", ".dsaf-guardrails/AGENTS-dsaf-rules.md"].filter((p) =>
+  const guardrailPaths = [
+    ".dsaf-guardrails/check-design-discipline.mjs",
+    ".dsaf-guardrails/dsaf-regression-gate.yml",
+    ".dsaf-guardrails/AGENTS-dsaf-rules.md",
+  ].filter((p) =>
     isRegularFile(join(root, p))
   );
   if (guardrailPaths.length === 0) {
@@ -267,7 +271,7 @@ export function runDoctor(targetDir = ".", options = {}) {
             detail:
               versions.size === 0
                 ? `Could not parse DSAF version from .dsaf-guardrails/ (installed CLI is v${currentVersion}).`
-                : `Generated guardrails pinned to v${stale.join(", ")} (installed CLI is v${currentVersion}).`,
+                : `Generated guardrails pinned to ${stale.map((v) => `v${v}`).join(", ")} (installed CLI is v${currentVersion}).`,
             fix: "npx @zintaen/dsaf guardrails --out .dsaf-guardrails --stack tailwind",
           }
         : {
@@ -1048,6 +1052,25 @@ function runSelfTest() {
     assert.ok(r56TokMatches.includes("linked-theme/tokens.css"), "R56 A1-L1: findTokenFiles must traverse symlink to root ..theme");
     const r56DocHygiene = runDoctor(r56DotRepo, { cachePath: cacheUp, offline: true }).checks.find((c) => c.id === "waiver_and_floor_hygiene");
     assert.equal(r56DocHygiene?.status, "ACTION", "R56 A1-L1: runDoctor Check 6 must scan symlink to root ..bad.css");
+
+    // Round 57 (A1-M3 dsaf-regression-gate.yml parity & A1-L3 multi-version v-prefix formatting):
+    const r57GateRepo = join(scratch, "r57-gate-repo");
+    mkdirSync(join(r57GateRepo, ".dsaf-guardrails"), { recursive: true });
+    writeFileSync(join(r57GateRepo, ".dsaf-guardrails/check-design-discipline.mjs"), `// DSAF v${DOCTOR_VERSION}\n`);
+    writeFileSync(join(r57GateRepo, ".dsaf-guardrails/AGENTS-dsaf-rules.md"), `# DSAF v${DOCTOR_VERSION}\n`);
+    writeFileSync(join(r57GateRepo, ".dsaf-guardrails/dsaf-regression-gate.yml"), "# DSAF v0.9.0\n");
+    const r57GateCheck = runDoctor(r57GateRepo, { cachePath: cacheUp, offline: true }).checks.find((c) => c.id === "cli_and_guardrail_parity");
+    assert.equal(r57GateCheck?.status, "WARN", "R57 A1-M3: drifted dsaf-regression-gate.yml must trigger WARN");
+    assert.match(r57GateCheck?.detail || "", /v0\.9\.0/, "R57 A1-M3: detail must include drifted v0.9.0");
+
+    const r57MultiStale = join(scratch, "r57-multi-stale");
+    mkdirSync(join(r57MultiStale, ".dsaf-guardrails"), { recursive: true });
+    writeFileSync(join(r57MultiStale, ".dsaf-guardrails/check-design-discipline.mjs"), "// DSAF v0.9.1\n");
+    writeFileSync(join(r57MultiStale, ".dsaf-guardrails/AGENTS-dsaf-rules.md"), "# DSAF v0.9.2\n");
+    writeFileSync(join(r57MultiStale, ".dsaf-guardrails/dsaf-regression-gate.yml"), `# DSAF v${DOCTOR_VERSION}\n`);
+    const r57MultiCheck = runDoctor(r57MultiStale, { cachePath: cacheUp, offline: true }).checks.find((c) => c.id === "cli_and_guardrail_parity");
+    assert.equal(r57MultiCheck?.status, "WARN");
+    assert.match(r57MultiCheck?.detail || "", /pinned to v0\.9\.1, v0\.9\.2\b/, "R57 A1-L3: all stale versions must carry v prefix");
 
     console.log("DOCTOR_SELF_TEST_PASSED (guardrail parity + token mtime + hook/CI checks + Floor/waiver hygiene + update freshness)");
     return 0;

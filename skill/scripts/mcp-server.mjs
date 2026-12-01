@@ -798,7 +798,13 @@ export function createFrameReader(onMessage, onError) {
     return { done: false, closed: false, endOffset: slice.length };
   };
 
-  const rejectContentLengthHeader = (err, keepDiscardingHeader = false, nextOffset = -1, tentativeNdjson = false) => {
+  const rejectContentLengthHeader = (
+    err,
+    keepDiscardingHeader = false,
+    nextOffset = -1,
+    tentativeNdjson = false,
+    allowNdjsonRecovery = tentativeNdjson
+  ) => {
     if (nextOffset >= 0) {
       resyncAtBoundary = nextOffset > 0 ? isBoundaryByte(buf[nextOffset - 1]) : true;
       buf = buf.subarray(nextOffset);
@@ -829,10 +835,10 @@ export function createFrameReader(onMessage, onError) {
       discardLineTrimEmpty = true;
       resyncAtBoundary = true;
     }
-    awaitingHeaderResync = !(tentativeNdjson && !keepDiscardingHeader);
+    awaitingHeaderResync = !(allowNdjsonRecovery && !keepDiscardingHeader);
     resyncOversizeEmitted = false;
     discardingOversizedHeader = keepDiscardingHeader;
-    tentativeNdjsonHeaderDiscard = tentativeNdjson && keepDiscardingHeader;
+    tentativeNdjsonHeaderDiscard = allowNdjsonRecovery && keepDiscardingHeader;
     if (onError) onError(err, tentativeNdjson ? "ndjson" : "content-length");
     else throw err;
   };
@@ -848,29 +854,30 @@ export function createFrameReader(onMessage, onError) {
       const lineStr = lineSlice.toString("latin1").replace(/\r$/, "");
       const trimmedStart = lineStr.trimStart();
       if (trimmedStart[0] === "{" || trimmedStart[0] === "[") {
-        return { stopped: true, nextOffset: pos };
+        return { stopped: true, nextOffset: pos, reason: "json" };
       }
       if (!isCompleteLine) break;
       const trimmedLine = lineStr.trim();
       if (trimmedLine === "") {
-        return { stopped: true, nextOffset: nlIdx + 1 };
+        return { stopped: true, nextOffset: nlIdx + 1, reason: "blank" };
       }
       if (!lineSlice.includes(0x3a) && trimmedLine !== "") {
-        return { stopped: true, nextOffset: nlIdx + 1 };
+        return { stopped: true, nextOffset: nlIdx + 1, reason: "non-header" };
       }
       pos = nlIdx + 1;
     }
-    return { stopped: false, nextOffset: -1 };
+    return { stopped: false, nextOffset: -1, reason: null };
   };
 
-  const rejectOversizedUnseparatedHeader = (tentativeNdjson = false) => {
+  const rejectOversizedUnseparatedHeader = (tentativeNdjson = false, allowNdjsonRecovery = tentativeNdjson) => {
     const stop = findOversizedHeaderStop(buf, buf.length);
     if (stop.stopped) {
       rejectContentLengthHeader(
         new Error("MCP header block exceeded 16KB without terminator"),
         false,
         stop.nextOffset,
-        tentativeNdjson
+        tentativeNdjson,
+        stop.reason === "blank" ? tentativeNdjson : allowNdjsonRecovery
       );
       return true;
     }
@@ -878,7 +885,8 @@ export function createFrameReader(onMessage, onError) {
       new Error("MCP header block exceeded 16KB without terminator"),
       true,
       -1,
-      tentativeNdjson
+      tentativeNdjson,
+      allowNdjsonRecovery
     );
     return false;
   };
@@ -926,6 +934,7 @@ export function createFrameReader(onMessage, onError) {
         if (wasHeaderCandidate && tailHasColon) {
           discardingOversizedHeader = true;
           awaitingHeaderResync = true;
+          tentativeNdjsonHeaderDiscard = detectedMode !== "content-length";
           resyncOversizeEmitted = false;
           discardLineHasColon = false;
           discardLinePrefixNonEmpty = false;
@@ -1039,7 +1048,7 @@ export function createFrameReader(onMessage, onError) {
             discardingOversizedHeader = false;
             if (tentativeNdjsonHeaderDiscard) {
               tentativeNdjsonHeaderDiscard = false;
-              awaitingHeaderResync = false;
+              if (detectedMode === "ndjson") awaitingHeaderResync = false;
             }
             resyncAtBoundary = true;
             ended = true;
@@ -1168,16 +1177,18 @@ export function createFrameReader(onMessage, onError) {
           break;
         }
         if (firstNl > MAX_FRAME_BYTES) {
+          let nextSliceStart = firstNl + 1;
           if (firstByte === 0x5b) {
             resetArrayDiscard();
             const res = scanArrayBytes(buf.subarray(peek, firstNl + 1), 0);
             if (!res.closed && !arrayInvalid && arrayStack.length > 0) {
               discardingOversizedArray = true;
             } else {
+              if (res.closed) nextSliceStart = peek + res.endOffset;
               resetArrayDiscard();
             }
           }
-          buf = buf.subarray(firstNl + 1);
+          buf = buf.subarray(nextSliceStart);
           resyncAtBoundary = true;
           const err = new Error("NDJSON frame exceeded 10MB limit");
           if (onError) onError(err, detectedMode || "ndjson");
@@ -1216,7 +1227,7 @@ export function createFrameReader(onMessage, onError) {
         const firstNlOversize = buf.indexOf(0x0a);
         const hasOversizedFirstHeaderLine =
           firstNlOversize > MAX_HEADER_BYTES &&
-          firstNlOversize <= Math.min(hdrEnd, MAX_FRAME_BYTES) &&
+          firstNlOversize <= Math.min(hdrEnd + (useCrlf ? 1 : 0), MAX_FRAME_BYTES) &&
           /^[A-Za-z]/.test(head) &&
           buf.subarray(0, firstNlOversize).includes(0x3a);
         const previewLooksHeader =
@@ -1227,10 +1238,23 @@ export function createFrameReader(onMessage, onError) {
           (hasCoreHeaderInBlock && !hasJsonLineInBlock);
         if (previewLooksHeader) {
           const stop = findOversizedHeaderStop(buf, hdrEnd + sepLen);
+          const preStopText = buf
+            .subarray(0, stop.stopped ? stop.nextOffset : hdrEnd)
+            .toString("utf8")
+            .replace(/\r/g, "");
+          const preStopHasCore = /(?:^|\n)Content-(?:Length|Type)[ \t]*:/i.test(preStopText);
+          const isTentativeNdjsonBlock = detectedMode === "ndjson" && !preStopHasCore;
+          const allowBlockNdjsonRecovery =
+            detectedMode !== "content-length" &&
+            !preStopHasCore &&
+            stop.stopped &&
+            stop.reason !== "blank";
           rejectContentLengthHeader(
             new Error("MCP header block exceeded 16KB"),
             false,
-            stop.stopped ? stop.nextOffset : hdrEnd + sepLen
+            stop.stopped ? stop.nextOffset : hdrEnd + sepLen,
+            isTentativeNdjsonBlock,
+            allowBlockNdjsonRecovery
           );
           continue;
         }
@@ -1257,7 +1281,8 @@ export function createFrameReader(onMessage, onError) {
           (hasOversizedHeaderLine && firstNlPreview > MAX_HEADER_BYTES)
         ) {
           const isTentativeNdjson = detectedMode === "ndjson" && !hasCoreHeader;
-          if (rejectOversizedUnseparatedHeader(isTentativeNdjson)) continue;
+          const allowNdjsonRecovery = detectedMode !== "content-length" && !hasCoreHeader;
+          if (rejectOversizedUnseparatedHeader(isTentativeNdjson, allowNdjsonRecovery)) continue;
           break;
         }
       }
@@ -1319,8 +1344,10 @@ export function createFrameReader(onMessage, onError) {
           buf = buf.subarray(firstNl + 1);
           resyncAtBoundary = true;
           if (bigLineHasHeaderColon) {
+            const bigLineIsCoreHeader = /^Content-(?:Length|Type)[ \t]*:/i.test(head);
             discardingOversizedHeader = true;
             awaitingHeaderResync = true;
+            tentativeNdjsonHeaderDiscard = detectedMode !== "content-length" && !bigLineIsCoreHeader;
             resyncOversizeEmitted = false;
             discardLineHasColon = false;
             discardLinePrefixNonEmpty = false;
@@ -1349,7 +1376,15 @@ export function createFrameReader(onMessage, onError) {
 
       if (!hasSep) {
         if (buf.length > MAX_HEADER_BYTES) {
-          if (rejectOversizedUnseparatedHeader()) continue;
+          const hasCoreHdr =
+            startsWithCoreHeader ||
+            hasPartialCoreHeader ||
+            /(?:^|\n)Content-(?:Length|Type)[ \t]*:/im.test(
+              buf.subarray(0, Math.min(buf.length, MAX_FRAME_BYTES)).toString("utf8").replace(/\r/g, "")
+            );
+          const isTentativeNdjson = detectedMode === "ndjson" && !hasCoreHdr;
+          const allowNdjsonRecovery = detectedMode !== "content-length" && !hasCoreHdr;
+          if (rejectOversizedUnseparatedHeader(isTentativeNdjson, allowNdjsonRecovery)) continue;
         }
         break;
       }
@@ -1451,6 +1486,9 @@ export function resolveMcpTargets({ agent = "claude", scope = "project", dir, cw
   if (cwd !== undefined && (typeof cwd !== "string" || cwd.trim().length === 0)) {
     throw new Error("Parameter '--cwd' must be a non-empty path.");
   }
+  if (normScope === "user" && (typeof home !== "string" || home.trim().length === 0)) {
+    throw new Error("User home directory could not be resolved (HOME is empty).");
+  }
   const base = normScope === "user" ? resolve(home) : resolve(cwd);
   const seen = new Set();
   const out = [];
@@ -1536,7 +1574,18 @@ export function installMcpConfig(opts = {}) {
     command: "npx",
     args: ["-y", pkgSpec, "mcp"],
   };
-  const projectRoot = opts.dir === undefined && opts.scope !== "user" ? resolve(opts.cwd || process.cwd()) : null;
+  const projectRoot = opts.dir === undefined && targets.some((t) => t.scope === "project") ? resolve(opts.cwd || process.cwd()) : null;
+  if (projectRoot !== null) {
+    try {
+      lstatSync(projectRoot);
+    } catch (err) {
+      if (err?.code === "ENOENT") throw new Error(`Target directory not found: ${projectRoot}`);
+      throw err;
+    }
+    if (!existsSync(projectRoot) || !statSync(projectRoot).isDirectory()) {
+      throw new Error(`Target path is not a directory: ${projectRoot}`);
+    }
+  }
   const planned = [];
   for (const t of targets) {
     assertWritableMcpPath(t.path, t.scope === "project" ? projectRoot : null);
@@ -2655,27 +2704,28 @@ function runSelfTest() {
         }
       }
 
-      // Round 39 (R38-A1-M1 >16KB unterminated header followed by JSON line in same chunk must recover next Content-Length frame):
-      for (const prefixHdr of [
-        "Content-Length: 40\r\nX-Pad: " + "a".repeat(17000) + "\n",
-        "X-Pad: " + "a".repeat(17000) + "\n",
-        "X-Pad: " + "a".repeat(17000) + "\n  ",
+      // Round 39 (R38-A1-M1 >16KB header followed by JSON line must enforce Content-Length resync when Content-Length/blank-terminated, or recover NDJSON for unseparated non-core noise):
+      for (const [prefixHdr, expectedIds, label] of [
+        ["Content-Length: 40\r\nX-Pad: " + "a".repeat(17000) + "\n", [937], "core header prefix"],
+        ["X-Pad: " + "a".repeat(17000) + "\r\n\r\n", [937], "blank-terminated header block"],
+        ["X-Pad: " + "a".repeat(17000) + "\n", [936, 937], "unseparated non-core noise"],
+        ["X-Pad: " + "a".repeat(17000) + "\n  ", [936, 937], "unseparated non-core noise with leading space"],
       ]) {
         const outIds = [];
         const errs = [];
         const rdr = createFrameReader((msg) => outIds.push(msg.id), (err) => errs.push(err.message));
         rdr(prefixHdr + ping1 + "\n");
         rdr(validNextFrame);
-        assert.ok(errs.length >= 1, "R39 A1-M1: oversized unterminated header + JSON line must emit error");
-        assert.deepEqual(outIds, [937], "R39 A1-M1: subsequent valid Content-Length frame must be delivered cleanly");
+        assert.ok(errs.length >= 1, `R39 A1-M1 (${label}): oversized header + JSON line must emit error`);
+        assert.deepEqual(outIds, expectedIds, `R39 A1-M1 (${label}): frame delivery mismatch`);
 
         const outUnterm = [];
         const errUnterm = [];
         const rdr2 = createFrameReader((msg) => outUnterm.push(msg.id), (err) => errUnterm.push(err.message));
         rdr2(prefixHdr + ping1);
         rdr2("\n" + validNextFrame);
-        assert.ok(errUnterm.length >= 1, "R39 A1-M1: unterminated JSON line after >16KB header must still emit error");
-        assert.deepEqual(outUnterm, [937], "R39 A1-M1: subsequent valid Content-Length frame after unterminated JSON line must recover");
+        assert.ok(errUnterm.length >= 1, `R39 A1-M1 (${label}): unterminated JSON line after >16KB header must still emit error`);
+        assert.deepEqual(outUnterm, expectedIds, `R39 A1-M1 (${label}): unterminated frame delivery mismatch`);
       }
     }
 
@@ -2890,7 +2940,18 @@ function runSelfTest() {
         const errs = [];
         const r = createFrameReader((msg) => ids.push(msg.id), (err) => errs.push(err.message));
         for (const c of chunks) r(c);
-        assert.deepEqual(ids, [4602], "R46 A1-L2: >16KB header + NDJSON + Content-Length must drop NDJSON and recover identically across chunk boundaries");
+        assert.deepEqual(ids, [4601, 4602], "R46 A1-L2 / R57 A1-H1: unseparated >16KB non-core header + NDJSON + Content-Length must recover both across chunk boundaries");
+        assert.ok(errs.length >= 1);
+      }
+      for (const chunks of [
+        [`${r46HugePrefix}: v\r\n\r\n${r46PingNd}\n${r46ClFrame}`],
+        [r46HugePrefix, `: v\r\n\r\n${r46PingNd}\n${r46ClFrame}`],
+      ]) {
+        const ids = [];
+        const errs = [];
+        const r = createFrameReader((msg) => ids.push(msg.id), (err) => errs.push(err.message));
+        for (const c of chunks) r(c);
+        assert.deepEqual(ids, [4602], "R46 A1-L2: blank-terminated >16KB header block + NDJSON + Content-Length must drop NDJSON and recover");
         assert.ok(errs.length >= 1);
       }
       const r46SeedNd = JSON.stringify({ jsonrpc: "2.0", id: 4600, method: "ping" });
@@ -2921,7 +2982,7 @@ function runSelfTest() {
         const errs = [];
         const r = createFrameReader((msg) => ids.push(msg.id), (err) => errs.push(err.message));
         for (const c of chunks) r(c);
-        assert.deepEqual(ids, [4702], "R47 A1-M1: >256 spaces before indented JSON must resync cleanly across chunk boundaries and deliver subsequent Content-Length frame");
+        assert.deepEqual(ids, [4701, 4702], "R47 A1-M1 / R57 A1-H1: >256 spaces before indented JSON after unseparated non-core >16KB line recovers NDJSON + CL identically across chunks");
         assert.ok(errs.length >= 1);
       }
       {
@@ -3035,6 +3096,40 @@ function runSelfTest() {
         rResync('Content-Length: 10\r\nContent-Length: 999\r\n\r\n');
         rResync(r56Stream);
         assert.deepEqual(mResync, [2], "R56 A1-M1: after awaitingHeaderResync, valid CL id:2 must NOT be swallowed");
+      }
+
+      // Round 57 (A1-H1 initial oversized non-core header + NDJSON recovery; A1-M1 >10MB array followed on same line by JSON; A1-M4/L2 validation):
+      {
+        const xBig = "X-Big: " + "a".repeat(17000) + "\n";
+        const nd1 = '{"jsonrpc":"2.0","id":1,"method":"ping"}\n{"jsonrpc":"2.0","id":2,"method":"ping"}\n';
+        const mSingle = [], eSingle = [];
+        createFrameReader((msg) => mSingle.push(msg.id), (err, mode) => eSingle.push({ msg: err.message, mode }))(xBig + nd1);
+        assert.deepEqual(mSingle, [1, 2], "R57 A1-H1: single-chunk >16KB X-Big + NDJSON must dispatch both NDJSON frames");
+        assert.equal(eSingle.length, 1);
+
+        const mSplit = [], eSplit = [];
+        const rSplit = createFrameReader((msg) => mSplit.push(msg.id), (err, mode) => eSplit.push({ msg: err.message, mode }));
+        rSplit(xBig);
+        rSplit(nd1);
+        assert.deepEqual(mSplit, [1, 2], "R57 A1-H1: 2-chunk >16KB X-Big + NDJSON must dispatch both NDJSON frames");
+        assert.equal(eSplit.length, 1);
+
+        const xMulti = "X-First: ok\r\nX-Big: " + "a".repeat(17000) + "\n";
+        const mMulti = [], eMulti = [];
+        createFrameReader((msg) => mMulti.push(msg.id), (err, mode) => eMulti.push({ msg: err.message, mode }))(xMulti + nd1);
+        assert.deepEqual(mMulti, [1, 2], "R57 A1-H1: multi-line non-core >16KB header + NDJSON must dispatch both NDJSON frames");
+        assert.equal(eMulti.length, 1);
+
+        const bigArr = "[" + '"x",'.repeat(2621500) + '1]{"jsonrpc":"2.0","id":13,"method":"ping"}\n';
+        const mArr = [], eArr = [];
+        createFrameReader((msg) => mArr.push(msg.id), (err, mode) => eArr.push({ msg: err.message, mode }))(bigArr);
+        assert.deepEqual(mArr, [13], "R57 A1-M1: oversized >10MB array closed before same-line JSON must still dispatch id:13");
+        assert.equal(eArr.length, 1);
+
+        assert.throws(() => resolveMcpTargets({ scope: "user", home: "" }), /HOME is empty/, "R57 A1-M4: user scope must reject empty home");
+        const missingCwd = join(scratch, "does-not-exist-mcp-cwd");
+        assert.throws(() => installMcpConfig({ agent: "claude", scope: "project", cwd: missingCwd }), /Target directory not found/, "R57 A1-L2: missing project cwd must fail");
+        assert.equal(existsSync(missingCwd), false);
       }
     }
 

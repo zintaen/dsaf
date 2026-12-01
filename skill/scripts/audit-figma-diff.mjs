@@ -584,6 +584,9 @@ function normalizeValue(val, mode = null) {
     return JSON.stringify(sorted);
   }
   let s = normalizeCssNumberString(String(val));
+  if ((mode === "light" || mode === "dark") && /\blight-dark\s*\(/i.test(s)) {
+    s = normalizeCssNumberString(resolveEmbeddedLightDark(s, mode));
+  }
   const lowerKw = s.toLowerCase();
   if (lowerKw === "transparent") return "rgba(0, 0, 0, 0)";
   if (/^[a-z]+$/i.test(lowerKw)) {
@@ -635,7 +638,153 @@ function normalizeValue(val, mode = null) {
     if (a === 255) return s.slice(0, 7);
     return normalizeCssNumberString(`rgba(${r}, ${g}, ${b}, ${Number((a / 255).toFixed(4))})`);
   }
+  if (/\(/.test(s) && !looksLikeShadow(s)) {
+    return normalizeCssNumberString(normalizeEmbeddedCssColors(s, mode));
+  }
   return s;
+}
+
+function resolveEmbeddedLightDark(inputStr, mode) {
+  if (mode !== "light" && mode !== "dark") return inputStr;
+  let cur = String(inputStr || "");
+  for (let pass = 0; pass < 6 && /\blight-dark\s*\(/i.test(cur); pass++) {
+    let out = "";
+    let i = 0;
+    let q = null;
+    let changed = false;
+    while (i < cur.length) {
+      const ch = cur[i];
+      if (q) {
+        out += ch;
+        if (ch === "\\" && i + 1 < cur.length) {
+          out += cur[i + 1];
+          i += 2;
+          continue;
+        }
+        if (ch === q) q = null;
+        i++;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        q = ch;
+        out += ch;
+        i++;
+        continue;
+      }
+      if ((i === 0 || !/[a-zA-Z0-9_-]/.test(cur[i - 1])) && /^light-dark\s*\(/i.test(cur.slice(i))) {
+        const openIdx = cur.indexOf("(", i);
+        let depth = 0;
+        let iq = null;
+        let endIdx = -1;
+        for (let k = openIdx; k < cur.length; k++) {
+          const kc = cur[k];
+          if (iq) {
+            if (kc === "\\" && k + 1 < cur.length) { k++; continue; }
+            if (kc === iq) iq = null;
+            continue;
+          }
+          if (kc === "'" || kc === '"') { iq = kc; continue; }
+          if (kc === "(") depth++;
+          else if (kc === ")") {
+            depth--;
+            if (depth === 0) { endIdx = k; break; }
+          }
+        }
+        if (endIdx !== -1) {
+          const body = cur.slice(openIdx + 1, endIdx);
+          const args = splitTopLevelCommas(body);
+          if (args.length === 2) {
+            const rawBranch = mode === "dark" ? args[1] : args[0];
+            const innerResolved = resolveEmbeddedLightDark(rawBranch.trim(), mode);
+            const normBranch = normalizeValue(innerResolved, mode) ?? innerResolved;
+            out += String(normBranch);
+            changed = true;
+            i = endIdx + 1;
+            continue;
+          }
+        }
+      }
+      out += ch;
+      i++;
+    }
+    cur = out;
+    if (!changed) break;
+  }
+  return cur;
+}
+
+function normalizeEmbeddedCssColors(str, mode) {
+  let out = "";
+  let i = 0;
+  let q = null;
+  const s = String(str || "");
+  while (i < s.length) {
+    const ch = s[i];
+    if (q) {
+      out += ch;
+      if (ch === "\\" && i + 1 < s.length) {
+        out += s[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === q) q = null;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      q = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === "#" && (i === 0 || /[\s,(/]/.test(s[i - 1]))) {
+      const hm = /^#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{4}|[0-9a-f]{3})(?![0-9a-f_-])/i.exec(s.slice(i));
+      if (hm) {
+        const normHex = normalizeValue(hm[0], mode);
+        out += normHex || hm[0];
+        i += hm[0].length;
+        continue;
+      }
+    }
+    if (/[a-z]/i.test(ch) && (i === 0 || !/[a-zA-Z0-9_-]/.test(s[i - 1]))) {
+      const fm = /^(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color-mix|color)\s*\(/i.exec(s.slice(i));
+      if (fm) {
+        const openIdx = i + fm[0].length - 1;
+        let depth = 0;
+        let iq = null;
+        let endIdx = -1;
+        for (let k = openIdx; k < s.length; k++) {
+          const kc = s[k];
+          if (iq) {
+            if (kc === "\\" && k + 1 < s.length) { k++; continue; }
+            if (kc === iq) iq = null;
+            continue;
+          }
+          if (kc === "'" || kc === '"') { iq = kc; continue; }
+          if (kc === "(") depth++;
+          else if (kc === ")") {
+            depth--;
+            if (depth === 0) { endIdx = k; break; }
+          }
+        }
+        if (endIdx !== -1 && !(i === 0 && endIdx === s.length - 1)) {
+          const slice = s.slice(i, endIdx + 1);
+          const normFn = normalizeValue(slice, mode);
+          out += normFn || slice;
+          i = endIdx + 1;
+          continue;
+        }
+        if (endIdx !== -1) {
+          out += fm[0];
+          i += fm[0].length;
+          continue;
+        }
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
 }
 
 const FONT_WEIGHT_NAMES = {
@@ -731,7 +880,7 @@ function rgbaColorsClose(strA, strB) {
   return a.r === b.r && a.g === b.g && a.b === b.b && Math.abs(a.a - b.a) <= 0.5 / 255 + 1e-4;
 }
 
-function shadowsClose(shadowA, shadowB) {
+function shadowsClose(shadowA, shadowB, mode = null) {
   const layersA = splitTopLevelCommas(shadowA);
   const layersB = splitTopLevelCommas(shadowB);
   if (layersA.length !== layersB.length) return false;
@@ -745,6 +894,7 @@ function shadowsClose(shadowA, shadowB) {
       const pxA = parseLengthPx(tA[j]);
       const pxB = parseLengthPx(tB[j]);
       if (pxA !== null && pxB !== null && Math.abs(pxA - pxB) <= 1e-4) continue;
+      if (valuesMatch(tA[j], tB[j], mode)) continue;
       return false;
     }
   }
@@ -893,20 +1043,20 @@ function extractComparableCompositeObj(raw, norm) {
   return null;
 }
 
-export function valuesMatch(fVal, dVal, mode = null) {
+export function valuesMatch(fVal, dVal, mode = null, options = {}) {
   if (fVal === dVal) return true;
   if (fVal == null || dVal == null) return false;
+  const allowUnitlessLength = Boolean(options?.allowUnitlessLength);
   const normA = normalizeValue(fVal, mode);
   const normB = normalizeValue(dVal, mode);
   if (normA === normB) return true;
   if (mode === null && typeof normA === "string" && typeof normB === "string") {
-    const isLdA = /^light-dark\(/i.test(normA);
-    const isLdB = /^light-dark\(/i.test(normB);
+    const isLdA = /\blight-dark\s*\(/i.test(normA);
+    const isLdB = /\blight-dark\s*\(/i.test(normB);
     if (isLdA !== isLdB) {
-      return valuesMatch(
-        isLdA ? normalizeValue(normA, "light") : normA,
-        isLdB ? normalizeValue(normB, "light") : normB,
-        "light"
+      return (
+        valuesMatch(isLdA ? resolveEmbeddedLightDark(normA, "light") : normA, isLdB ? resolveEmbeddedLightDark(normB, "light") : normB, "light", options) ||
+        valuesMatch(isLdA ? resolveEmbeddedLightDark(normA, "dark") : normA, isLdB ? resolveEmbeddedLightDark(normB, "dark") : normB, "dark", options)
       );
     }
   }
@@ -932,7 +1082,7 @@ export function valuesMatch(fVal, dVal, mode = null) {
   if (typeof normA === "string" && typeof normB === "string" && looksLikeShadow(normA) && looksLikeShadow(normB)) {
     const snA = normalizeShadowString(normA, mode);
     const snB = normalizeShadowString(normB, mode);
-    if (snA === snB || shadowsClose(snA, snB)) return true;
+    if (snA === snB || shadowsClose(snA, snB, mode)) return true;
   }
   if (typeof normA === "string" && typeof normB === "string") {
     const bA = parseBorderShorthand(normA, mode);
@@ -948,7 +1098,10 @@ export function valuesMatch(fVal, dVal, mode = null) {
   const pxA = parseLengthPx(normA);
   const pxB = parseLengthPx(normB);
   const hasLengthUnit = (s) => /(?:px|rem|em)$/i.test(String(s || "").trim());
-  if (pxA !== null && pxB !== null && (hasLengthUnit(normA) || hasLengthUnit(normB)) && Math.abs(pxA - pxB) <= 0.05) {
+  const bothHaveUnits = hasLengthUnit(normA) && hasLengthUnit(normB);
+  const eitherZero = pxA === 0 && pxB === 0 && (hasLengthUnit(normA) || hasLengthUnit(normB));
+  const numericInput = (allowUnitlessLength || typeof fVal === "number" || typeof dVal === "number") && (hasLengthUnit(normA) || hasLengthUnit(normB));
+  if (pxA !== null && pxB !== null && (bothHaveUnits || eitherZero || numericInput) && Math.abs(pxA - pxB) <= 0.05) {
     return true;
   }
   if (normalizeWeightOrFont(normA) === normalizeWeightOrFont(normB)) return true;
@@ -1026,10 +1179,15 @@ function containsTokenRef(val) {
   return false;
 }
 
-function flattenGenericTokens(node, prefix = [], out = new Map(), rawAliases = new Map(), compositeRaws = new Map(), knownModes = null, expanded = false) {
+const NON_LENGTH_TOKEN_TYPE_RE = /^(?:font-?weight|opacity|z-?index|ratio|order|number-?ratio)$/i;
+const NON_LENGTH_TOKEN_KEY_RE = /(?:^|\.)(?:font-?weight|weight|line-?height|opacity|z-?index|ratio|order|flex-?(?:grow|shrink)|columns?)(?:$|\.)/i;
+
+function flattenGenericTokens(node, prefix = [], out = new Map(), rawAliases = new Map(), compositeRaws = new Map(), knownModes = null, expanded = false, inheritedType = "") {
   const modeSet = knownModes || (out.__modes instanceof Set ? out.__modes : (out.__modes = new Set()));
+  const numericKeys = out.__numericKeys instanceof Set ? out.__numericKeys : (out.__numericKeys = new Set());
   if (!node || typeof node !== "object" || Array.isArray(node)) return out;
   if (!expanded) node = resolveDtcgExtends(node);
+  const curType = String(node.$type || node.type || inheritedType || "").trim();
   const hasDollarVal = Object.prototype.hasOwnProperty.call(node, "$value");
   const rawLegacyVal = node.value;
   const siblingHasToken = Object.entries(node).some(
@@ -1061,7 +1219,7 @@ function flattenGenericTokens(node, prefix = [], out = new Map(), rawAliases = n
   const extModes = getExtModes(node);
   const hasExtModeLeaf = prefix.length > 0 && Boolean(extModes) && !hasNonMetaObjectChild(node);
   if (hasVal || hasRef || hasExtModeLeaf) {
-    const recordLeafVal = (targetKey, rawV) => {
+    const recordLeafVal = (targetKey, rawV, entryType = curType) => {
       if (!targetKey) return;
       if (rawV && typeof rawV === "object" && typeof rawV.$ref === "string") {
         const ptr = resolvePointerKey(rawV.$ref);
@@ -1072,7 +1230,17 @@ function flattenGenericTokens(node, prefix = [], out = new Map(), rawAliases = n
         compositeRaws.set(targetKey, rawV);
       } else {
         const norm = normalizeValue(rawV);
-        if (norm !== null) out.set(targetKey, norm);
+        if (norm !== null) {
+          out.set(targetKey, norm);
+          if (
+            typeof rawV === "number" &&
+            Number.isFinite(rawV) &&
+            !NON_LENGTH_TOKEN_TYPE_RE.test(String(entryType || "").trim()) &&
+            !NON_LENGTH_TOKEN_KEY_RE.test(targetKey)
+          ) {
+            numericKeys.add(targetKey);
+          }
+        }
       }
     };
     const v = hasDollarVal ? node.$value : isUnwrappedStructuredLeaf ? node : hasLegacyLeafVal ? node.value : null;
@@ -1082,7 +1250,7 @@ function flattenGenericTokens(node, prefix = [], out = new Map(), rawAliases = n
         const ptr = resolvePointerKey(node.$ref);
         if (ptr) rawAliases.set(key, ptr);
       } else if (hasVal) {
-        recordLeafVal(key, v);
+        recordLeafVal(key, v, curType);
       }
       if (extModes) {
         for (const [mKey, mRaw] of Object.entries(extModes)) {
@@ -1091,17 +1259,19 @@ function flattenGenericTokens(node, prefix = [], out = new Map(), rawAliases = n
           modeSet.add(cleanMode);
           const keyBaseForMode = /^(?:light|dark)\./i.test(key) ? key.replace(/^(?:light|dark)\./i, "") : key;
           const modeLeafKey = key.startsWith(`${cleanMode}.`) ? key : `${cleanMode}.${keyBaseForMode}`;
-          const unwrapped =
+          const isWrap =
             mRaw &&
             typeof mRaw === "object" &&
             !Array.isArray(mRaw) &&
             (Object.prototype.hasOwnProperty.call(mRaw, "$value") ||
-              (Object.prototype.hasOwnProperty.call(mRaw, "value") && !isW3cStructuredValueObj(mRaw)))
-              ? Object.prototype.hasOwnProperty.call(mRaw, "$value")
-                ? mRaw.$value
-                : mRaw.value
-              : mRaw;
-          recordLeafVal(modeLeafKey, unwrapped);
+              (Object.prototype.hasOwnProperty.call(mRaw, "value") && !isW3cStructuredValueObj(mRaw)));
+          const unwrapped = isWrap
+            ? Object.prototype.hasOwnProperty.call(mRaw, "$value")
+              ? mRaw.$value
+              : mRaw.value
+            : mRaw;
+          const modeEntryType = isWrap ? String(mRaw.$type || mRaw.type || curType || "").trim() : curType;
+          recordLeafVal(modeLeafKey, unwrapped, modeEntryType);
         }
       }
     }
@@ -1109,13 +1279,13 @@ function flattenGenericTokens(node, prefix = [], out = new Map(), rawAliases = n
   }
   for (const [k, v] of Object.entries(node)) {
     if (k === "$root" && v && typeof v === "object" && !Array.isArray(v)) {
-      flattenGenericTokens(v, [...prefix], out, rawAliases, compositeRaws, modeSet, true);
+      flattenGenericTokens(v, [...prefix], out, rawAliases, compositeRaws, modeSet, true, curType);
       continue;
     }
     if (k.startsWith("$")) continue;
     if ((k === "type" || k === "description") && (v == null || typeof v !== "object")) continue;
     if (v && typeof v === "object" && !Array.isArray(v)) {
-      flattenGenericTokens(v, [...prefix, k], out, rawAliases, compositeRaws, modeSet, true);
+      flattenGenericTokens(v, [...prefix, k], out, rawAliases, compositeRaws, modeSet, true, curType);
     } else if (v != null && (typeof v === "string" || typeof v === "number")) {
       const key = normalizeKey([...prefix, k].join("."));
       const str = String(v).trim();
@@ -1124,7 +1294,16 @@ function flattenGenericTokens(node, prefix = [], out = new Map(), rawAliases = n
       } else if (/\{[^}]+\}/.test(str)) {
         compositeRaws.set(key, str);
       } else {
-        out.set(key, normalizeValue(str));
+        const norm = normalizeValue(str);
+        out.set(key, norm);
+        if (
+          typeof v === "number" &&
+          Number.isFinite(v) &&
+          !NON_LENGTH_TOKEN_TYPE_RE.test(curType) &&
+          !NON_LENGTH_TOKEN_KEY_RE.test(key)
+        ) {
+          numericKeys.add(key);
+        }
       }
     }
   }
@@ -1337,6 +1516,30 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
     for (const k of compositeRaws.keys()) {
       resolveOne(k);
     }
+  }
+  if (valuesMap.__numericKeys instanceof Set) {
+    const canonNum = new Set([...valuesMap.__numericKeys].map(canonKey));
+    const matchesCanonNum = (rawT, modeSeg) => {
+      const ct = canonKey(rawT);
+      if (canonNum.has(ct)) return true;
+      if (modeSeg && (canonNum.has(`${modeSeg}.${ct}`) || canonNum.has(`${ct}.${modeSeg}`))) return true;
+      return canonNum.has(`light.${ct}`) || canonNum.has(`dark.${ct}`) || canonNum.has(`${ct}.light`) || canonNum.has(`${ct}.dark`);
+    };
+    let changed = true;
+    for (let pass = 0; pass < 16 && changed; pass++) {
+      changed = false;
+      for (const [k, rawTarget] of aliasesMap.entries()) {
+        const ck = canonKey(k);
+        if (canonNum.has(ck) || NON_LENGTH_TOKEN_KEY_RE.test(k)) continue;
+        const modeSeg = findModeSeg(k, true).toLowerCase();
+        if (matchesCanonNum(rawTarget, modeSeg)) {
+          canonNum.add(ck);
+          valuesMap.__numericKeys.add(k);
+          changed = true;
+        }
+      }
+    }
+    valuesMap.__numericCanons = canonNum;
   }
 }
 
@@ -2930,6 +3133,13 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
     return null;
   };
 
+  const isNumericLengthKey = (map, k) =>
+    Boolean(
+      map &&
+        ((map.__numericKeys instanceof Set && map.__numericKeys.has(k)) ||
+          (map.__numericCanons instanceof Set && map.__numericCanons.has(canonKey(k))))
+    );
+
   for (const [fKey, fVal] of [...figma.variables.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
     const found = resolveDefinedEntry(fKey);
     if (!found) {
@@ -2938,7 +3148,8 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
       matchedDefinedCanons.add(canonKey(found.key));
       allResolvedPairs.push({ figmaKey: fKey, definedKey: found.key, value: found.value, fromDarkCss: Boolean(found.fromDarkCss) });
       const cmpMode = /^dark\./i.test(fKey) || found.fromDarkCss ? "dark" : /^light\./i.test(fKey) ? "light" : null;
-      if (valuesMatch(fVal, found.value, cmpMode)) {
+      const allowUnitlessLength = isNumericLengthKey(figma.variables, fKey) || isNumericLengthKey(defined, found.key);
+      if (valuesMatch(fVal, found.value, cmpMode, { allowUnitlessLength })) {
         matchedTokens.push({ key: fKey, value: found.value });
         matchedPairs.push({ figmaKey: fKey, definedKey: found.key, value: found.value });
       } else {
@@ -3019,7 +3230,8 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
         shippedSummary.definedNotShipped.push({ key: pair.figmaKey, definedValue: pair.value });
       } else {
         const cmpShippedMode = isDarkModeKey(ck) ? "dark" : /^light\./i.test(ck) ? "light" : null;
-        if (valuesMatch(pair.value, hit.value, cmpShippedMode)) {
+        const allowUnitlessLength = isNumericLengthKey(figma.variables, pair.figmaKey) || isNumericLengthKey(defined, pair.definedKey);
+        if (valuesMatch(pair.value, hit.value, cmpShippedMode, { allowUnitlessLength })) {
           shippedSummary.shippedMatchedCount++;
         } else {
           shippedSummary.shippedDrift.push({
@@ -3172,7 +3384,12 @@ export function compareDefinedToShipped({ tokensArg, runtimePath, codeConnectDir
     } else {
       matchedShippedCanons.add(hit.canon);
       const cmpShippedMode = isDarkModeKey(entry.canon) ? "dark" : /^light\./i.test(entry.canon) ? "light" : null;
-      if (valuesMatch(entry.value, hit.value, cmpShippedMode)) {
+      const allowUnitlessLength = Boolean(
+        defined &&
+          ((defined.__numericKeys instanceof Set && defined.__numericKeys.has(entry.key)) ||
+            (defined.__numericCanons instanceof Set && defined.__numericCanons.has(entry.canon)))
+      );
+      if (valuesMatch(entry.value, hit.value, cmpShippedMode, { allowUnitlessLength })) {
         matchedTokens.push({ key: entry.canon, cssVar: hit.cssVar, value: entry.value });
       } else {
         valueDrift.push({
@@ -5070,6 +5287,62 @@ function runSelfTest() {
     writeFileSync(r56M8LightRt, JSON.stringify({ files: [{ file: "index.html", checks: [], computedVars: { "--color-bg": "rgb(255, 255, 255)" } }] }));
     const r56M8c = compareVertices({ figmaPath: r56M8DarkOnlyFig, tokensArg: r56M8ModelessDef, runtimePath: r56M8LightRt });
     assert.equal(r56M8c.shippedSummary.shippedDriftCount, 0, "R56 A2-M8c: modeless :root light-dark() paired only with dark Figma key must not fail light runtime check");
+
+    // R57 A2-M1 (embedded light-dark & hex normalization in gradients/shadows) & A2-L1 (unitless string ratio/weight vs px):
+    assert.equal(valuesMatch("linear-gradient(#fff, #111)", "linear-gradient(#ffffff, #111111)"), true, "R57 A2-M1: embedded hex normalization in gradients");
+    assert.equal(
+      valuesMatch("linear-gradient(light-dark(#fff, #000), #111)", "linear-gradient(#ffffff, #111111)", "light"),
+      true,
+      "R57 A2-M1: embedded light-dark() in linear-gradient (light mode)"
+    );
+    assert.equal(
+      valuesMatch("linear-gradient(light-dark(#fff, #000), #111)", "linear-gradient(#000000, #111111)", "dark"),
+      true,
+      "R57 A2-M1: embedded light-dark() in linear-gradient (dark mode)"
+    );
+    assert.equal(
+      valuesMatch("linear-gradient(light-dark(#fff, #000), #111)", "linear-gradient(#000000, #111111)"),
+      true,
+      "R57 A2-M1: modeless valuesMatch must match dark embedded light-dark gradient too"
+    );
+    assert.equal(
+      valuesMatch("0 2px 4px light-dark(#00000020, #ffffff20)", "0 2px 4px rgba(0, 0, 0, 0.1255)", "light"),
+      true,
+      "R57 A2-M1: light-dark() inside box-shadow (light)"
+    );
+    assert.equal(
+      valuesMatch("0 2px 4px light-dark(#00000020, #ffffff20)", "0 2px 4px rgba(255, 255, 255, 0.1255)", "dark"),
+      true,
+      "R57 A2-M1: light-dark() inside box-shadow (dark)"
+    );
+    assert.equal(valuesMatch("1.5", "1.5px"), false, "R57 A2-L1: unitless string line-height '1.5' must NOT match '1.5px'");
+    assert.equal(valuesMatch("400", "400px"), false, "R57 A2-L1: unitless string font-weight '400' must NOT match '400px'");
+    assert.equal(valuesMatch(16, "1rem"), true, "R57 A2-L1: numeric Figma FLOAT 16 must still match '1rem'");
+    assert.equal(valuesMatch("0", "0px"), true, "R57 A2-L1: zero length '0' must still match '0px'");
+
+    const r57NumDir = join(scratch, "r57-num-types");
+    mkdirSync(r57NumDir, { recursive: true });
+    const r57NumFig = join(r57NumDir, "figma.json");
+    const r57NumCss = join(r57NumDir, "tokens.css");
+    writeFileSync(
+      r57NumFig,
+      JSON.stringify({
+        typography: {
+          body: {
+            "line-height": { $type: "number", $value: 1.5 },
+            "font-weight": { $type: "fontWeight", $value: 400 },
+          },
+        },
+        size: { space: { "400": { $type: "number", $value: 16 } } },
+      })
+    );
+    writeFileSync(
+      r57NumCss,
+      ":root { --typography-body-line-height: 1.5px; --typography-body-font-weight: 400px; --size-space-400: 1rem; }\n"
+    );
+    const r57NumDiff = compareVertices({ figmaPath: r57NumFig, tokensArg: r57NumCss });
+    assert.equal(r57NumDiff.summary.matchedCount, 1, "R57 A2-L1: numeric size.space.400 (16 vs 1rem) must match");
+    assert.equal(r57NumDiff.summary.valueDriftCount, 2, "R57 A2-L1: line-height (1.5 vs 1.5px) & font-weight (400 vs 400px) must flag drift");
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");
     return 0;

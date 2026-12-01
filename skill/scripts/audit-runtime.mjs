@@ -1123,7 +1123,12 @@ async function resolveStorybookUrls(storybookArg, maxStories) {
         }
       }
     }
-    if (!indexData) return [storybookArg];
+    if (!indexData) {
+      if (/\.json$/i.test(clean)) {
+        throw new Error(`Failed to load Storybook index JSON from ${storybookArg}`);
+      }
+      return [storybookArg];
+    }
   } else {
     const absJson = /^file:/i.test(storybookArg) ? fileURLToPath(new URL(storybookArg)) : resolve(storybookArg);
     const parsedJson = JSON.parse(readFileSync(absJson, "utf8"));
@@ -1162,7 +1167,7 @@ export function collectHtmlFiles(targets) {
     const st = statSync(abs);
     if (st.isDirectory()) {
       for (const name of readdirSync(abs).sort()) {
-        if (!name.toLowerCase().endsWith(".html")) continue;
+        if (!/\.html?$/i.test(name)) continue;
         const full = join(abs, name);
         try {
           if (statSync(full).isFile()) files.push(full);
@@ -1692,12 +1697,37 @@ async function auditLiveInteractions(page, themeToggleSelector = null) {
   }
 }
 
+export function validateShellStateSnapshot(stateName, snap) {
+  const failures = [];
+  if (!snap || !snap.canvasFound) {
+    failures.push(`Shell state '${stateName}': missing .uxs-canvas container`);
+    return failures;
+  }
+  if (snap.activeState !== stateName) {
+    failures.push(`Selecting #uxs-state-select="${stateName}" set data-uxs-state="${snap.activeState}"`);
+  }
+  for (const s of snap.spills || []) {
+    failures.push(`Shell state '${stateName}' canvas overflow: ${s.tag}("${s.text}") right=${s.right} > canvasRight=${s.canvasRight}`);
+  }
+  for (const c of snap.crushed || []) {
+    failures.push(`Shell state '${stateName}' crushed content: ${c.tag}("${c.text}") scrollW=${c.scrollW} > clientW=${c.clientW}`);
+  }
+  for (const t of snap.tableOverflows || []) {
+    failures.push(`Shell state '${stateName}' unstacked table overflow: tableW=${t.tableW} > wrapW=${t.wrapW}`);
+  }
+  return failures;
+}
+
 async function auditShellContract(page) {
   const savedScroll = await captureScrollPosition(page);
   const initialAttrs = await page.evaluate(() => ({
     view: document.documentElement.getAttribute("data-uxs-view"),
     viewport: document.documentElement.getAttribute("data-uxs-viewport"),
     pins: document.documentElement.getAttribute("data-uxs-pins"),
+    theme: document.documentElement.getAttribute("data-theme"),
+    uxsTheme: document.documentElement.getAttribute("data-uxs-theme"),
+    state: document.documentElement.getAttribute("data-uxs-state"),
+    selectState: document.getElementById("uxs-state-select")?.value ?? null,
   }));
   try {
   const check = await page.evaluate(() => {
@@ -1712,6 +1742,8 @@ async function auditShellContract(page) {
     for (const v of reqViews) {
       if (!toolbar.querySelector(`[data-view="${v}"]`)) failures.push(`Missing view button: data-view="${v}"`);
     }
+    if (!toolbar.querySelector('[data-theme="light"]')) failures.push('Missing theme button: data-theme="light"');
+    if (!toolbar.querySelector('[data-theme="dark"]')) failures.push('Missing theme button: data-theme="dark"');
     const sel = document.getElementById("uxs-state-select");
     const opts = sel ? Array.from(sel.options).map((o) => o.value) : [];
     for (const st of ["default", "empty", "stress", "error"]) {
@@ -1724,6 +1756,75 @@ async function auditShellContract(page) {
   });
 
   if (!check.present || check.failures.length > 0) return check;
+  const measureCanvasSnapshot = () =>
+    page.evaluate(() => {
+      const canvas = document.querySelector(".uxs-canvas");
+      if (!canvas) return { canvasFound: false };
+      const cRect = canvas.getBoundingClientRect();
+      const spills = [];
+      const crushed = [];
+      const tableOverflows = [];
+      for (const el of canvas.querySelectorAll(".uxs-kpi, .uxs-card, .uxs-kpi-val, button, h1, h2, h3")) {
+        const r = el.getBoundingClientRect();
+        const cs = getComputedStyle(el);
+        if (r.width === 0 || r.height === 0 || cs.display === "none") continue;
+        if (r.right > cRect.right + 2) {
+          spills.push({
+            tag: el.tagName.toLowerCase(),
+            text: (el.innerText || "").trim().slice(0, 28),
+            right: Math.round(r.right),
+            canvasRight: Math.round(cRect.right),
+          });
+        }
+        if (!["auto", "scroll"].includes(cs.overflowX) && el.scrollWidth > el.clientWidth + 2) {
+          let ignoreEmptyHitPseudo = false;
+          if (el.matches("button, a") && cs.overflowX === "visible") {
+            const isEmptyAbs = (ps) =>
+              ps && ps.position === "absolute" && (ps.content === '""' || ps.content === '" "' || ps.content === "''");
+            const isNonEmptyAbs = (ps) =>
+              ps && ps.position === "absolute" && ps.content && ps.content !== "none" && ps.content !== "normal" && !isEmptyAbs(ps);
+            const bPs = getComputedStyle(el, "::before");
+            const aPs = getComputedStyle(el, "::after");
+            if ((isEmptyAbs(bPs) || isEmptyAbs(aPs)) && !isNonEmptyAbs(bPs) && !isNonEmptyAbs(aPs)) {
+              const er = el.getBoundingClientRect();
+              const bL = parseFloat(cs.borderLeftWidth) || 0;
+              const bR = parseFloat(cs.borderRightWidth) || 0;
+              const rng = document.createRange();
+              rng.selectNodeContents(el);
+              const rr = rng.getBoundingClientRect();
+              if (rr.width === 0 || (rr.right <= er.right - bR + 1 && rr.left >= er.left + bL - 1)) {
+                ignoreEmptyHitPseudo = true;
+              }
+            }
+          }
+          if (!ignoreEmptyHitPseudo) {
+            crushed.push({
+              tag: el.tagName.toLowerCase(),
+              text: (el.innerText || "").trim().slice(0, 28),
+              scrollW: Math.round(el.scrollWidth),
+              clientW: Math.round(el.clientWidth),
+            });
+          }
+        }
+      }
+      for (const wrap of canvas.querySelectorAll(".uxs-table-wrap")) {
+        const tbl = wrap.querySelector("table");
+        if (!tbl) continue;
+        const wr = wrap.getBoundingClientRect();
+        if (wr.width > 0 && tbl.scrollWidth > wrap.clientWidth + 4) {
+          tableOverflows.push({ tableW: Math.round(tbl.scrollWidth), wrapW: Math.round(wrap.clientWidth) });
+        }
+      }
+      return {
+        canvasFound: true,
+        activeViewport: document.documentElement.getAttribute("data-uxs-viewport"),
+        activeState: document.documentElement.getAttribute("data-uxs-state"),
+        spills: spills.slice(0, 6),
+        crushed: crushed.slice(0, 6),
+        tableOverflows: tableOverflows.slice(0, 6),
+      };
+    });
+
   const views = check.ambition === "L3" ? ["before", "track-a", "track-b", "compare"] : ["before", "track-a", "compare"];
   for (const v of views) {
     const btn = await page.$(`[data-view="${v}"]`);
@@ -1734,6 +1835,28 @@ async function auditShellContract(page) {
     await btn.click();
     const active = await page.evaluate(() => document.documentElement.getAttribute("data-uxs-view"));
     if (active !== v) check.failures.push(`Clicking [data-view="${v}"] set data-uxs-view="${active}"`);
+    if (v === "track-b") {
+      const tbVis = await page.evaluate(() => {
+        const p = document.querySelector('[data-pane="track-b"]');
+        if (!p) return false;
+        const cs = getComputedStyle(p);
+        const r = p.getBoundingClientRect();
+        return cs.display !== "none" && cs.visibility !== "hidden" && r.width > 0 && r.height > 0;
+      });
+      if (!tbVis) check.failures.push('Clicking [data-view="track-b"] did not make [data-pane="track-b"] visible');
+    }
+  }
+  for (const th of ["dark", "light"]) {
+    const thBtn = await page.$(`[data-ux-shell-toolbar] [data-theme="${th}"]`);
+    if (!thBtn) continue;
+    await thBtn.click();
+    const curTh = await page.evaluate(() => ({
+      dt: document.documentElement.getAttribute("data-theme"),
+      dut: document.documentElement.getAttribute("data-uxs-theme"),
+    }));
+    if (curTh.dt !== th && curTh.dut !== th) {
+      check.failures.push(`Clicking [data-theme="${th}"] set data-theme="${curTh.dt}", data-uxs-theme="${curTh.dut}"`);
+    }
   }
   const pinsBtn = await page.$('#uxs-pins-btn, [data-uxs-group="pins"] button');
   let initialPinsOn = false;
@@ -1743,6 +1866,16 @@ async function auditShellContract(page) {
       await pinsBtn.click();
       const pinsOn = await page.evaluate(() => document.documentElement.getAttribute("data-uxs-pins"));
       if (pinsOn !== "on") check.failures.push("Clicking pins button did not toggle pins on");
+    }
+    const drawerOk = await page.evaluate(() => {
+      const d = document.getElementById("uxs-drawer");
+      if (!d) return { exists: false, visible: true };
+      const cs = getComputedStyle(d);
+      const r = d.getBoundingClientRect();
+      return { exists: true, visible: cs.display !== "none" && cs.visibility !== "hidden" && r.width > 0 && r.height > 0 };
+    });
+    if (drawerOk.exists && !drawerOk.visible) {
+      check.failures.push("Enabling pins did not make #uxs-drawer visible");
     }
   }
 
@@ -1757,73 +1890,10 @@ async function auditShellContract(page) {
     if (await vpBtn.isVisible().catch(() => false)) {
       await vpBtn.click();
       await page.waitForTimeout(80);
-      const snap = await page.evaluate(() => {
-        const canvas = document.querySelector(".uxs-canvas");
-        if (!canvas) return { canvasFound: false };
-        const cRect = canvas.getBoundingClientRect();
-        const spills = [];
-        const crushed = [];
-        const tableOverflows = [];
-        for (const el of canvas.querySelectorAll(".uxs-kpi, .uxs-card, .uxs-kpi-val, button, h1, h2, h3")) {
-          const r = el.getBoundingClientRect();
-          const cs = getComputedStyle(el);
-          if (r.width === 0 || r.height === 0 || cs.display === "none") continue;
-          if (r.right > cRect.right + 2) {
-            spills.push({
-              tag: el.tagName.toLowerCase(),
-              text: (el.innerText || "").trim().slice(0, 28),
-              right: Math.round(r.right),
-              canvasRight: Math.round(cRect.right),
-            });
-          }
-          if (!["auto", "scroll"].includes(cs.overflowX) && el.scrollWidth > el.clientWidth + 2) {
-            let ignoreEmptyHitPseudo = false;
-            if (el.matches("button, a") && cs.overflowX === "visible") {
-              const isEmptyAbs = (ps) =>
-                ps && ps.position === "absolute" && (ps.content === '""' || ps.content === '" "' || ps.content === "''");
-              const isNonEmptyAbs = (ps) =>
-                ps && ps.position === "absolute" && ps.content && ps.content !== "none" && ps.content !== "normal" && !isEmptyAbs(ps);
-              const bPs = getComputedStyle(el, "::before");
-              const aPs = getComputedStyle(el, "::after");
-              if ((isEmptyAbs(bPs) || isEmptyAbs(aPs)) && !isNonEmptyAbs(bPs) && !isNonEmptyAbs(aPs)) {
-                const er = el.getBoundingClientRect();
-                const bL = parseFloat(cs.borderLeftWidth) || 0;
-                const bR = parseFloat(cs.borderRightWidth) || 0;
-                const rng = document.createRange();
-                rng.selectNodeContents(el);
-                const rr = rng.getBoundingClientRect();
-                if (rr.width === 0 || (rr.right <= er.right - bR + 1 && rr.left >= er.left + bL - 1)) {
-                  ignoreEmptyHitPseudo = true;
-                }
-              }
-            }
-            if (!ignoreEmptyHitPseudo) {
-              crushed.push({
-                tag: el.tagName.toLowerCase(),
-                text: (el.innerText || "").trim().slice(0, 28),
-                scrollW: Math.round(el.scrollWidth),
-                clientW: Math.round(el.clientWidth),
-              });
-            }
-          }
-        }
-        for (const wrap of canvas.querySelectorAll(".uxs-table-wrap")) {
-          const tbl = wrap.querySelector("table");
-          if (!tbl) continue;
-          const wr = wrap.getBoundingClientRect();
-          if (wr.width > 0 && tbl.scrollWidth > wrap.clientWidth + 4) {
-            tableOverflows.push({ tableW: Math.round(tbl.scrollWidth), wrapW: Math.round(wrap.clientWidth) });
-          }
-        }
-        return {
-          canvasFound: true,
-          activeViewport: document.documentElement.getAttribute("data-uxs-viewport"),
-          spills: spills.slice(0, 6),
-          crushed: crushed.slice(0, 6),
-          tableOverflows: tableOverflows.slice(0, 6),
-        };
-      });
+      const snap = await measureCanvasSnapshot();
       check.failures.push(...validateSimulatedViewportSnapshot(vp, snap));
+    } else if (desktopWidth >= 1120) {
+      check.failures.push(`Simulated viewport button '${vp}' is hidden on desktop (${desktopWidth}px)`);
     }
   }
   const desktopBtn = await page.$('[data-vp-btn="desktop"], [data-viewport="desktop"]');
@@ -1838,6 +1908,22 @@ async function auditShellContract(page) {
       if (pinsRestored !== "on") check.failures.push("Clicking pins button did not restore pins on");
     } else {
       await pinsBtn.click();
+    }
+  }
+  const stateSel = await page.$("#uxs-state-select");
+  if (stateSel) {
+    for (const st of ["empty", "stress", "error"]) {
+      await stateSel.selectOption(st);
+      await page.waitForTimeout(60);
+      if (st === "empty") {
+        const curState = await page.evaluate(() => document.documentElement.getAttribute("data-uxs-state"));
+        if (curState !== st) {
+          check.failures.push(`Selecting #uxs-state-select="${st}" set data-uxs-state="${curState}"`);
+        }
+      } else {
+        const snap = await measureCanvasSnapshot();
+        check.failures.push(...validateShellStateSnapshot(st, snap));
+      }
     }
   }
   return check;
@@ -1857,6 +1943,22 @@ async function auditShellContract(page) {
       } else {
         document.documentElement.removeAttribute("data-uxs-viewport");
       }
+      if (init.theme) {
+        const thBtn = document.querySelector(`[data-ux-shell-toolbar] [data-theme="${init.theme}"]`);
+        if (thBtn instanceof HTMLElement) thBtn.click();
+        document.documentElement.setAttribute("data-theme", init.theme);
+      } else {
+        document.documentElement.removeAttribute("data-theme");
+      }
+      if (init.uxsTheme === null) document.documentElement.removeAttribute("data-uxs-theme");
+      else document.documentElement.setAttribute("data-uxs-theme", init.uxsTheme);
+      const sel = document.getElementById("uxs-state-select");
+      if (sel && init.selectState !== null) {
+        sel.value = init.selectState;
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      if (init.state === null) document.documentElement.removeAttribute("data-uxs-state");
+      else document.documentElement.setAttribute("data-uxs-state", init.state);
       const curPins = document.documentElement.getAttribute("data-uxs-pins");
       if (curPins !== init.pins) {
         const pBtn = document.querySelector('#uxs-pins-btn, [data-uxs-group="pins"] button');
@@ -4773,6 +4875,38 @@ async function runSelfTest() {
     );
     assert.equal(r56DiffRes.status, 2, "R56 A3-L2: invalid --screenshot-diff baseline must fail upfront with exit 2");
     assert.equal(existsSync(r56ShotOutDir), false, "R56 A3-L2: failed upfront diff decode must not create screenshot dir");
+
+    // R57 (A3-M5 unreachable .json Storybook URL rejects, A3-L2 .HTM collection, A3-M4 validateShellStateSnapshot):
+    {
+      const { createServer } = await import("node:http");
+      const srv404 = createServer((_req, res) => {
+        res.writeHead(404);
+        res.end("Not found");
+      });
+      await new Promise((resOk) => srv404.listen(0, "127.0.0.1", resOk));
+      try {
+        const port = srv404.address().port;
+        await assert.rejects(
+          resolveStorybookUrls(`http://127.0.0.1:${port}/index.json`, 10),
+          /Failed to load Storybook index JSON/,
+          "R57 A3-M5: failed .json Storybook index fetch must reject"
+        );
+      } finally {
+        await new Promise((resClose) => srv404.close(resClose));
+      }
+      const r57HtmDir = join(scratch, "r57-htm");
+      mkdirSync(r57HtmDir, { recursive: true });
+      writeFileSync(join(r57HtmDir, "Home.HTM"), "<!doctype html><html><body>ok</body></html>");
+      assert.equal(collectHtmlFiles([r57HtmDir]).length, 1, "R57 A3-L2: collectHtmlFiles must include .htm/.HTM files");
+      const stFails = validateShellStateSnapshot("stress", {
+        canvasFound: true,
+        activeState: "default",
+        spills: [{ tag: "div", text: "wide", right: 420, canvasRight: 390 }],
+        crushed: [],
+        tableOverflows: [],
+      });
+      assert.equal(stFails.length, 2, "R57 A3-M4: validateShellStateSnapshot must catch mismatched data-uxs-state and canvas spills");
+    }
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
@@ -5205,7 +5339,7 @@ async function main() {
           passed: true,
         };
 
-        const isIndexHtml = !/^data:/i.test(target) && basename(target.split("?")[0]) === "index.html";
+        const isIndexHtml = !/^data:/i.test(target) && basename(target.split(/[?#]/)[0]).toLowerCase() === "index.html";
         if (!args.skipShellCheck && !isIndexHtml) {
           fileRes.shell = await auditShellContract(page);
           if (fileRes.shell.failures.length > 0) {
@@ -5610,7 +5744,7 @@ async function main() {
                 if (res.domChanged) cdpDomChangedOnClick = true;
               }
               if (!res.ok) await applyDomThemeFallback(m.theme);
-            } else if (args.live || isCdpAttached) {
+            } else {
               await applyDomThemeFallback(m.theme);
             }
           }

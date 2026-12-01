@@ -137,12 +137,13 @@ function isRegularFile(p) {
 function collectSkillTargets({ absTarget, scope, allAgents, home }) {
   const targets = [];
   const seenPaths = new Set();
-  const scopesToScan =
+  const scopesToScan = (
     scope === "user"
       ? ["user"]
       : allAgents && !scope
       ? ["project", "user"]
-      : [scope || "project"];
+      : [scope || "project"]
+  ).filter((sc) => sc !== "user" || Boolean(home));
 
   for (const sc of scopesToScan) {
     for (const entry of resolveTargets({ agent: "all", scope: sc, cwd: absTarget, home })) {
@@ -298,12 +299,13 @@ function collectWorkflowTargets(absTarget) {
 function collectMcpTargets({ absTarget, scope, allAgents, home }) {
   const items = [];
   const seenPaths = new Set();
-  const scopesToScan =
+  const scopesToScan = (
     scope === "user"
       ? ["user"]
       : allAgents && !scope
       ? ["project", "user"]
-      : [scope || "project"];
+      : [scope || "project"]
+  ).filter((sc) => sc !== "user" || Boolean(home));
 
   for (const sc of scopesToScan) {
     for (const entry of resolveMcpTargets({ agent: "all", scope: sc, cwd: absTarget, home })) {
@@ -482,7 +484,6 @@ function inspectLocalUpdateState(targetDir = ".", opts = {}) {
   if (!existsSync(absTarget) || !statSync(absTarget).isDirectory()) {
     throw new Error(`Target directory not found: ${absTarget}`);
   }
-  const home = resolve(opts.home || homedir());
   let scope = null;
   if (opts.scope !== undefined && opts.scope !== null) {
     const normScope = typeof opts.scope === "string" ? opts.scope.trim().toLowerCase() : opts.scope;
@@ -491,6 +492,12 @@ function inspectLocalUpdateState(targetDir = ".", opts = {}) {
     }
     scope = normScope;
   }
+  const rawHome = opts.home !== undefined ? opts.home : homedir();
+  const hasHome = typeof rawHome === "string" && rawHome.trim().length > 0;
+  if (scope === "user" && !hasHome) {
+    throw new Error("User home directory could not be resolved (HOME is empty).");
+  }
+  const home = hasHome ? resolve(rawHome) : null;
   const allAgents = Boolean(opts.allAgents);
   const skills = collectSkillTargets({ absTarget, scope, allAgents, home });
   const personas = inspectPersonas(absTarget);
@@ -1165,6 +1172,15 @@ async function runSelfTest() {
     assert.equal(r55Check.outdatedCount, 0, "R55 #15: apostrophe in unquoted scalar must not expose comment pin as outdated");
     await runUpdate(r55WfRepo, { offline: true, dryRun: false, home: fakeHome });
     assert.equal(readFileSync(r55WfPath, "utf8"), r55WfOrig, "R55 #15: comments after apostrophe or after quoted scalar must remain untouched");
+
+    // Round 57 (A1-M4 empty HOME must reject explicit --scope user and skip user targets in project/all-agents mode):
+    assert.throws(
+      () => inspectLocalUpdateState(r55WfRepo, { scope: "user", home: "" }),
+      /HOME is empty/,
+      "R57 A1-M4: explicit user scope with empty home must throw"
+    );
+    const r57NoHomeProj = await runUpdate(r55WfRepo, { offline: true, allAgents: true, check: true, home: "" });
+    assert.equal(r57NoHomeProj.skills.length, 0, "R57 A1-M4: empty home with allAgents must skip user-scope without scanning cwd as HOME");
 
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");
     return 0;
