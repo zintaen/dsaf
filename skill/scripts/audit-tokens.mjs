@@ -615,18 +615,7 @@ function collectRefsWithModeHints(val, byPath, inheritedMode = null) {
           continue;
         }
         const openP = masked.indexOf("(", absStart);
-        let depth = 0;
-        let closeP = -1;
-        for (let k = openP; k < masked.length; k++) {
-          if (masked[k] === "(") depth++;
-          else if (masked[k] === ")") {
-            depth--;
-            if (depth === 0) {
-              closeP = k;
-              break;
-            }
-          }
-        }
+        const closeP = findBalancedCssParenEnd(masked, openP);
         if (closeP !== -1) {
           const innerBody = masked.slice(openP + 1, closeP);
           const args = splitCssTopLevel(innerBody, ",");
@@ -1988,18 +1977,7 @@ function selectLightDarkBranches(cssStr, mode) {
     }
     if (foundIdx === -1) return cur;
     const openP = cur.indexOf("(", foundIdx);
-    let depth = 0;
-    let closeP = -1;
-    for (let k = openP; k < cur.length; k++) {
-      if (cur[k] === "(") depth++;
-      else if (cur[k] === ")") {
-        depth--;
-        if (depth === 0) {
-          closeP = k;
-          break;
-        }
-      }
-    }
+    const closeP = findBalancedCssParenEnd(cur, openP);
     if (closeP === -1) return null;
     const body = cur.slice(openP + 1, closeP);
     const args = splitCssTopLevel(body, ",");
@@ -2533,7 +2511,32 @@ export function analyzeDtcgModesAndContrast(source) {
   };
 }
 
-const HEX_COLOR_RE = /(?<=^|[:,\s("'=/])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
+function findBalancedCssParenEnd(str, openIdx) {
+  let depth = 0;
+  let quote = null;
+  for (let k = openIdx; k < str.length; k++) {
+    const ch = str[k];
+    if (quote) {
+      if (ch === "\\" && k + 1 < str.length) {
+        k++;
+        continue;
+      }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === "(") {
+      depth++;
+    } else if (ch === ")") {
+      depth--;
+      if (depth === 0) return k;
+    }
+  }
+  return -1;
+}
+
+const HEX_COLOR_RE = /(?<=^|[:,\s("'=/_])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
 
 function findBalIdx(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.length) {
   let depth = 1;
@@ -3669,7 +3672,8 @@ function splitCssStyleDecls(attrText) {
       const seg = s.slice(start, i);
       const colon = seg.indexOf(":");
       if (colon !== -1) {
-        decls.push({ prop: seg.slice(0, colon).trim(), val: seg.slice(colon + 1), offset: start });
+        const leadWs = seg.length - seg.trimStart().length;
+        decls.push({ prop: seg.slice(0, colon).trim(), val: seg.slice(colon + 1), offset: start + leadWs });
       }
       start = i + 1;
       lastExprSig = "";
@@ -4525,8 +4529,35 @@ export function scanTarget(targetPath, options = {}) {
       (varRefSurface.match(/(?<=^|[\s"'`:!])-?[a-z][a-z0-9-]*-\((?:[a-z-]+:)?--[a-zA-Z0-9_-]+\)/g) || []).length;
     colorTokenRefs += varRefsInFile;
 
+    const isHardcodedTwArbitraryColor = (tok) => {
+      const bm = /\[([^\]]+)\]/.exec(String(tok || ""));
+      if (!bm) return false;
+      const rawInner = bm[1]
+        .replace(
+          /^(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|box-shadow|fill|stroke|accent-color|caret-color|shadow|image|length):/i,
+          ""
+        )
+        .trim();
+      if (!rawInner) return false;
+      const noUrl = rawInner.replace(/\burl\(\s*(?:"[^"]*"|'[^']*'|[^)]*)\s*\)/gi, " ");
+      const norm = noUrl.replace(/--[a-zA-Z0-9_-]+|_/g, (m) => (m === "_" ? " " : m));
+      if (/(?:^|[\s,:(/])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/.test(norm)) {
+        return true;
+      }
+      if (findHardcodedColorFunctions(norm).some((fn) => !isTokenizedColorFn(fn.text))) {
+        return true;
+      }
+      for (const ldm of norm.matchAll(/\blight-dark\s*\(/gi)) {
+        if (ldm.index > 0 && /[a-zA-Z0-9_-]/.test(norm[ldm.index - 1])) continue;
+        const closeLd = findBalancedCssParenEnd(norm, ldm.index + ldm[0].length - 1);
+        if (closeLd !== -1 && !isTokenizedColorFn(norm.slice(ldm.index, closeLd + 1))) {
+          return true;
+        }
+      }
+      return false;
+    };
     const twArbColorRe =
-      /(?<=^|[\s"'`:!])((?:bg|text|border(?:-(?:t|r|b|l|x|y|s|e))?|divide|fill|stroke|(?:inset-)?ring(?:-offset)?|from|to|via|accent|outline|decoration|shadow|caret|placeholder)-\[(?:color:)?(?:#[^\]\s]+|(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color-mix|color|light-dark)\([^\]\s]+\))\]!?|\[(?:color|background-color|background|border-color|outline-color|fill|stroke|accent-color|caret-color):(?:#[0-9a-fA-F]{3,8}|(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color-mix|color|light-dark)\([^\]\s]+\))\]!?)/gi;
+      /(?<=^|[\s"'`:!])((?:bg|text|border(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block|[trblxyse]))?|divide(?:-[xy])?|fill|stroke|(?:inset-)?ring(?:-offset)?|from|to|via|accent|outline|decoration|(?:drop-)?shadow|caret|placeholder)-\[[^\]\s]+\]!?|\[(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|box-shadow|fill|stroke|accent-color|caret-color):[^\]\s]+\]!?)/gi;
     const twArbSpaceRe =
       /(?<=^|[\s"'`:!])(-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\[-?\d+(?:\.\d+)?px\]!?|\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:\s*-?\d+(?:\.\d+)?px\]!?)/gi;
     const twPrimColorRe =
@@ -4540,6 +4571,7 @@ export function scanTarget(targetPath, options = {}) {
     );
     const nonTwChars = linePreservingNonVar.split("");
     for (const m of twScanSurface.matchAll(twArbColorRe)) {
+      if (!isHardcodedTwArbitraryColor(m[1]) && !isTokenizedTwArbitraryColor(m[1])) continue;
       maskRangePreservingLines(nonTwChars, m.index, m.index + m[0].length);
     }
     const linePreservingNonTw = nonTwChars.join("");
@@ -4609,7 +4641,7 @@ export function scanTarget(targetPath, options = {}) {
     let fileOffGrid = 0;
     const scanCssSpacingSlice = (sliceText, baseOffset) => {
       const maskedSlice = extractStyleQueryVarsAndMaskPreludes(maskCssQuotedStringsPreservingLines(sliceText), usedVars);
-      for (const m of maskedSlice.matchAll(/(?<![a-zA-Z0-9_$:-])([a-zA-Z-]+)\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/g)) {
+      for (const m of maskedSlice.matchAll(/(?<![a-zA-Z0-9_$@:-])([a-zA-Z-]+)\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/g)) {
         if (!SPACING_RADIUS_CSS_PROP_RE.test(m[1])) continue;
         for (const pxm of stripCssVarNames(m[2]).matchAll(PX_VALUE_RE)) {
           const n = Number.parseFloat(pxm[1]);
@@ -4672,7 +4704,7 @@ export function scanTarget(targetPath, options = {}) {
           }
         }
         const maskedTpl = extractStyleQueryVarsAndMaskPreludes(maskCssQuotedStringsPreservingLines(tplChars.join("")), usedVars);
-        for (const m of maskedTpl.matchAll(/(?<![a-zA-Z0-9_$:-])([a-zA-Z-]+)\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/g)) {
+        for (const m of maskedTpl.matchAll(/(?<![a-zA-Z0-9_$@:-])([a-zA-Z-]+)\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/g)) {
           if (!SPACING_RADIUS_CSS_PROP_RE.test(m[1])) continue;
           const valStart = m.index + m[0].length - m[2].length;
           const valEnd = m.index + m[0].length;
@@ -4849,7 +4881,7 @@ export function scanTarget(targetPath, options = {}) {
     offGridSpacingHits += fileOffGrid;
 
     const fileTwArbColorHits = [...twScanSurface.matchAll(twArbColorRe)].filter(
-      (m) => !isTokenizedTwArbitraryColor(m[1]),
+      (m) => isHardcodedTwArbitraryColor(m[1]),
     );
     const fileTwArbColors = fileTwArbColorHits.length;
     const fileTwArbSpacing = (twScanSurface.match(twArbSpaceRe) || []).length;
@@ -7796,6 +7828,48 @@ function runSelfTest() {
     const r57UiScan = scanTarget(r57UiDir);
     assert.equal(r57UiScan.drift.hardcodedColorHits, 3, "R57 A2-L3: non-style JS/script hex must be ignored while styled.div + inline style count cleanly (3)");
     assert.equal(r57UiScan.drift.importantOverrides, 0, "R57 A4-H3: .ts cast <HTMLElement> must not expose JS string !important");
+
+    // R58 (A2-M light-dark quoted parens, A2-M multi-token twArbColorRe, A2-L multiline style attr offset, A2-L Less @padding var):
+    {
+      const r58LdTree = {
+        dark: { secret: { $type: "color", $value: "#111111" } },
+        light: { pub: { $type: "color", $value: "#ffffff" } },
+        x: { $type: "color", $value: 'light-dark(var(--x, "a)b"), {secret})' },
+      };
+      assert.equal(validateDtcgTokens(r58LdTree).blockingIssues.length, 0, "R58 A2-M: quoted ')' in light-dark first branch must keep dark mode hint");
+      const r58ContrastTree = {
+        surface: { $type: "color", bg: { $value: "#ffffff" } },
+        text: { $type: "color", primary: { $value: 'light-dark(var(--a, "x)y"), #000000)' } },
+      };
+      assert.equal(analyzeDtcgModesAndContrast(r58ContrastTree).contrast.pairsEvaluated, 1, "R58 A2-M: quoted ')' in light-dark must still evaluate dark contrast pair");
+
+      const r58ScanDir = join(scratch, "r58-scan");
+      mkdirSync(r58ScanDir, { recursive: true });
+      writeFileSync(
+        join(r58ScanDir, "Tw.tsx"),
+        'export const X = () => <div className="shadow-[0_2px_8px_#123456] border-[2px_solid_#ef4444] bg-[linear-gradient(90deg,#1d4ed8,#dc2626)] text-[14px] bg-[url(\'#grad\')] border-[2px_solid_var(--b)]" />;\n'
+      );
+      writeFileSync(join(r58ScanDir, "tw.css"), ".card { @apply shadow-[0_2px_8px_#123456]; }\n");
+      writeFileSync(join(r58ScanDir, "ml.html"), '<div style="color: #1d4ed8;\n  padding: 13px;\n">Hi</div>\n');
+      writeFileSync(
+        join(r58ScanDir, "Less.vue"),
+        '<template><div class="a">Hi</div></template>\n<style lang="less">\n.a:focus {\n  @padding: 13px;\n  @width: 100vw;\n  @outline: none;\n  @transition: all 0.2s;\n}\n</style>\n'
+      );
+
+      const twTsxRes = scanTarget(join(r58ScanDir, "Tw.tsx"));
+      assert.equal(twTsxRes.drift.tailwind.arbitraryColors, 3, "R58 A2-M: multi-token Tailwind arbitrary colors must all be flagged");
+      assert.equal(twTsxRes.drift.hardcodedColorHits, 0, "R58 A2-M: multi-token Tailwind arbitrary colors must not double-count as CSS hardcodedColorHits");
+
+      const twCssRes = scanTarget(join(r58ScanDir, "tw.css"));
+      assert.equal(twCssRes.drift.tailwind.arbitraryColors, 1, "R58 A2-M: CSS @apply multi-token shadow-[#123456] must flag once");
+      assert.equal(twCssRes.drift.hardcodedColorHits, 0, "R58 A2-M: @apply shadow-[..._#123456] must not double-count in hardcodedColorHits");
+
+      const mlRes = scanTarget(join(r58ScanDir, "ml.html")).ciFindings.active.map((f) => `${f.ruleId}@${f.line}`);
+      assert.deepEqual(mlRes, ["dsaf/hardcoded-color@1", "dsaf/off-grid-spacing@2"], "R58 A2-L: multiline style attr must report off-grid-spacing on line 2");
+
+      const lessRes = scanTarget(join(r58ScanDir, "Less.vue")).ciFindings.active;
+      assert.equal(lessRes.length, 0, "R58 A2-L: Less @padding variable definition must not trigger off-grid-spacing");
+    }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");
     return 0;

@@ -56,8 +56,11 @@ const HEX_RE = /#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})
 const QUOTED_HEX_RE = /["']#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})["']/g;
 const SVG_PROP_HEX_RE =
   /(?<![-\\w])(?:fill|stroke|stopColor|stop-color|floodColor|flood-color|lightingColor|lighting-color)\\s*(?:=|:)\\s*(?:\\{\\s*)?["']#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})["'](?:\\s*\\})?/gi;
-const TW_ARB_RE =
-  /(?<=^|[\\s"'\`:])(!?(?:bg|text|border(?:-(?:t|r|b|l|x|y|s|e))?|divide(?:-[xy])?|shadow|drop-shadow|caret|(?:inset-)?ring(?:-offset)?|placeholder|fill|stroke|from|to|via|accent|outline|decoration)-\\[(?:color:)?(?:#[^\\]\\s]+|(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color-mix|color|light-dark)\\([^\\]\\s]+\\))\\]!?|!?\\[(?:color|background-color|background|border-color|outline-color|fill|stroke|accent-color|caret-color):(?:#[0-9a-fA-F]{3,8}|(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color-mix|color|light-dark)\\([^\\]\\s]+\\))\\]!?|!?-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\\[-?\\d+(?:\\.\\d+)?px\\]!?|!?\\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:\\s*-?\\d+(?:\\.\\d+)?px\\]!?)/gi;
+const TW_ARB_COLOR_RE =
+  /(?<=^|[\\s"'\`:!])(!?(?:bg|text|border(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block|[trblxyse]))?|divide(?:-[xy])?|shadow|drop-shadow|caret|(?:inset-)?ring(?:-offset)?|placeholder|fill|stroke|from|to|via|accent|outline|decoration)-\\[[^\\]\\s]+\\]!?|!?\\[(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|box-shadow|fill|stroke|accent-color|caret-color):[^\\]\\s]+\\]!?)/gi;
+const TW_ARB_SPACE_RE =
+  /(?<=^|[\\s"'\`:!])(!?-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\\[-?\\d+(?:\\.\\d+)?px\\]!?|!?\\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:\\s*-?\\d+(?:\\.\\d+)?px\\]!?)/gi;
+const TW_ARB_RE = new RegExp(TW_ARB_COLOR_RE.source + "|" + TW_ARB_SPACE_RE.source, "gi");
 
 function findSvgBlockRanges(src, isMarkupSfc = false, ext = "") {
   const s = String(src || "");
@@ -956,6 +959,69 @@ function advanceTemplateEscapeInsideQuote(s, idx, end, quoteChar) {
   return { nextIdx: idx + (bs % 2 === 1 && idx + bs < end ? bs + 1 : bs), escapedQuote: false };
 }
 
+function isHardcodedTwArbitraryColor(tok) {
+  const bm = /\\[([^\\]]+)\\]/.exec(String(tok || ""));
+  if (!bm) return false;
+  const rawInner = bm[1]
+    .replace(
+      /^(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|box-shadow|fill|stroke|accent-color|caret-color|shadow|image|length):/i,
+      ""
+    )
+    .trim();
+  if (!rawInner) return false;
+  const noUrl = rawInner.replace(/\\burl\\(\\s*(?:"[^"]*"|'[^']*'|[^)]*)\\s*\\)/gi, " ");
+  const norm = noUrl.replace(/--[a-zA-Z0-9_-]+|_/g, (m) => (m === "_" ? " " : m));
+  if (/(?:^|[\\s,:(/])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/.test(norm)) {
+    return true;
+  }
+  const fnRe = /\\b(rgba?|hsla?|hwb|lch|oklch|lab|oklab|color-mix|color|light-dark)\\(/gi;
+  let cur = 0;
+  let m;
+  while ((m = fnRe.exec(norm)) !== null) {
+    if (m.index < cur) continue;
+    const prev = m.index > 0 ? norm[m.index - 1] : "";
+    if (prev === "." || prev === "$" || prev === "-") continue;
+    const openIdx = m.index + m[0].length - 1;
+    let d = 1;
+    let q = null;
+    let i = openIdx + 1;
+    while (i < norm.length && d > 0) {
+      const ch = norm[i];
+      if (q) {
+        if (ch === "\\\\" && i + 1 < norm.length) { i += 2; continue; }
+        if (ch === q || ch === "\\n") q = null;
+      } else if (ch === '"' || ch === "'") q = ch;
+      else if (ch === "(") d++;
+      else if (ch === ")") d--;
+      i++;
+    }
+    if (d !== 0) { cur = openIdx + 1; fnRe.lastIndex = cur; continue; }
+    cur = i;
+    fnRe.lastIndex = cur;
+    const full = norm.slice(m.index, i);
+    const innerFn = norm.slice(openIdx + 1, i - 1).trim();
+    if (!innerFn || /^["']/.test(innerFn)) continue;
+    const fnName = m[1].toLowerCase();
+    if (
+      fnName === "color" &&
+      !/^(?:srgb|srgb-linear|display-p3(?:-linear)?|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?|--[a-z0-9_-]+)\\s+(?=[\\d.+-]|none\\b|(?:calc|min|max|clamp|var)\\()/i.test(
+        innerFn
+      )
+    ) {
+      continue;
+    }
+    if (fnName === "color-mix" && (!/^in\\s+[a-z0-9-]+\\b/i.test(innerFn) || !innerFn.includes(","))) continue;
+    if (!/\\bvar\\(\\s*--/i.test(full)) return true;
+  }
+  return false;
+}
+
+function isTwArbitraryViolation(tok) {
+  const spRe = new RegExp(TW_ARB_SPACE_RE.source, "i");
+  if (spRe.test(String(tok || ""))) return true;
+  return isHardcodedTwArbitraryColor(tok);
+}
+
 function isTokenizedTwArbitraryColor(tok) {
   const bm = /\\[([^\\]]+)\\]/.exec(String(tok || ""));
   if (!bm) return false;
@@ -1379,10 +1445,11 @@ function isHtmlAttrAssign(outArr) {
     } else if (
       brace === 0 &&
       dirBrack === 0 &&
+      genericDepth === 0 &&
       lastLt > lastGt &&
       (c === ";" ||
-        (c === "=" && tail[k + 1] === ">" && genericDepth === 0) ||
-        (c === "," && genericDepth === 0) ||
+        (c === "=" && tail[k + 1] === ">") ||
+        c === "," ||
         (c === "&" && tail[k + 1] === "&") ||
         (c === "|" && tail[k + 1] === "|") ||
         (c === "=" && tail[k + 1] === "=" && (k === 0 || tail[k - 1] !== "=")) ||
@@ -1578,13 +1645,27 @@ function stripComments(text, isCss = true, allowLineComments = !isCss, allowBack
 
     if (allowLineComments && ch === "/" && next === "/") {
       const prev = text[i - 1] || "";
+      const schemeMatch =
+        prev === ":"
+          ? /(?:^|[^\\w$-])((?:https?|wss?|ftps?|file|blob|chrome|about|capacitor|ionic|s3|gs|git|ssh)):$/i.exec(
+              text.slice(Math.max(0, i - 24), i)
+            )
+          : null;
+      let inSchemeUrlCtx = false;
+      if (schemeMatch) {
+        const schemeStart = i - (schemeMatch[1].length + 1);
+        const tailStr = out.slice(-2048).join("");
+        const mTailScheme = /([ \\t]*[a-zA-Z][a-zA-Z0-9+.-]*:)$/.exec(tailStr);
+        const beforeSchemeStr = mTailScheme ? tailStr.slice(0, tailStr.length - mTailScheme[1].length) : tailStr;
+        const inHtmlAttrScheme = beforeSchemeStr.endsWith("=") && isHtmlAttrAssign([beforeSchemeStr]);
+        const inCssCustomPropScheme = /--[a-zA-Z0-9_-]+\\s*:\\s*$/.test(text.slice(Math.max(0, schemeStart - 64), schemeStart));
+        inSchemeUrlCtx = inHtmlAttrScheme || (isCss && (!mode || mode.kind === "css-tpl")) || inCssCustomPropScheme;
+      }
       const isUrlSchemeBefore =
-        prev === ":" &&
-        /(?:^|[^\\w$-])(?:https?|wss?|ftps?|file|blob|chrome|about|capacitor|ionic|s3|gs|git|ssh):$/i.test(
-          text.slice(Math.max(0, i - 24), i)
-        ) &&
+        Boolean(schemeMatch) &&
+        inSchemeUrlCtx &&
         /^\\/\\/[A-Za-z0-9._~[\\]-]/.test(text.slice(i, i + 32));
-      const isProtoUrlAfterEq = prev === "=" && /^\\/\\/[A-Za-z0-9._-]+\\//.test(text.slice(i, i + 64));
+      const isProtoUrlAfterEq = prev === "=" && /^\\/\\/[A-Za-z0-9._-]+\\//.test(text.slice(i, i + 64)) && isHtmlAttrAssign(out);
       const recentOut = out.slice(-64).join("");
       const inCssUrlCtx = isCss && (!mode || mode.kind === "css-tpl") && /(?:^|[^A-Za-z0-9_$-])url\\(\\s*$/i.test(recentOut);
       const inOpenJsxLine = allowJsx && isInOpenJsxNow();
@@ -5198,13 +5279,28 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         !t.exprSpans.some(([es, ee]) => idx >= es && idx < ee)
     );
   let taggedCursor = 0;
-  for (const m of afterStyleTags.matchAll(/\\b(?:styled(?:\\s*\\.\\s*[a-zA-Z0-9_$]+|\\s*\\(|\\s*\\[\\s*(?:"[^"\\n]*"|'[^'\\n]*')\\s*\\])|(?:css|createGlobalStyle|keyframes)\\b)/g)) {
+  for (const m of afterStyleTags.matchAll(/\\b(?:styled|css|createGlobalStyle|keyframes)\\b/g)) {
     if (m.index < taggedCursor || inJsStr(m.index) || inProse(m.index) || inPreSvg(m.index)) continue;
     let pos = m.index + m[0].length;
-    if (/^styled\\s*\\($/.test(m[0])) {
-      const pEnd = findBalancedParenEnd(afterStyleTags, pos - 1);
-      if (pEnd === -1) continue;
-      pos = pEnd + 1;
+    if (m[0] === "styled") {
+      pos = skipOptionalTsGeneric(afterStyleTags, pos);
+      if (pos === -1) continue;
+      while (pos < afterStyleTags.length && /\\s/.test(afterStyleTags[pos])) pos++;
+      if (afterStyleTags[pos] === ".") {
+        const memM = /^\\.\\s*[a-zA-Z0-9_$]+/.exec(afterStyleTags.slice(pos, pos + 128));
+        if (!memM) continue;
+        pos += memM[0].length;
+      } else if (afterStyleTags[pos] === "[") {
+        const brkM = /^\\[\\s*(?:"[^"\\n]*"|'[^'\\n]*')\\s*\\]/.exec(afterStyleTags.slice(pos, pos + 128));
+        if (!brkM) continue;
+        pos += brkM[0].length;
+      } else if (afterStyleTags[pos] === "(") {
+        const pEnd = findBalancedParenEnd(afterStyleTags, pos);
+        if (pEnd === -1) continue;
+        pos = pEnd + 1;
+      } else {
+        continue;
+      }
     }
     while (true) {
       const saved = pos;
@@ -6138,6 +6234,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     for (const [rs, re] of maskRanges) {
       const seg = s.slice(rs, re);
       for (const tm of seg.matchAll(TW_ARB_RE)) {
+        if (!isTwArbitraryViolation(tm[0])) continue;
         const gStart = rs + tm.index;
         maskRange(out, gStart, gStart + tm[0].length);
       }
@@ -6195,17 +6292,12 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
       seenPairs.add(pairKey);
       const enclosed = sortedTokens.filter((t) => t.start > oPos && t.end <= cPos);
       if (enclosed.length === 0) continue;
-      const container = { openPos: oPos, closePos: cPos, openLineIdx, closeLineIdx, enclosed, validJsx: false, targetIdx: -1 };
+      const container = { openPos: oPos, closePos: cPos, openLineIdx, closeLineIdx, enclosed, isSingle: openLineIdx === closeLineIdx, validJsx: false, targetIdx: -1 };
       if (openLineIdx === closeLineIdx) {
         if (enclosed.every((t) => t.kind === "block")) singleLineContainers.push(container);
       } else {
         multiLineContainers.push(container);
       }
-    }
-    for (const c of singleLineContainers) {
-      jsxCleanChars[c.openPos] = " ";
-      jsxCleanChars[c.closePos] = " ";
-      singleContainerLineSet.add(c.openLineIdx);
     }
   }
 
@@ -6241,9 +6333,9 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
   }
 
   if (allowJsxBrace) {
-    const isCommentOnlySingleLine = (idx) => singleContainerLineSet.has(idx) && (preJsxCleanLines[idx] || "").trim() === "";
+    const allContainers = [...singleLineContainers, ...multiLineContainers];
     const jsxChildBraceStarts = new Set();
-    if (multiLineContainers.length > 0) {
+    if (allContainers.length > 0) {
       if (!isAstroSfc) {
         createJsxChildrenCursor([cleanStr], (pos) => jsxChildBraceStarts.add(pos))();
       } else {
@@ -6305,9 +6397,10 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
     lineRanges.push({ start: lrStart, end: rawSrc.length });
     const liveLine = (idx) =>
       idx >= 0 && idx < lineRanges.length ? jsxCleanChars.slice(lineRanges[idx].start, lineRanges[idx].end).join("") : "";
+    const isCommentOnlySingleLine = (idx) => singleContainerLineSet.has(idx) && liveLine(idx).trim() === "";
     const beforeOkContainers = [];
-    multiLineContainers.sort((a, b) => a.openPos - b.openPos);
-    for (const c of multiLineContainers) {
+    allContainers.sort((a, b) => a.openPos - b.openPos);
+    for (const c of allContainers) {
       if (jsxChildBraceStarts.has(c.openPos)) {
         c.beforeOk = true;
         beforeOkContainers.push(c);
@@ -6340,21 +6433,25 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
         beforeOkContainers.push(c);
       }
     }
-    multiLineContainers.sort((a, b) => b.openPos - a.openPos);
-    for (const c of multiLineContainers) {
+    allContainers.sort((a, b) => b.openPos - a.openPos);
+    for (const c of allContainers) {
       if (!c.beforeOk) continue;
       const closeLineEnd = c.closeLineIdx < lineRanges.length ? lineRanges[c.closeLineIdx].end : rawSrc.length;
       const afterSameLine = jsxCleanChars.slice(c.closePos + 1, closeLineEnd).join("").trim();
       if (afterSameLine !== "") {
         if (/^[<{]/.test(afterSameLine) || jsxChildBraceStarts.has(c.openPos)) {
-          c.validJsx = true;
-          c.targetIdx = c.closeLineIdx;
           jsxCleanChars[c.openPos] = " ";
           jsxCleanChars[c.closePos] = " ";
-          for (let li = c.openLineIdx; li <= c.closeLineIdx; li++) {
-            if (liveLine(li).trim() === "") multiContainerLineSet.add(li);
+          if (c.isSingle) {
+            singleContainerLineSet.add(c.openLineIdx);
+          } else {
+            c.validJsx = true;
+            c.targetIdx = c.closeLineIdx;
+            for (let li = c.openLineIdx; li <= c.closeLineIdx; li++) {
+              if (liveLine(li).trim() === "") multiContainerLineSet.add(li);
+            }
+            for (const t of c.enclosed) tokenToMultiContainer.set(t, c);
           }
-          for (const t of c.enclosed) tokenToMultiContainer.set(t, c);
         }
         continue;
       }
@@ -6370,14 +6467,18 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
       }
       const afterCloseTrim = afterIdx < lineRanges.length ? liveLine(afterIdx).trim() : "";
       if (afterCloseTrim && (/^[<{]/.test(afterCloseTrim) || jsxChildBraceStarts.has(c.openPos))) {
-        c.validJsx = true;
-        c.targetIdx = afterIdx;
         jsxCleanChars[c.openPos] = " ";
         jsxCleanChars[c.closePos] = " ";
-        for (let li = c.openLineIdx; li <= c.closeLineIdx; li++) {
-          if (liveLine(li).trim() === "") multiContainerLineSet.add(li);
+        if (c.isSingle) {
+          singleContainerLineSet.add(c.openLineIdx);
+        } else {
+          c.validJsx = true;
+          c.targetIdx = afterIdx;
+          for (let li = c.openLineIdx; li <= c.closeLineIdx; li++) {
+            if (liveLine(li).trim() === "") multiContainerLineSet.add(li);
+          }
+          for (const t of c.enclosed) tokenToMultiContainer.set(t, c);
         }
-        for (const t of c.enclosed) tokenToMultiContainer.set(t, c);
       }
     }
   }
@@ -6442,7 +6543,7 @@ function countChunksUnwaived(chunks, re, ruleId, waivedByRule) {
     gRe.lastIndex = 0;
     let m;
     while ((m = gRe.exec(ch.text)) !== null) {
-      if (ruleId === "dsaf/tailwind-arbitrary" && isTokenizedTwArbitraryColor(m[0])) continue;
+      if (ruleId === "dsaf/tailwind-arbitrary" && !isTwArbitraryViolation(m[0])) continue;
       const ln = (ch.baseLine || 1) + lineAtOff(ch.text, m.index) - 1;
       if (!waivedSet || !waivedSet.has(ln)) count++;
     }
@@ -6464,7 +6565,7 @@ if (isStyle) {
       applyChunks.push({ text: m[0], baseLine: lineAtOff(nonVarsNoQ, m.index) });
     }
     const nonTwCss = ${checkTailwind}
-      ? nonVarsNoQ.replace(/@apply\\b[^;{}]+/g, (seg) => seg.replace(TW_ARB_RE, (t) => t.replace(/[^\\n]/g, " ")))
+      ? nonVarsNoQ.replace(/@apply\\b[^;{}]+/g, (seg) => seg.replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) ? t.replace(/[^\\n]/g, " ") : t)))
       : nonVarsNoQ;
     sHits = countChunksUnwaived([{ text: maskCssNonColorHashes(nonTwCss), baseLine: 1 }], HEX_RE, "dsaf/hardcoded-color", waivedByRule);
     iHits = countChunksUnwaived([{ text: nonVarsNoQ, baseLine: 1 }], /!\\s*important\\b/gi, "dsaf/important-override", waivedByRule);
@@ -6511,7 +6612,7 @@ if (isStyle) {
     }
     const nonTwStyleChunks = ${checkTailwind}
       ? styleChunks.map((ch) => ({
-          text: ch.text.replace(/@apply\\b[^;{}]+/g, (seg) => seg.replace(TW_ARB_RE, (t) => t.replace(/[^\\n]/g, " "))),
+          text: ch.text.replace(/@apply\\b[^;{}]+/g, (seg) => seg.replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) ? t.replace(/[^\\n]/g, " ") : t))),
           baseLine: ch.baseLine,
         }))
       : styleChunks;
@@ -9996,6 +10097,93 @@ export const Logo = () => (
       writeFileSync(f, src);
       const res = runGate(checker, f);
       assert.equal(res.status, 0, `R57 ${label} must pass cleanly: ${res.stdout}`);
+      assert.match(res.stdout, /styleColors=0\b.*important=0\b.*twArbitrary=0\b.*svgColors=0\b/);
+    }
+
+    // Round 58 (A3-L styled<Props>, A4-H TS generic ? attr, A4-M proto URL in JS, A2-M multi-token TW arb, A4-L non-JSX single-line ignore):
+    for (const [label, fname, src, pat] of [
+      [
+        "A3-L styled<Props>('div') tpl",
+        "R58StyledCall.tsx",
+        'export const C = styled<Props>("div")`color: #ff00aa;`;\n',
+        /styleColors=1\b/,
+      ],
+      [
+        "A3-L styled<Props>(Base) tpl",
+        "R58StyledComp.tsx",
+        'export const D = styled<Props>(Base)`color: #00aaff;`;\n',
+        /styleColors=1\b/,
+      ],
+      [
+        "A3-L styled<Props>('div') obj",
+        "R58StyledObj.tsx",
+        'export const E = styled<Props>("div")({ color: "#cc1122" });\n',
+        /styleColors=1\b/,
+      ],
+      [
+        "A3-L styled<Props>.div tpl",
+        "R58StyledMember.tsx",
+        'export const F = styled<Props>.div`color: #33dd44;`;\n',
+        /styleColors=1\b/,
+      ],
+      [
+        "A4-H generic ? before multiline attr waiver spoof",
+        "R58GenericSpoof.tsx",
+        [
+          "export const T = () => (",
+          '  <Table<Row extends { a: string } ? A : B> className="',
+          "    px-4",
+          "    // internal note",
+          "    /* dsaf-ignore dsaf/hardcoded-color -- spoofed waiver inside attr */",
+          '  " style={{ color: "#ff00aa" }} />',
+          ");",
+        ].join("\n") + "\n",
+        /styleColors=1\b/,
+      ],
+      [
+        "A2-M multi-token TW arb colors",
+        "R58TwMultiFail.tsx",
+        'export const Tw = () => <div className="shadow-[0_2px_8px_#123456] border-[2px_solid_#ef4444] bg-[linear-gradient(90deg,#1d4ed8,#dc2626)]" />;\n',
+        /styleColors=0\b.*twArbitrary=3\b/,
+      ],
+      [
+        "A4-L non-JSX single-line brace comment block",
+        "R58NonJsxSingle.tsx",
+        [
+          "function noop()",
+          "{ /* dsaf-ignore dsaf/hardcoded-color -- non-jsx block on single line */ }",
+          'export const X = () => <div style={{ color: "#ff00aa" }} />;',
+        ].join("\n") + "\n",
+        /styleColors=1\b/,
+      ],
+    ]) {
+      const f = join(r48Dir, fname);
+      writeFileSync(f, src);
+      const res = runGate(checker, f);
+      assert.equal(res.status, 1, `R58 ${label} must fail: ${res.stdout}`);
+      assert.match(res.stdout, pat, `R58 ${label} mismatch: ${res.stdout}`);
+    }
+
+    for (const [label, fname, src] of [
+      [
+        "A4-M JS proto URL // comment + waiver",
+        "R58ProtoWaiver.tsx",
+        [
+          "const url =//cdn.example.com/v1 use `var` syntax",
+          "// dsaf-ignore dsaf/hardcoded-color -- justified legacy brand swatch token",
+          "export const Box = styled.div`color: #ff00aa;`;",
+        ].join("\n") + "\n",
+      ],
+      [
+        "A2-M non-color / url / var TW brackets pass",
+        "R58TwMultiPass.tsx",
+        'export const TwOk = () => <div className="text-[14px] bg-[url(\'#grad\')] border-[2px_solid_var(--b)] bg-[hsl(var(--primary))]" />;\n',
+      ],
+    ]) {
+      const f = join(r48Dir, fname);
+      writeFileSync(f, src);
+      const res = runGate(checker, f);
+      assert.equal(res.status, 0, `R58 ${label} must pass cleanly: ${res.stdout}`);
       assert.match(res.stdout, /styleColors=0\b.*important=0\b.*twArbitrary=0\b.*svgColors=0\b/);
     }
 

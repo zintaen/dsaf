@@ -880,14 +880,17 @@ function isHtmlAttrAssign(chars, quoteIdx) {
       if (dirBrack > 0) {
         lastSig = "<";
       } else {
-        const prevCh = k > 0 ? tail[k - 1] : "";
+        const immediatePrevCh = k > 0 ? tail[k - 1] : "";
+        let pIdx = k - 1;
+        while (pIdx >= 0 && (tail[pIdx] === " " || tail[pIdx] === "\t")) pIdx--;
+        const prevCh = pIdx >= 0 ? tail[pIdx] : "";
         const isJsKw =
           /[A-Za-z]/.test(prevCh) &&
-          /(?:^|[^\w$.])(?:return|case|throw|else|default|yield|await|void)$/.test(tail.slice(Math.max(0, k - 16), k));
+          /(?:^|[^\w$.])(?:return|case|throw|else|default|yield|await|void)$/.test(tail.slice(Math.max(0, pIdx - 15), pIdx + 1));
         const blockedByOperand = !isJsKw && /[A-Za-z0-9_$\]\])]/.test(prevCh);
         if (
           lastLt > lastGt &&
-          (genericDepth > 0 || (/[A-Za-z0-9_$.]/.test(prevCh) && !/\s/.test(tail.slice(lastLt + 1, k))))
+          (genericDepth > 0 || (/[A-Za-z0-9_$.]/.test(immediatePrevCh) && !/\s/.test(tail.slice(lastLt + 1, k))))
         ) {
           genericDepth++;
         } else if (!blockedByOperand && /[A-Za-z]/.test(tail[k + 1] || "")) {
@@ -907,10 +910,11 @@ function isHtmlAttrAssign(chars, quoteIdx) {
     } else if (
       brace === 0 &&
       dirBrack === 0 &&
+      genericDepth === 0 &&
       lastLt > lastGt &&
       (c === ";" ||
-        (c === "=" && tail[k + 1] === ">" && genericDepth === 0) ||
-        (c === "," && genericDepth === 0) ||
+        (c === "=" && tail[k + 1] === ">") ||
+        c === "," ||
         (c === "&" && tail[k + 1] === "&") ||
         (c === "|" && tail[k + 1] === "|") ||
         (c === "=" && tail[k + 1] === "=" && (k === 0 || tail[k - 1] !== "=")) ||
@@ -1858,14 +1862,24 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
     if (ch === "/" && next === "/") {
       const prev = i === 0 ? "\n" : s[i - 1];
       const beforeColon = s.slice(Math.max(0, i - 32), i);
-      const isSchemeUrl =
-        prev === ":" &&
-        /(?:^|[^a-zA-Z0-9_$-])(?:https?|ftp|sftp|ftps|file|ws|wss|mailto|data|blob|chrome(?:-extension)?|moz-extension|edge|safari|about|app|vscode|capacitor|tauri|ionic|s3|gs|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|ssh|git|npm|yarn|pnpm|docker|oci|ircs?|ldaps?):$/i.test(
-          beforeColon
-        ) &&
-        i + 2 < s.length &&
-        /[A-Za-z0-9/[._~-]/.test(s[i + 2]);
-      const isProtoUrlAfterEq = prev === "=" && /^\/\/[A-Za-z0-9._-]+\//.test(s.slice(i, i + 64));
+      const isStyleFile = /\.(?:css|scss|sass|less|styl|stylus)$/i.test(String(optObj.filePath || ""));
+      const schemeMatch =
+        prev === ":"
+          ? /(?:^|[^a-zA-Z0-9_$-])((?:https?|ftp|sftp|ftps|file|ws|wss|mailto|data|blob|chrome(?:-extension)?|moz-extension|edge|safari|about|app|vscode|capacitor|tauri|ionic|s3|gs|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|ssh|git|npm|yarn|pnpm|docker|oci|ircs?|ldaps?)):$/i.exec(
+              beforeColon
+            )
+          : null;
+      let inSchemeUrlCtx = false;
+      if (schemeMatch) {
+        const schemeStart = i - (schemeMatch[1].length + 1);
+        let eqIdx = schemeStart - 1;
+        while (eqIdx >= 0 && (chars[eqIdx] === " " || chars[eqIdx] === "\t")) eqIdx--;
+        const inHtmlAttrScheme = eqIdx >= 0 && chars[eqIdx] === "=" && isHtmlAttrAssign(chars, eqIdx + 1);
+        const inCssCustomPropScheme = /--[a-zA-Z0-9_-]+\s*:\s*$/.test(s.slice(Math.max(0, schemeStart - 64), schemeStart));
+        inSchemeUrlCtx = inHtmlAttrScheme || isStyleFile || inCssCustomPropScheme;
+      }
+      const isSchemeUrl = Boolean(schemeMatch) && inSchemeUrlCtx && i + 2 < s.length && /[A-Za-z0-9/[._~-]/.test(s[i + 2]);
+      const isProtoUrlAfterEq = prev === "=" && /^\/\/[A-Za-z0-9._-]+\//.test(s.slice(i, i + 64)) && isHtmlAttrAssign(chars, i);
       if (!isSchemeUrl && !isProtoUrlAfterEq) {
         if (isInOpenMarkupAt(i)) {
           lastSig = "/";
@@ -2175,13 +2189,28 @@ export function blankStyledTemplateCustomPropsPreservingLines(src) {
     while (cur < s.length && /\s/.test(s[cur])) cur++;
     return { cur, ok: true };
   };
-  for (const m of s.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled(?:\.[a-zA-Z0-9_$]+\b|\s*(?=\())|\bcss\b|\bcreateGlobalStyle\b|\bkeyframes\b)\s*/g)) {
+  for (const m of s.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled\b|\bcss\b|\bcreateGlobalStyle\b|\bkeyframes\b)\s*/g)) {
     let cur = m.index + m[0].length;
-    if (/^styled(?:\s|$)/.test(m[0]) && s[cur] === "(") {
-      const endP = findBalancedDelimEndSimple(s, cur, "(", ")");
-      if (endP === -1) continue;
-      cur = endP + 1;
-      while (cur < s.length && /\s/.test(s[cur])) cur++;
+    if (/^styled(?:\s|$)/.test(m[0])) {
+      const gPre = skipTsGen(cur);
+      if (!gPre.ok) continue;
+      cur = gPre.cur;
+      if (s[cur] === ".") {
+        const memM = /^\.\s*[a-zA-Z0-9_$]+\b\s*/.exec(s.slice(cur, cur + 128));
+        if (!memM) continue;
+        cur += memM[0].length;
+      } else if (s[cur] === "[") {
+        const brkM = /^\[\s*(?:"[^"\n]*"|'[^'\n]*')\s*\]\s*/.exec(s.slice(cur, cur + 128));
+        if (!brkM) continue;
+        cur += brkM[0].length;
+      } else if (s[cur] === "(") {
+        const endP = findBalancedDelimEndSimple(s, cur, "(", ")");
+        if (endP === -1) continue;
+        cur = endP + 1;
+        while (cur < s.length && /\s/.test(s[cur])) cur++;
+      } else {
+        continue;
+      }
     }
     while (cur < s.length) {
       const chainM = /^\s*\.(?:attrs|withConfig)\b\s*/.exec(s.slice(cur, cur + 64));
@@ -3806,14 +3835,29 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
     while (cur < sForCtx.length && /\s/.test(sForCtx[cur])) cur++;
     return { cur, ok: true };
   };
-  for (const m of sForCtx.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled(?:\.[a-zA-Z0-9_$]+\b|\s*(?=\())|\bcss\b|\bcreateGlobalStyle\b)\s*/g)) {
+  for (const m of sForCtx.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled\b|\bcss\b|\bcreateGlobalStyle\b)\s*/g)) {
     if (inSpans(m.index, ctx.proseSpans) || inSpans(m.index, ctx.jsStringSpans) || inAttrValueSpan(m.index)) continue;
     let cur = m.index + m[0].length;
-    if (/^styled(?:\s|$)/.test(m[0]) && sForCtx[cur] === "(") {
-      const endStyledArg = findBalancedDelimEndSimple(sForCtx, cur, "(", ")");
-      if (endStyledArg === -1) continue;
-      cur = endStyledArg + 1;
-      while (cur < sForCtx.length && /\s/.test(sForCtx[cur])) cur++;
+    if (/^styled(?:\s|$)/.test(m[0])) {
+      const gPre = skipTsGenericArgs(cur);
+      if (!gPre.ok) continue;
+      cur = gPre.cur;
+      if (sForCtx[cur] === ".") {
+        const memM = /^\.\s*[a-zA-Z0-9_$]+\b\s*/.exec(sForCtx.slice(cur, cur + 128));
+        if (!memM) continue;
+        cur += memM[0].length;
+      } else if (sForCtx[cur] === "[") {
+        const brkM = /^\[\s*(?:"[^"\n]*"|'[^'\n]*')\s*\]\s*/.exec(sForCtx.slice(cur, cur + 128));
+        if (!brkM) continue;
+        cur += brkM[0].length;
+      } else if (sForCtx[cur] === "(") {
+        const endStyledArg = findBalancedDelimEndSimple(sForCtx, cur, "(", ")");
+        if (endStyledArg === -1) continue;
+        cur = endStyledArg + 1;
+        while (cur < sForCtx.length && /\s/.test(sForCtx[cur])) cur++;
+      } else {
+        continue;
+      }
     }
     while (cur < sForCtx.length) {
       const chainM = /^\s*\.(?:attrs|withConfig)\b\s*/.exec(sForCtx.slice(cur, cur + 64));
@@ -4035,14 +4079,29 @@ export function findCssInJsTemplateRanges(src, markupCtx = null, scanOptions = {
     return { cur, ok: true };
   };
   const ranges = [];
-  for (const m of s.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled(?:\.[a-zA-Z0-9_$]+\b|\s*(?=\())|\bcss\b|\bcreateGlobalStyle\b|\bkeyframes\b)\s*/g)) {
+  for (const m of s.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled\b|\bcss\b|\bcreateGlobalStyle\b|\bkeyframes\b)\s*/g)) {
     if (inSpans(m.index, ctx.proseSpans) || inSpans(m.index, ctx.jsStringSpans) || inAttrVal(m.index)) continue;
     let cur = m.index + m[0].length;
-    if (/^styled(?:\s|$)/.test(m[0]) && s[cur] === "(") {
-      const endP = findBalancedDelimEndSimple(s, cur, "(", ")");
-      if (endP === -1) continue;
-      cur = endP + 1;
-      while (cur < s.length && /\s/.test(s[cur])) cur++;
+    if (/^styled(?:\s|$)/.test(m[0])) {
+      const gPre = skipTsGen(cur);
+      if (!gPre.ok) continue;
+      cur = gPre.cur;
+      if (s[cur] === ".") {
+        const memM = /^\.\s*[a-zA-Z0-9_$]+\b\s*/.exec(s.slice(cur, cur + 128));
+        if (!memM) continue;
+        cur += memM[0].length;
+      } else if (s[cur] === "[") {
+        const brkM = /^\[\s*(?:"[^"\n]*"|'[^'\n]*')\s*\]\s*/.exec(s.slice(cur, cur + 128));
+        if (!brkM) continue;
+        cur += brkM[0].length;
+      } else if (s[cur] === "(") {
+        const endP = findBalancedDelimEndSimple(s, cur, "(", ")");
+        if (endP === -1) continue;
+        cur = endP + 1;
+        while (cur < s.length && /\s/.test(s[cur])) cur++;
+      } else {
+        continue;
+      }
     }
     while (cur < s.length) {
       const chainM = /^\s*\.(?:attrs|withConfig)\b\s*/.exec(s.slice(cur, cur + 64));
@@ -5400,17 +5459,12 @@ export function parseInlineIgnores(raw, options = {}) {
       if (enclosed.length === 0) continue;
       const openLineIdx = offsetToLine(s, oPos) - 1;
       const closeLineIdx = offsetToLine(s, cPos) - 1;
-      const container = { openPos: oPos, closePos: cPos, openLineIdx, closeLineIdx, enclosed, validJsx: false, targetIdx: -1 };
+      const container = { openPos: oPos, closePos: cPos, openLineIdx, closeLineIdx, enclosed, isSingle: openLineIdx === closeLineIdx, validJsx: false, targetIdx: -1 };
       if (openLineIdx === closeLineIdx) {
         if (enclosed.every((t) => t.kind === "block")) singleLineContainers.push(container);
       } else {
         multiLineContainers.push(container);
       }
-    }
-    for (const c of singleLineContainers) {
-      jsxCleanChars[c.openPos] = " ";
-      jsxCleanChars[c.closePos] = " ";
-      singleContainerLineSet.add(c.openLineIdx);
     }
   }
 
@@ -5445,10 +5499,10 @@ export function parseInlineIgnores(raw, options = {}) {
   }
 
   if (allowJsxBraces) {
-    const isCommentOnlySingleLine = (idx) => singleContainerLineSet.has(idx) && (preJsxCleanLines[idx] || "").trim() === "";
+    const allContainers = [...singleLineContainers, ...multiLineContainers];
     const jsxChildBraceStarts =
       options?.markupCtx?.jsxChildBraceStarts ||
-      (multiLineContainers.length > 0
+      (allContainers.length > 0
         ? scanMarkupContexts(cleaned, { isMarkupSfc: /\.(?:astro|svelte)$/i.test(filePathStr), braceExprs: true, filePath: filePathStr }).jsxChildBraceStarts
         : new Set());
     const lineRanges = [];
@@ -5463,9 +5517,10 @@ export function parseInlineIgnores(raw, options = {}) {
     lineRanges.push({ start: lrStart, end: s.length });
     const liveLine = (idx) =>
       idx >= 0 && idx < lineRanges.length ? jsxCleanChars.slice(lineRanges[idx].start, lineRanges[idx].end).join("") : "";
+    const isCommentOnlySingleLine = (idx) => singleContainerLineSet.has(idx) && liveLine(idx).trim() === "";
     const beforeOkContainers = [];
-    multiLineContainers.sort((a, b) => a.openPos - b.openPos);
-    for (const c of multiLineContainers) {
+    allContainers.sort((a, b) => a.openPos - b.openPos);
+    for (const c of allContainers) {
       if (jsxChildBraceStarts.has(c.openPos)) {
         c.beforeOk = true;
         beforeOkContainers.push(c);
@@ -5498,21 +5553,25 @@ export function parseInlineIgnores(raw, options = {}) {
         beforeOkContainers.push(c);
       }
     }
-    multiLineContainers.sort((a, b) => b.openPos - a.openPos);
-    for (const c of multiLineContainers) {
+    allContainers.sort((a, b) => b.openPos - a.openPos);
+    for (const c of allContainers) {
       if (!c.beforeOk) continue;
       const closeLineEnd = c.closeLineIdx < lineRanges.length ? lineRanges[c.closeLineIdx].end : s.length;
       const afterSameLine = jsxCleanChars.slice(c.closePos + 1, closeLineEnd).join("").trim();
       if (afterSameLine !== "") {
         if (/^[<{]/.test(afterSameLine) || jsxChildBraceStarts.has(c.openPos)) {
-          c.validJsx = true;
-          c.targetIdx = c.closeLineIdx;
           jsxCleanChars[c.openPos] = " ";
           jsxCleanChars[c.closePos] = " ";
-          for (let li = c.openLineIdx; li <= c.closeLineIdx; li++) {
-            if (liveLine(li).trim() === "") multiContainerLineSet.add(li);
+          if (c.isSingle) {
+            singleContainerLineSet.add(c.openLineIdx);
+          } else {
+            c.validJsx = true;
+            c.targetIdx = c.closeLineIdx;
+            for (let li = c.openLineIdx; li <= c.closeLineIdx; li++) {
+              if (liveLine(li).trim() === "") multiContainerLineSet.add(li);
+            }
+            for (const t of c.enclosed) tokenToMultiContainer.set(t, c);
           }
-          for (const t of c.enclosed) tokenToMultiContainer.set(t, c);
         }
         continue;
       }
@@ -5528,14 +5587,18 @@ export function parseInlineIgnores(raw, options = {}) {
       }
       const afterCloseTrim = afterCloseIdx < lineRanges.length ? liveLine(afterCloseIdx).trim() : "";
       if (afterCloseTrim && (/^[<{]/.test(afterCloseTrim) || jsxChildBraceStarts.has(c.openPos))) {
-        c.validJsx = true;
-        c.targetIdx = afterCloseIdx;
         jsxCleanChars[c.openPos] = " ";
         jsxCleanChars[c.closePos] = " ";
-        for (let li = c.openLineIdx; li <= c.closeLineIdx; li++) {
-          if (liveLine(li).trim() === "") multiContainerLineSet.add(li);
+        if (c.isSingle) {
+          singleContainerLineSet.add(c.openLineIdx);
+        } else {
+          c.validJsx = true;
+          c.targetIdx = afterCloseIdx;
+          for (let li = c.openLineIdx; li <= c.closeLineIdx; li++) {
+            if (liveLine(li).trim() === "") multiContainerLineSet.add(li);
+          }
+          for (const t of c.enclosed) tokenToMultiContainer.set(t, c);
         }
-        for (const t of c.enclosed) tokenToMultiContainer.set(t, c);
       }
     }
   }
@@ -8048,6 +8111,89 @@ function runSelfTest() {
       assert.equal(bareRes.waived.length, 0, "R57 A4-H2: normalized Floor rule must not waive");
       const bareSarif = formatSarif(bareFindings, { toolVersion: "0.9.3" });
       assert.equal(bareSarif.runs[0].results[0].ruleId, "dsaf/no-outline-none-naked", "R57 A4-H2: resolveCatalogRule must normalize bare catalog ruleId");
+    }
+
+    // R58 (A4-H ? inside TS generic attr, A4-M scheme/proto comment stripping in JS vs HTML/CSS, A4-L single-line JSX block validation, styled<Props> parity):
+    {
+      const r58GenericSrc = [
+        '<Table<Row extends { a: string } ? A : B> className="',
+        "  px-4",
+        "  // internal note inside attr",
+        "  /* dsaf-ignore dsaf/hardcoded-color -- spoofed waiver inside multiline attr */",
+        '" style={{ color: "#ff00aa" }} />',
+      ].join("\n");
+      const r58GenericSpans = computeJsOuterStringSpans(r58GenericSrc, { filePath: "Comp.tsx" });
+      assert.equal(r58GenericSpans.length, 2, "R58 A4-H: multiline className attr after generic '?' + '#ff00aa' must both be string spans");
+      assert.match(stripCommentsPreservingLines(r58GenericSrc, { filePath: "Comp.tsx" }), /dsaf-ignore/, "R58 A4-H: multiline attr string after '?' must not have interior comments stripped");
+      const r58GenericApplied = applyIgnores(
+        [{ file: "Comp.tsx", line: 5, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", message: "m" }],
+        r58GenericSrc,
+        "Comp.tsx",
+        { evaluatedRules: ["dsaf/hardcoded-color"], reportUnusedIgnores: true }
+      );
+      assert.equal(r58GenericApplied.active.length, 1, "R58 A4-H: spoofed waiver inside generic attr string must NOT waive finding");
+      assert.equal(r58GenericApplied.waived.length, 0);
+
+      for (const [label, src] of [
+        [
+          "proto after =",
+          [
+            "const url =//cdn.example.com/v1 use `var` syntax",
+            "// dsaf-ignore dsaf/hardcoded-color -- justified legacy brand swatch token",
+            'const swatch = "#ff00aa";',
+          ].join("\n"),
+        ],
+        [
+          "scheme inside block",
+          [
+            "if (ok) { https://cdn.example.com/v1 use `var` syntax",
+            "  // dsaf-ignore dsaf/hardcoded-color -- justified legacy brand swatch token",
+            '  const swatch = "#ff00aa";',
+            "}",
+          ].join("\n"),
+        ],
+      ]) {
+        const res = applyIgnores(
+          [{ file: "theme.ts", line: 3, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", message: "m" }],
+          src,
+          "theme.ts",
+          { evaluatedRules: ["dsaf/hardcoded-color"] }
+        );
+        assert.equal(res.waived.length, 1, `R58 A4-M (${label}): JS // comment must strip so backticks do not mask valid downstream waiver`);
+      }
+      assert.match(stripCommentsPreservingLines('<a href=https://example.com>hi</a>\n<img src=//cdn.example.com/a.png />\n', { filePath: "a.html" }), /https:\/\/example\.com/, "R58 A4-M: real unquoted HTML attr URLs must still be preserved");
+      assert.match(stripCommentsPreservingLines(":root { --api: https://example.com/v1; background: url(https://x.test/a.png); }\n", { filePath: "a.css" }), /https:\/\/example\.com\/v1/, "R58 A4-M: CSS custom prop and url() URLs must still be preserved");
+
+      const r58NonJsxSingle = [
+        "function noop()",
+        "{ /* dsaf-ignore dsaf/hardcoded-color -- non-jsx statement block on single line */ }",
+        '<div style={{ color: "#ff00aa" }} />',
+      ].join("\n");
+      const r58NonJsxRes = applyIgnores(
+        [{ file: "App.tsx", line: 3, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", message: "m" }],
+        r58NonJsxSingle,
+        "App.tsx"
+      );
+      assert.equal(r58NonJsxRes.counts.waived, 0, "R58 A4-L: non-JSX single-line statement block must not waive next line");
+      const r58ValidJsxSingle = 'export const V = () => (\n  <div>\n    {/* dsaf-ignore dsaf/hardcoded-color -- valid jsx single line comment */}\n    <span style={{ color: "#ff00aa" }} />\n  </div>\n);\n';
+      assert.equal(
+        applyIgnores(
+          [{ file: "App.tsx", line: 4, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", message: "m" }],
+          r58ValidJsxSingle,
+          "App.tsx"
+        ).counts.waived,
+        1,
+        "R58 A4-L: valid JSX single-line comment must still waive next element"
+      );
+
+      const r58StyledSrc = [
+        'const C = styled<Props>("div")`color: #ff00aa !important;`;',
+        'const D = styled<Props>(Base)`color: #00aaff !important;`;',
+        'const E = styled<Props>("div")({ color: "#cc1122 !important" });',
+        'const F = styled<Props>.div`color: #33dd44 !important;`;',
+      ].join("\n");
+      assert.equal((extractImportantStyleSurfacePreservingLines(r58StyledSrc, false).match(/!important/g) || []).length, 4, "R58 A3-L parity: styled<Props> forms must all extract !important");
+      assert.equal((extractImportantStyleSurfacePreservingLines(r58StyledSrc, false).match(/#[0-9a-f]{6}/gi) || []).length, 4, "R58 A3-L parity: styled<Props> forms must all extract colors");
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

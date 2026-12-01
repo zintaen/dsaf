@@ -256,8 +256,15 @@ function inspectEnvKeysOnly(rootDir, relFiles) {
  * - "persuade": marketing, landing, pricing, product homepages
  */
 export function detectSurfaceMode(input) {
-  const { relFiles = [], deps = new Set(), appRoutes = [], componentFiles = [], isDesignSystem = false } =
-    input && typeof input === "object" ? input : {};
+  const src = input && typeof input === "object" ? input : {};
+  const relFiles = Array.isArray(src.relFiles) ? src.relFiles : [];
+  const deps =
+    src.deps != null && typeof src.deps !== "string" && typeof src.deps[Symbol.iterator] === "function"
+      ? src.deps
+      : [];
+  const appRoutes = Array.isArray(src.appRoutes) ? src.appRoutes : [];
+  const componentFiles = Array.isArray(src.componentFiles) ? src.componentFiles : [];
+  const isDesignSystem = Boolean(src.isDesignSystem);
   const depSet = new Set([...deps].map((d) => String(d).toLowerCase()));
   const docsDeps = ["docusaurus", "@docusaurus/core", "vitepress", "nextra", "fumadocs-core", "mintlify", "@astrojs/starlight"];
   const docsHits = relFiles.filter((r) => /(^|\/)(docs?|guides?|blog|articles?|reference|changelog)\//i.test(r)).length;
@@ -361,9 +368,13 @@ export function analyzeDirectory(inputDir) {
       .replace(/\/package\.json$/, "")
       .replace(/\/+$/, "");
     if (!clean) return null;
+    if (clean === "**") return /^(?:.*\/)?package\.json$/;
     const esc = clean
       .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-      .replace(/\\\*\\\*/g, ".+")
+      .replace(/^\\\*\\\*\/(?:\\\*\\\*\/)*/g, "(?:[^/]+/)*")
+      .replace(/(?:\/\\\*\\\*)+$/g, "(?:/[^/]+)*")
+      .replace(/(?:\/\\\*\\\*)+\//g, "/(?:[^/]+/)*")
+      .replace(/\\\*\\\*/g, ".*")
       .replace(/\\\*/g, "[^/]+");
     return new RegExp(`^${esc}/package\\.json$`);
   };
@@ -664,7 +675,7 @@ export function analyzeUrlTarget(targetUrl) {
     } catch {}
     throw new Error(`Invalid URL: ${cleanErr}`);
   }
-  const cleanHost = hostname.replace(/^\[|\]$/g, "");
+  const cleanHost = hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   const hostLabels = cleanHost.split(".");
   const nonTldLabels = hostLabels.length > 1 ? hostLabels.slice(0, -1) : hostLabels;
   const hostLabelSet = new Set(nonTldLabels);
@@ -672,6 +683,9 @@ export function analyzeUrlTarget(targetUrl) {
   const isLocal =
     cleanHost === "localhost" ||
     cleanHost === "::1" ||
+    cleanHost === "::" ||
+    cleanHost === "::ffff:0:0" ||
+    /^::ffff:0\.0\.0\.0$/i.test(cleanHost) ||
     /^127\./.test(cleanHost) ||
     /^::ffff:7f[0-9a-f]{2}:[0-9a-f]{1,4}$/i.test(cleanHost) ||
     /^::ffff:127\./i.test(cleanHost) ||
@@ -1289,6 +1303,48 @@ function runSelfTest() {
     const r57MappedV6 = analyzeUrlTarget("http://[::ffff:127.0.0.1]:3000/");
     assert.equal(r57MappedV6.t2MockRequired, true, "R57 A4-M6: ::ffff:127.0.0.1 must be detected as loopback");
     assert.equal(analyzeUrlTarget("http://[::ffff:7f00:1]:3000/").t2MockRequired, true, "R57 A4-M6: ::ffff:7f00:1 must be detected as loopback");
+
+    // R58 (A4-L: detectSurfaceMode null fields, A4-M: globToPkgRe **, A4-L: localhost. / [::]):
+    assert.doesNotThrow(
+      () => detectSurfaceMode({ deps: null, relFiles: null, appRoutes: null, componentFiles: null }),
+      "R58 A4-L: detectSurfaceMode must tolerate explicit null fields"
+    );
+    assert.equal(detectSurfaceMode({ deps: null, relFiles: null }).surfaceMode, "persuade");
+
+    const r58NegWs = join(scratch, "r58-neg-ws");
+    mkdirSync(join(r58NegWs, "packages/ignored"), { recursive: true });
+    mkdirSync(join(r58NegWs, "packages/ignored-other"), { recursive: true });
+    mkdirSync(join(r58NegWs, "apps/web"), { recursive: true });
+    writeFileSync(join(r58NegWs, "package.json"), JSON.stringify({ private: true, workspaces: ["packages/**", "!packages/ignored/**"] }));
+    writeFileSync(
+      join(r58NegWs, "packages/ignored/package.json"),
+      JSON.stringify({ name: "ignored", dependencies: { "@mui/material": "^5.0.0" } })
+    );
+    writeFileSync(
+      join(r58NegWs, "packages/ignored-other/package.json"),
+      JSON.stringify({ name: "kept-sibling", dependencies: { react: "^19.0.0" } })
+    );
+    writeFileSync(join(r58NegWs, "apps/web/package.json"), JSON.stringify({ name: "web", dependencies: { react: "^19.0.0" } }));
+    const r58NegRes = analyzeDirectory(r58NegWs);
+    assert.equal(r58NegRes.counts.packages, 2, "R58 A4-M: !packages/ignored/** must exclude ignored/package.json without excluding ignored-other");
+    assert.deepEqual(r58NegRes.stack.designSystemPackages, [], "R58 A4-M: excluded package deps must not leak");
+
+    for (const [label, ws] of [
+      ["packages/**/*", ["packages/**/*"]],
+      ["**/packages/*", ["**/packages/*"]],
+    ]) {
+      const wsDir = join(scratch, `r58-${label.replace(/[/*]/g, "_")}`);
+      mkdirSync(join(wsDir, "packages/ui"), { recursive: true });
+      writeFileSync(join(wsDir, "package.json"), JSON.stringify({ private: true, workspaces: ws }));
+      writeFileSync(join(wsDir, "packages/ui/package.json"), JSON.stringify({ name: "ui", dependencies: { react: "^19.0.0" } }));
+      const wsRes = analyzeDirectory(wsDir);
+      assert.equal(wsRes.counts.packages, 2, `R58 A4-M: ${label} must include 2-level packages/ui/package.json`);
+      assert.ok(wsRes.stack.frameworks.includes("react"), `R58 A4-M: ${label} must detect react in packages/ui`);
+    }
+
+    assert.equal(analyzeUrlTarget("http://localhost.:3000/").t2MockRequired, true, "R58 A4-L: trailing-dot localhost. must be local T2");
+    assert.equal(analyzeUrlTarget("http://sub.localhost.:3000/").t2MockRequired, true, "R58 A4-L: trailing-dot *.localhost. must be local T2");
+    assert.equal(analyzeUrlTarget("http://[::]:3000/").t2MockRequired, true, "R58 A4-L: IPv6 unspecified [::] must be local T2");
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");
     return 0;

@@ -317,7 +317,7 @@ export function runAuditPipeline(opts = {}) {
     throw new Error("Parameter '--ds-css' must be a non-empty file path.");
   }
   if (normalizedDsCss.length > 0) {
-    discoverExternalDsCss(scopedDir, normalizedDsCss);
+    discoverExternalDsCss(scopedDir, normalizedDsCss, [target]);
   }
   const isPlainObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
   if (opts.baselinePath && opts.currentPath) {
@@ -668,6 +668,7 @@ export function runAuditPipeline(opts = {}) {
     const hookRes = checkTarget(hookTarget, {
       tier: "all",
       dsCss: normalizedDsCss,
+      dsCssBaseDir: target,
       includeDemos: Boolean(opts.includeDemos),
       reportUnusedIgnores: reportUnused,
     });
@@ -1825,6 +1826,29 @@ function runSelfTest() {
         /Storybook path not found/i,
         "R57 A3-L2: .HTM file in --url directory must pass HTML check and reach --storybook validation"
       );
+    }
+
+    // R58 (A3-L2: --scope + repo-root-relative --ds-css resolved against <target> from external cwd):
+    {
+      const r58Repo = join(scratch, "r58-scoped-dscss");
+      const r58Cwd = join(scratch, "r58-other-cwd");
+      mkdirSync(join(r58Repo, "styles"), { recursive: true });
+      mkdirSync(join(r58Repo, "apps/web/src"), { recursive: true });
+      mkdirSync(r58Cwd, { recursive: true });
+      writeFileSync(join(r58Repo, "package.json"), JSON.stringify({ name: "r58-mono", dependencies: { react: "^19.0.0" } }));
+      writeFileSync(join(r58Repo, "styles/custom-focus.css"), ".btn:focus-visible { outline: 2px solid #1d4ed8; }\n");
+      writeFileSync(join(r58Repo, "apps/web/tokens.json"), JSON.stringify({ color: { primary: { $type: "color", $value: "#1d4ed8" } } }));
+      writeFileSync(join(r58Repo, "apps/web/src/Btn.tsx"), 'export const Btn = () => <button className="btn">Save</button>;\n');
+      const r58Res = spawnSync(
+        process.execPath,
+        [fileURLToPath(import.meta.url), r58Repo, "--scope", "apps/web", "--ds-css", "styles/custom-focus.css", "--json"],
+        { cwd: r58Cwd, encoding: "utf8" }
+      );
+      assert.equal(r58Res.status, 0, `R58 A3-L2: repo-root-relative --ds-css with --scope must succeed from external cwd: ${r58Res.stderr}`);
+      const r58Parsed = JSON.parse(r58Res.stdout);
+      assert.equal(r58Parsed.schema, "dsaf-audit/1");
+      assert.equal(r58Parsed.passed, true);
+      assert.equal(r58Parsed.ciGate.floor, 0);
     }
 
     console.log("AUDIT_PIPELINE_SELF_TEST_PASSED (recon + scoped tokens + personas + html + figma-diff + SARIF)");

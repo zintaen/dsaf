@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { assertWritableOutputFile, isDirectCliEntry, splitTopLevelCommas, stripCommentsPreservingLines } from "./ci-report.mjs";
+import { assertWritableOutputFile, computeJsOuterStringSpans, isDirectCliEntry, splitTopLevelCommas, stripCommentsPreservingLines } from "./ci-report.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, hwbToSrgb, labToSrgb, parseCssColorToRgba, resolveDtcgExtends, splitCssTopLevel, splitCssTopLevelSpaces, wideColorInSrgbGamutToRgba } from "./audit-tokens.mjs";
 
@@ -457,6 +457,18 @@ function parseOuterCssFunction(str) {
   return null;
 }
 
+function isFigmaRgbaColorObj(obj) {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
+  const keys = Object.keys(obj);
+  if (keys.length < 3 || keys.length > 4) return false;
+  if (!keys.every((k) => k === "r" || k === "g" || k === "b" || k === "a")) return false;
+  if (typeof obj.r !== "number" || !Number.isFinite(obj.r)) return false;
+  if (typeof obj.g !== "number" || !Number.isFinite(obj.g)) return false;
+  if (typeof obj.b !== "number" || !Number.isFinite(obj.b)) return false;
+  if (obj.a !== undefined && (typeof obj.a !== "number" || !Number.isFinite(obj.a))) return false;
+  return true;
+}
+
 function normalizeValue(val, mode = null) {
   if (val == null) return null;
   if (Array.isArray(val)) {
@@ -527,7 +539,9 @@ function normalizeValue(val, mode = null) {
       if (!nums.every((n) => typeof n === "number" && Number.isFinite(n))) {
         return `${cs}(${val.components.join(", ")})`;
       }
-      const isLegacy255 = nums.every((n) => n >= 0 && n <= 255) && nums.some((n) => n > 2);
+      const isLegacy255 =
+        nums.every((n) => n >= 0 && n <= 255) &&
+        (nums.some((n) => n > 2) || (nums.every((n) => Number.isInteger(n)) && nums.some((n) => n > 1)));
       const scale = isLegacy255 ? 1 : 255;
       const toChan = (n) => Math.max(0, Math.min(255, Math.round(n * scale)));
       const [r, g, b] = [toChan(nums[0]), toChan(nums[1]), toChan(nums[2])];
@@ -537,6 +551,22 @@ function normalizeValue(val, mode = null) {
           : typeof val.alpha === "number" && Number.isFinite(val.alpha)
           ? Math.max(0, Math.min(1, val.alpha))
           : 1;
+      const roundedAlpha = Number(alpha.toFixed(4));
+      if (Math.abs(roundedAlpha - 1) > 1e-6) {
+        return normalizeCssNumberString(`rgba(${r}, ${g}, ${b}, ${roundedAlpha})`);
+      }
+      const toHex = (n) => n.toString(16).padStart(2, "0");
+      return `#${toHex(r)}${toHex(g)}${toHex(b)}`;
+    }
+    if (isFigmaRgbaColorObj(val)) {
+      const nums = [val.r, val.g, val.b];
+      const isLegacy255 =
+        nums.every((n) => n >= 0 && n <= 255) &&
+        (nums.some((n) => n > 2) || (nums.every((n) => Number.isInteger(n)) && nums.some((n) => n > 1)));
+      const scale = isLegacy255 ? 1 : 255;
+      const toChan = (n) => Math.max(0, Math.min(255, Math.round(n * scale)));
+      const [r, g, b] = [toChan(val.r), toChan(val.g), toChan(val.b)];
+      const alpha = val.a !== undefined ? Math.max(0, Math.min(1, val.a)) : 1;
       const roundedAlpha = Number(alpha.toFixed(4));
       if (Math.abs(roundedAlpha - 1) > 1e-6) {
         return normalizeCssNumberString(`rgba(${r}, ${g}, ${b}, ${roundedAlpha})`);
@@ -1022,6 +1052,7 @@ function isW3cStructuredValueObj(obj) {
   return (
     isW3cDimensionObj(obj) ||
     isW3cColorObj(obj) ||
+    isFigmaRgbaColorObj(obj) ||
     isShadowTokenObj(obj) ||
     isBorderTokenObj(obj) ||
     isTransitionTokenObj(obj)
@@ -2548,6 +2579,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
       }
     }
   }
+  const rawDtcgKeys = new Set([...out.keys(), ...aliases.keys(), ...composites.keys()]);
 
   // Pass 2 & 3: merge all :root/@theme CSS custom properties before component-scoped rules
   const rootCssChunks = [];
@@ -2572,6 +2604,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
 
   const baseOut = new Map(out);
   resolveAliases(out, aliases, fallbacks, composites);
+  out.__dtcgKeys = new Set([...rawDtcgKeys].filter((k) => out.has(k)));
 
   if (darkRootCssChunks.length > 0 || darkScopedCssChunks.length > 0) {
     const darkOut = new Map();
@@ -2701,10 +2734,13 @@ export function scanCodeConnect(codeConnectDir) {
 
   const scanFile = (full, relDisplay) => {
     const txt = readFileSync(full, "utf8");
-    const cleanTxt = stripCommentsPreservingLines(txt);
+    const cleanTxt = stripCommentsPreservingLines(txt, { filePath: full });
+    const strSpans = computeJsOuterStringSpans(txt, { filePath: full });
+    const inJsStr = (idx) => strSpans.some(([s0, e0]) => idx >= s0 && idx < e0);
     const found = new Set();
 
     for (const m of cleanTxt.matchAll(/\bfigma\.connect\b/g)) {
+      if (inJsStr(m.index)) continue;
       let cur = m.index + m[0].length;
       while (cur < cleanTxt.length && /\s/.test(cleanTxt[cur])) cur++;
       if (cleanTxt[cur] === "<") {
@@ -3158,6 +3194,7 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
     }
   }
 
+  let detectedShippedPrefix = null;
   if (shippedSummary && shippedVarsRaw.size > 0) {
     const shippedNorm = new Map();
     const shippedCanonMap = new Map();
@@ -3169,7 +3206,17 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
       if (ck && !shippedNorm.has(ck)) shippedNorm.set(ck, { cssVar, value: normVal });
       if (ck && !shippedCanonMap.has(ck)) shippedCanonMap.set(ck, { cssVar, value: normVal });
     }
-    const shippedPrefix = detectDominantPrefix(shippedCanonMap, defined) || definedPrefix;
+    const resolvedDefinedMap = new Map(allResolvedPairs.map((p) => [p.definedKey, p.value]));
+    const dtcgDefinedOnly =
+      defined.__dtcgKeys instanceof Set && defined.__dtcgKeys.size > 0 && defined.__dtcgKeys.size < defined.size
+        ? new Map([...defined.entries()].filter(([k]) => defined.__dtcgKeys.has(k)))
+        : null;
+    const shippedPrefix =
+      detectDominantPrefix(shippedCanonMap, resolvedDefinedMap) ||
+      (dtcgDefinedOnly ? detectDominantPrefix(shippedCanonMap, dtcgDefinedOnly) : null) ||
+      detectDominantPrefix(shippedCanonMap, defined) ||
+      definedPrefix;
+    detectedShippedPrefix = shippedPrefix || null;
     const definedVsShippedPrefix = definedPrefix || detectDominantPrefix(defined, shippedCanonMap);
     if (shippedPrefix) {
       for (const [sCk, info] of shippedCanonMap.entries()) {
@@ -3250,9 +3297,18 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
 
   const codeOnlyTokens = [];
   const seenCodeNorms = new Set();
+  const effectiveCssPrefix = definedPrefix || detectedShippedPrefix || null;
   for (const [dKey, dVal] of [...defined.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
     const dotted = canonKey(dKey);
     if (matchedDefinedCanons.has(dotted)) continue;
+    if (
+      effectiveCssPrefix &&
+      !(defined.__dtcgKeys instanceof Set && defined.__dtcgKeys.has(dKey)) &&
+      dotted.startsWith(`${effectiveCssPrefix}.`) &&
+      matchedDefinedCanons.has(dotted.slice(effectiveCssPrefix.length + 1))
+    ) {
+      continue;
+    }
     if (seenCodeNorms.has(dotted)) continue;
     seenCodeNorms.add(dotted);
     codeOnlyTokens.push({ key: dotted, definedValue: dVal });
@@ -3270,7 +3326,7 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
     summary: {
       figmaVariables: totalFigma,
       definedVariablesSampled: uniqueDefinedCanons.size,
-      detectedPrefix: definedPrefix || figmaPrefix || null,
+      detectedPrefix: definedPrefix || figmaPrefix || detectedShippedPrefix || null,
       matchedCount: matchedTokens.length,
       valueDriftCount: valueDrift.length,
       designOnlyCount: designOnlyTokens.length,
@@ -3323,6 +3379,13 @@ export function compareDefinedToShipped({ tokensArg, runtimePath, codeConnectDir
   const stripLightModePrefix = (k) => String(k || "").replace(/^light\./i, "");
   const noLightDefined = new Map([...defined.entries()].map(([dk, dv]) => [stripLightModePrefix(dk), dv]));
   const noModeDefined = new Map([...defined.entries()].map(([dk, dv]) => [String(dk || "").replace(/^(?:light|dark)\./i, ""), dv]));
+  const hasDtcgMix = defined.__dtcgKeys instanceof Set && defined.__dtcgKeys.size > 0 && defined.__dtcgKeys.size < defined.size;
+  const dtcgOnlyDefined = hasDtcgMix ? new Map([...defined.entries()].filter(([dk]) => defined.__dtcgKeys.has(dk))) : null;
+  const cssOnlyDefined = hasDtcgMix ? new Map([...defined.entries()].filter(([dk]) => !defined.__dtcgKeys.has(dk))) : null;
+  const noLightDtcg = dtcgOnlyDefined ? new Map([...dtcgOnlyDefined.entries()].map(([dk, dv]) => [stripLightModePrefix(dk), dv])) : null;
+  const noModeDtcg = dtcgOnlyDefined ? new Map([...dtcgOnlyDefined.entries()].map(([dk, dv]) => [String(dk || "").replace(/^(?:light|dark)\./i, ""), dv])) : null;
+  const noLightCss = cssOnlyDefined ? new Map([...cssOnlyDefined.entries()].map(([dk, dv]) => [stripLightModePrefix(dk), dv])) : null;
+  const noModeCss = cssOnlyDefined ? new Map([...cssOnlyDefined.entries()].map(([dk, dv]) => [String(dk || "").replace(/^(?:light|dark)\./i, ""), dv])) : null;
   const activePrefix = prefix
     ? canonKey(normalizeKey(prefix)).replace(/^\.+|\.+$/g, "")
     : detectDominantPrefix(defined, shippedUnique) ||
@@ -3330,7 +3393,16 @@ export function compareDefinedToShipped({ tokensArg, runtimePath, codeConnectDir
       detectDominantPrefix(noModeDefined, shippedUnique) ||
       detectDominantPrefix(shippedUnique, defined) ||
       detectDominantPrefix(shippedUnique, noLightDefined) ||
-      detectDominantPrefix(shippedUnique, noModeDefined);
+      detectDominantPrefix(shippedUnique, noModeDefined) ||
+      (dtcgOnlyDefined
+        ? detectDominantPrefix(shippedUnique, dtcgOnlyDefined) ||
+          detectDominantPrefix(shippedUnique, noLightDtcg) ||
+          detectDominantPrefix(shippedUnique, noModeDtcg) ||
+          detectDominantPrefix(dtcgOnlyDefined, shippedUnique) ||
+          detectDominantPrefix(cssOnlyDefined, shippedUnique) ||
+          detectDominantPrefix(noLightCss, shippedUnique) ||
+          detectDominantPrefix(noModeCss, shippedUnique)
+        : null);
   if (activePrefix) {
     for (const [sCk, info] of shippedUnique.entries()) {
       if (sCk.startsWith(`${activePrefix}.`)) {
@@ -3341,12 +3413,18 @@ export function compareDefinedToShipped({ tokensArg, runtimePath, codeConnectDir
   }
 
   const uniqueDefined = new Map();
+  const isDtcgEntryKey = (k) => defined.__dtcgKeys instanceof Set && defined.__dtcgKeys.has(k);
   for (const [dKey, dVal] of [...defined.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
     const fullCk = canonKey(dKey);
     if (isDarkModeKey(fullCk) && !shippedNorm.has(fullCk)) continue;
     const noLightCk = stripLightModePrefix(fullCk);
     const bareKey = activePrefix && noLightCk.startsWith(`${activePrefix}.`) ? noLightCk.slice(activePrefix.length + 1) : noLightCk;
-    if (!uniqueDefined.has(bareKey) || (dKey.includes(".") && !uniqueDefined.get(bareKey).key.includes("."))) {
+    const prev = uniqueDefined.get(bareKey);
+    const prefer =
+      !prev ||
+      (isDtcgEntryKey(dKey) && !isDtcgEntryKey(prev.key)) ||
+      (isDtcgEntryKey(dKey) === isDtcgEntryKey(prev.key) && dKey.includes(".") && !prev.key.includes("."));
+    if (prefer) {
       uniqueDefined.set(bareKey, { key: dKey, bareKey, canon: fullCk, noLightCanon: noLightCk, value: dVal });
     }
   }
@@ -5343,6 +5421,89 @@ function runSelfTest() {
     const r57NumDiff = compareVertices({ figmaPath: r57NumFig, tokensArg: r57NumCss });
     assert.equal(r57NumDiff.summary.matchedCount, 1, "R57 A2-L1: numeric size.space.400 (16 vs 1rem) must match");
     assert.equal(r57NumDiff.summary.valueDriftCount, 2, "R57 A2-L1: line-height (1.5 vs 1.5px) & font-weight (400 vs 400px) must flag drift");
+
+    // R58 (A2-H mixed unprefixed DTCG + prefixed CSS/runtime, A2-H Figma {r,g,b,a}, A2-M [2,2,2] srgb, A2-L scanCodeConnect string masking):
+    {
+      // 1) Mixed unprefixed DTCG JSON + prefixed CSS custom props (--ds- and earlier --ac-)
+      for (const [label, cssPrefix] of [
+        ["ds prefix", "ds"],
+        ["ac early alpha prefix", "ac"],
+      ]) {
+        const mixDir = join(scratch, `r58-mix-${cssPrefix}`);
+        mkdirSync(join(mixDir, "tokens"), { recursive: true });
+        mkdirSync(join(mixDir, "src"), { recursive: true });
+        const figPath = join(mixDir, "figma.json");
+        const dtcgPayload = {
+          color: {
+            primary: { $type: "color", $value: "#1d4ed8" },
+            surface: { $type: "color", $value: "#ffffff" },
+          },
+          spacing: { md: { $type: "dimension", $value: "16px" } },
+        };
+        writeFileSync(figPath, JSON.stringify(dtcgPayload));
+        writeFileSync(join(mixDir, "tokens/design.tokens.json"), JSON.stringify(dtcgPayload));
+        writeFileSync(
+          join(mixDir, "src/tokens.css"),
+          `:root { --${cssPrefix}-color-primary: #1d4ed8; --${cssPrefix}-color-surface: #ffffff; --${cssPrefix}-spacing-md: 16px; }\n`
+        );
+        const rtPath = join(mixDir, "runtime.json");
+        writeFileSync(
+          rtPath,
+          JSON.stringify({
+            schema: "dsaf-runtime/v1",
+            allPassed: true,
+            files: [
+              {
+                file: "src/App.tsx",
+                computedVars: {
+                  [`--${cssPrefix}-color-primary`]: "#1d4ed8",
+                  [`--${cssPrefix}-color-surface`]: "#ffffff",
+                  [`--${cssPrefix}-spacing-md`]: "16px",
+                },
+                checks: [],
+              },
+            ],
+          })
+        );
+        const v3 = compareVertices({ figmaPath: figPath, tokensArg: mixDir, runtimePath: rtPath });
+        assert.equal(v3.shippedSummary.shippedMatchedCount, 3, `R58 A2-H (${label}) 3-vertex: shippedMatchedCount must be 3`);
+        assert.equal(v3.shippedSummary.definedNotShippedCount, 0, `R58 A2-H (${label}) 3-vertex: definedNotShippedCount must be 0`);
+        assert.equal(v3.summary.codeOnlyCount, 0, `R58 A2-H (${label}) 3-vertex: CSS duplicates must not pollute codeOnlyCount`);
+
+        const v2 = compareDefinedToShipped({ tokensArg: mixDir, runtimePath: rtPath });
+        assert.equal(v2.summary.matchedCount, 3, `R58 A2-H (${label}) 2-vertex: matchedCount must be 3`);
+        assert.equal(v2.summary.definedVariablesSampled, 3, `R58 A2-H (${label}) 2-vertex: definedVariablesSampled must be 3`);
+        assert.equal(v2.summary.definedNotShippedCount, 0, `R58 A2-H (${label}) 2-vertex: definedNotShippedCount must be 0`);
+        assert.equal(v2.summary.triangulationCoveragePct, 100, `R58 A2-H (${label}) 2-vertex: coverage must be 100%`);
+      }
+
+      // 2) Figma REST { r, g, b, a } color objects
+      assert.equal(valuesMatch({ r: 1, g: 0, b: 0, a: 1 }, "#ff0000", "color"), true, "R58 A2-H: {r,g,b,a:1} must match #ff0000");
+      assert.equal(valuesMatch({ r: 1, g: 0, b: 0, a: 0.5 }, "rgba(255, 0, 0, 0.5)", "color"), true, "R58 A2-H: {r,g,b,a:0.5} must match rgba()");
+      const rgbaFigPath = join(scratch, "r58-figma-rgba.json");
+      writeFileSync(rgbaFigPath, JSON.stringify({ variables: { "color/brand": { $type: "color", $value: { r: 1, g: 0, b: 0, a: 0.5 } } } }));
+      const loadedRgbaFig = loadFigmaVariables(rgbaFigPath);
+      assert.equal(loadedRgbaFig.variables.get("color.brand"), "rgba(255, 0, 0, 0.5)", "R58 A2-H: loadFigmaVariables must normalize {r,g,b,a}");
+
+      // 3) Color4 srgb [2, 2, 2] legacy 0..255 integer tuple
+      assert.equal(valuesMatch({ colorSpace: "srgb", components: [2, 2, 2] }, "#020202", "color"), true, "R58 A2-M: [2,2,2] must normalize to #020202");
+      assert.equal(valuesMatch({ colorSpace: "srgb", components: [2, 2, 2] }, "#ffffff", "color"), false, "R58 A2-M: [2,2,2] must not clamp to #ffffff");
+      assert.equal(valuesMatch({ colorSpace: "srgb", components: [3, 3, 3] }, "#030303", "color"), true, "R58 A2-M: [3,3,3] stays #030303");
+
+      // 4) scanCodeConnect string/template masking
+      const ccMaskDir = join(scratch, "r58-cc-strings");
+      mkdirSync(ccMaskDir, { recursive: true });
+      writeFileSync(
+        join(ccMaskDir, "Demo.figma.tsx"),
+        [
+          "const s1 = 'figma.connect(FakeSingle, \"https://www.figma.com/file/x\")';",
+          'const s2 = `figma.connect(FakeTpl, "https://www.figma.com/file/x")`;',
+          'figma.connect(RealButton, "https://www.figma.com/file/x", {});',
+        ].join("\n") + "\n"
+      );
+      const ccMaskRes = scanCodeConnect(ccMaskDir);
+      assert.deepEqual(ccMaskRes.mappedComponents, ["RealButton"], "R58 A2-L: scanCodeConnect must ignore figma.connect() inside string/template literals");
+    }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");
     return 0;

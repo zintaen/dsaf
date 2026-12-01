@@ -3342,12 +3342,13 @@ async function auditGeometryApcaInventoryAndSlop(page, isMobile) {
       if (cx <= 0 || cx >= vw || cy <= 0 || cy >= window.innerHeight) continue;
       sampledTextChecks++;
       const pointEls = document.elementsFromPoint(cx, cy) || [];
-      const elIdx = pointEls.findIndex((h) => h && (h === el || el.contains(h)));
+      let elIdx = pointEls.findIndex((h) => h && (h === textHostEl || (!pickedTextPt && textHostEl.contains(h))));
+      if (elIdx === -1 && textHostEl !== el) elIdx = pointEls.findIndex((h) => h === el);
       let wasCovered = false;
       if (elIdx !== -1) {
         for (let k = 0; k < elIdx; k++) {
           const hitEl = pointEls[k];
-          if (!hitEl || hitEl === el) continue;
+          if (!hitEl || hitEl === el || hitEl === textHostEl) continue;
           if (hitEl.matches(DEV_OVERLAY_SEL) || hitEl.closest(DEV_OVERLAY_SEL)) continue;
           const tcs = getComputedStyle(hitEl);
           if (evaluateCoverCandidate(hitEl, tcs)) {
@@ -3363,9 +3364,7 @@ async function auditGeometryApcaInventoryAndSlop(page, isMobile) {
             occ.el === el ||
             occ.el === textHostEl ||
             occ.el.contains(el) ||
-            occ.el.contains(textHostEl) ||
-            el.contains(occ.el) ||
-            textHostEl.contains(occ.el)
+            occ.el.contains(textHostEl)
           ) {
             continue;
           }
