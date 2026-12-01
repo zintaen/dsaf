@@ -3127,11 +3127,61 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
   };
   const noModeDefined = stripLeadingModeMap(defined);
   const noModeFigma = stripLeadingModeMap(figma.variables);
+  const hasDtcgMix =
+    defined.__dtcgKeys instanceof Set &&
+    defined.__dtcgKeys.size > 0 &&
+    defined.__dtcgKeys.size < defined.size;
+  const dtcgOnlyDefined = hasDtcgMix
+    ? new Map([...defined.entries()].filter(([dk]) => defined.__dtcgKeys.has(dk)))
+    : null;
+  const cssOnlyDefined = hasDtcgMix
+    ? new Map([...defined.entries()].filter(([dk]) => !defined.__dtcgKeys.has(dk)))
+    : null;
+  const noModeDtcg = dtcgOnlyDefined ? stripLeadingModeMap(dtcgOnlyDefined) : null;
+  const noModeCss = cssOnlyDefined ? stripLeadingModeMap(cssOnlyDefined) : null;
+  const verifyPrefixOverlap = (candPrefix, srcMap, refMaps) => {
+    if (!candPrefix) return null;
+    const refCanonSets = refMaps
+      .filter(Boolean)
+      .map((m) => new Set([...m.keys()].map((k) => canonKey(k)).filter(Boolean)));
+    for (const k of srcMap.keys()) {
+      const ck = canonKey(k);
+      const { mode, rest } = splitLeadingMode(ck);
+      const bare = ck.startsWith(`${candPrefix}.`)
+        ? ck.slice(candPrefix.length + 1)
+        : mode && rest.startsWith(`${candPrefix}.`)
+        ? rest.slice(candPrefix.length + 1)
+        : null;
+      if (!bare) continue;
+      const modeBare = mode ? `${mode}.${bare}` : bare;
+      if (refCanonSets.some((s) => s.has(bare) || s.has(modeBare))) return candPrefix;
+    }
+    return null;
+  };
+  const mixedDefinedPrefix = hasDtcgMix
+    ? verifyPrefixOverlap(
+        detectDominantPrefix(cssOnlyDefined, figma.variables) ||
+          detectDominantPrefix(noModeCss, noModeFigma) ||
+          detectDominantPrefix(noModeCss, figma.variables) ||
+          detectDominantPrefix(cssOnlyDefined, dtcgOnlyDefined) ||
+          detectDominantPrefix(noModeCss, noModeDtcg),
+        cssOnlyDefined,
+        [figma.variables, noModeFigma, dtcgOnlyDefined, noModeDtcg]
+      ) ||
+      verifyPrefixOverlap(
+        detectDominantPrefix(dtcgOnlyDefined, figma.variables) ||
+          detectDominantPrefix(noModeDtcg, noModeFigma) ||
+          detectDominantPrefix(noModeDtcg, figma.variables),
+        dtcgOnlyDefined,
+        [figma.variables, noModeFigma, cssOnlyDefined, noModeCss]
+      )
+    : null;
   const definedPrefix =
     explicitPrefix ||
     detectDominantPrefix(defined, figma.variables) ||
     detectDominantPrefix(noModeDefined, noModeFigma) ||
-    detectDominantPrefix(noModeDefined, figma.variables);
+    detectDominantPrefix(noModeDefined, figma.variables) ||
+    mixedDefinedPrefix;
   const strippedDefinedForPrefix = new Map();
   for (const [dKey, dVal] of defined.entries()) {
     const ck = canonKey(dKey);
@@ -3390,13 +3440,20 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
   for (const [dKey, dVal] of [...defined.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
     const dotted = canonKey(dKey);
     if (matchedDefinedCanons.has(dotted)) continue;
-    if (
-      effectiveCssPrefix &&
-      !(defined.__dtcgKeys instanceof Set && defined.__dtcgKeys.has(dKey)) &&
-      dotted.startsWith(`${effectiveCssPrefix}.`) &&
-      matchedDefinedCanons.has(dotted.slice(effectiveCssPrefix.length + 1))
-    ) {
-      continue;
+    if (effectiveCssPrefix && !(defined.__dtcgKeys instanceof Set && defined.__dtcgKeys.has(dKey))) {
+      const { mode: dMode, rest: dRest } = splitLeadingMode(dotted);
+      let bareMirror = null;
+      if (dotted.startsWith(`${effectiveCssPrefix}.`)) {
+        bareMirror = dotted.slice(effectiveCssPrefix.length + 1);
+      } else if (dMode && dRest.startsWith(`${effectiveCssPrefix}.`)) {
+        bareMirror = `${dMode}.${dRest.slice(effectiveCssPrefix.length + 1)}`;
+      }
+      if (
+        bareMirror &&
+        (matchedDefinedCanons.has(bareMirror) || (!dMode && matchedDefinedCanons.has(`light.${bareMirror}`)))
+      ) {
+        continue;
+      }
     }
     if (seenCodeNorms.has(dotted)) continue;
     seenCodeNorms.add(dotted);
@@ -5671,6 +5728,75 @@ function runSelfTest() {
       );
       const r61CcRes = scanCodeConnect(r61CcDir);
       assert.deepEqual(r61CcRes.mappedComponents, ["Badge"], "R61 #19: export default string/template id: must not produce fake component");
+    }
+
+    // R62 #9 ($root DTCG dir discovery) & #11 (50/50 mixed unprefixed DTCG + prefixed CSS tokens):
+    {
+      const r62RootDir = join(scratch, "r62-root-dir");
+      mkdirSync(r62RootDir, { recursive: true });
+      writeFileSync(
+        join(r62RootDir, "tokens.json"),
+        JSON.stringify({ button: { primary: { $root: { $type: "color", $value: "#0055aa" } } } })
+      );
+      const r62LoadedRoot = loadDefinedTokens(r62RootDir);
+      assert.equal(r62LoadedRoot.get("button.primary"), "#0055aa", "R62 #9: loadDefinedTokens dir scan must discover $root-only DTCG tokens");
+
+      const r62MixDir = join(scratch, "r62-mix-50-50");
+      mkdirSync(r62MixDir, { recursive: true });
+      const r62Fig = join(scratch, "r62-mix-50-50.fig.json");
+      writeFileSync(
+        join(r62MixDir, "tokens.json"),
+        JSON.stringify({
+          $type: "color",
+          color: { bg: { $value: "#ffffff" }, fg: { $value: "#111111" } },
+          spacing: { sm: { $type: "dimension", $value: "4px" }, md: { $type: "dimension", $value: "8px" } },
+        })
+      );
+      writeFileSync(
+        join(r62MixDir, "vars.css"),
+        ":root {\n  --ds-color-bg: #ffffff;\n  --ds-color-fg: #111111;\n  --ds-spacing-sm: 4px;\n  --ds-spacing-md: 8px;\n}\n"
+      );
+      writeFileSync(
+        r62Fig,
+        JSON.stringify({ "color.bg": "#ffffff", "color.fg": "#111111", "spacing.sm": "4px", "spacing.md": "8px" })
+      );
+      const r62Cmp2 = compareVertices({ figmaPath: r62Fig, tokensArg: r62MixDir });
+      assert.equal(r62Cmp2.summary.detectedPrefix, "ds", "R62 #11: 50/50 mixed unprefixed DTCG + --ds-* CSS must detect ds prefix in 2-vertex mode");
+      assert.equal(r62Cmp2.summary.codeOnlyCount, 0, `R62 #11: mirrored --ds-* CSS vars must not leak into codeOnlyTokens: ${JSON.stringify(r62Cmp2.codeOnlyTokens)}`);
+
+      const r62Rt = join(scratch, "r62-mix-rt.json");
+      writeFileSync(
+        r62Rt,
+        JSON.stringify({ files: [{ computedVars: { "--color-bg": "#ffffff", "--color-fg": "#111111", "--spacing-sm": "4px", "--spacing-md": "8px" } }] })
+      );
+      const r62Cmp3 = compareVertices({ figmaPath: r62Fig, tokensArg: r62MixDir, runtimePath: r62Rt });
+      assert.equal(r62Cmp3.summary.detectedPrefix, "ds", "R62 #11: 3-vertex with unprefixed runtime must still detect ds prefix");
+      assert.equal(r62Cmp3.summary.codeOnlyCount, 0);
+
+      writeFileSync(
+        join(r62MixDir, "vars.css"),
+        ":root {\n  --ds-color-bg: #ffffff;\n  --ds-color-fg: #111111;\n  --ds-spacing-sm: 4px;\n  --ds-spacing-md: 8px;\n  --ds-unused: #ff00aa;\n}\n"
+      );
+      const r62CmpExtra = compareVertices({ figmaPath: r62Fig, tokensArg: r62MixDir });
+      assert.equal(r62CmpExtra.summary.detectedPrefix, "ds");
+      assert.deepEqual(
+        r62CmpExtra.codeOnlyTokens.map((t) => t.key),
+        ["ds.unused"],
+        "R62 #11: genuinely unmirrored --ds-unused CSS var must still report in codeOnlyTokens"
+      );
+
+      const r62NoiseDir = join(scratch, "r62-noise-prefix");
+      mkdirSync(r62NoiseDir, { recursive: true });
+      writeFileSync(
+        join(r62NoiseDir, "tokens.json"),
+        JSON.stringify({ $type: "color", color: { bg: { $value: "#ffffff" }, fg: { $value: "#111111" } } })
+      );
+      writeFileSync(join(r62NoiseDir, "noise.css"), ":root { --tw-ring-color: #0055aa; --tw-shadow: 0 1px 2px #000; }\n");
+      const r62NoiseFig = join(scratch, "r62-noise.fig.json");
+      writeFileSync(r62NoiseFig, JSON.stringify({ "color.bg": "#ffffff", "color.fg": "#111111" }));
+      const r62NoiseCmp = compareVertices({ figmaPath: r62NoiseFig, tokensArg: r62NoiseDir });
+      assert.equal(r62NoiseCmp.summary.detectedPrefix, null, "R62 #11: unrelated CSS utility prefix must not false-detect when zero bare keys overlap");
+      assert.equal(r62NoiseCmp.summary.codeOnlyCount, 2);
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

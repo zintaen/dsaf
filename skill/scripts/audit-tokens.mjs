@@ -2104,7 +2104,9 @@ function resolveColorRgba(val, byPath, stack = [], mode = null) {
         }
         return null;
       }
-      const isLegacy255 = nums.every((n) => n >= 0 && n <= 255) && nums.some((n) => n > 2);
+      const isLegacy255 =
+        nums.every((n) => n >= 0 && n <= 255) &&
+        (nums.some((n) => n > 2) || (nums.every((n) => Number.isInteger(n)) && nums.some((n) => n > 1)));
       const scale = isLegacy255 ? 1 : 255;
       const clampChan = (n) => Math.max(0, Math.min(255, Math.round(n * scale)));
       return [clampChan(nums[0]), clampChan(nums[1]), clampChan(nums[2]), alpha];
@@ -8112,6 +8114,32 @@ function runSelfTest() {
       mkdirSync(r61LdDir, { recursive: true });
       writeFileSync(join(r61LdDir, "ld.css"), ".c { color: light-dark(var(--light, rgb(255, 255, 255)), var(--dark, rgb(0, 0, 0))); }\n");
       assert.equal(scanTarget(r61LdDir).drift.hardcodedColorHits, 0, "R61 #24: light-dark var() fallbacks must not emit hardcoded-color");
+
+      // R62 #9 & #10: srgb [2, 2, 2] integer 0..255 scaling + $root DTCG directory discovery
+      assert.deepEqual(
+        resolveColorRgba({ colorSpace: "srgb", components: [2, 2, 2] }),
+        [2, 2, 2, 1],
+        "R62 #10: integer [2, 2, 2] in srgb must resolve as 0..255 near-black, not #ffffff"
+      );
+      assert.deepEqual(
+        resolveColorRgba({ colorSpace: "srgb", components: [1, 1, 1] }),
+        [255, 255, 255, 1],
+        "R62 #10: [1, 1, 1] in srgb must still resolve as 0..1 white"
+      );
+      assert.deepEqual(
+        resolveColorRgba({ colorSpace: "srgb", components: [1.5, 0.2, 0.1] }),
+        [255, 51, 26, 1],
+        "R62 #10: fractional [1.5, 0.2, 0.1] in srgb must scale in 0..1 space"
+      );
+      const r62RootDir = join(scratch, "r62-root-dtcg-dir");
+      mkdirSync(r62RootDir, { recursive: true });
+      writeFileSync(
+        join(r62RootDir, "tokens.json"),
+        JSON.stringify({ button: { primary: { $root: { $type: "color", $value: "#0055aa" } } } })
+      );
+      const r62RootAudit = scanTarget(r62RootDir);
+      assert.equal(r62RootAudit.filesScanned.tokenJson, 1, "R62 #9: scanTarget directory scan must discover $root-only DTCG file");
+      assert.equal(r62RootAudit.dtcg.tokenCount, 1, "R62 #9: scanTarget directory scan must audit $root-only DTCG tokens");
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

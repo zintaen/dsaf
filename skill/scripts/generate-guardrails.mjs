@@ -2851,7 +2851,7 @@ function maskCssUrls(src, allowBackticks = false) {
             }
             if (ud === 0) {
               const seg = inner.slice(ui, uj);
-              maskedInner.push(seg.includes("#") ? seg.replace(/[^\\n]/g, " ") : seg);
+              maskedInner.push(seg.replace(/[^\\n]/g, " "));
               ui = uj;
               continue;
             }
@@ -2894,7 +2894,7 @@ function maskCssUrls(src, allowBackticks = false) {
       }
       if (depth === 0) {
         const seg = s.slice(i, j);
-        out.push(seg.includes("#") ? seg.replace(/[^\\n]/g, " ") : seg);
+        out.push(seg.replace(/[^\\n]/g, " "));
         i = j;
         continue;
       }
@@ -10528,6 +10528,22 @@ export const Logo = () => (
       const r61SupportsFailRes = runGate(checker, r61SupportsFailFile);
       assert.equal(r61SupportsFailRes.status, 1);
       assert.match(r61SupportsFailRes.stdout, /styleColors=1\b/, `R61: body oklch() inside @supports must still count styleColors=1: ${r61SupportsFailRes.stdout}`);
+
+      // R62 #5: maskCssUrls must unconditionally blank url(...) even without #
+      const r62UrlOkFile = join(r48Dir, "R62UrlOk.css");
+      writeFileSync(
+        r62UrlOkFile,
+        '.a { background: url(/img?bg=rgb(255,0,0)); }\n.b { background: url("/img?c=hsl(0,100%,50%)"); }\n'
+      );
+      assert.equal(runGate(checker, r62UrlOkFile).status, 0, "R62 #5: rgb()/hsl() inside url() query params without # must stay styleColors=0");
+      const r62UrlJsxFile = join(r48Dir, "R62UrlOk.tsx");
+      writeFileSync(r62UrlJsxFile, 'export const U = () => <div style={{ backgroundImage: "url(/img?bg=oklch(0.6 0.2 25))" }} />;\n');
+      assert.equal(runGate(checker, r62UrlJsxFile).status, 0, "R62 #5: oklch() inside JS quoted url() without # must stay styleColors=0");
+      const r62UrlOuterFile = join(r48Dir, "R62UrlOuter.css");
+      writeFileSync(r62UrlOuterFile, ".c { background: linear-gradient(rgb(255, 0, 0), url(/img?bg=rgb(0,0,255))); }\n");
+      const r62UrlOuterRes = runGate(checker, r62UrlOuterFile);
+      assert.equal(r62UrlOuterRes.status, 1);
+      assert.match(r62UrlOuterRes.stdout, /styleColors=1\b/, `R62 #5: outer rgb() alongside url() must still count styleColors=1: ${r62UrlOuterRes.stdout}`);
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

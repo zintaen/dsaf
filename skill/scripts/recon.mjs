@@ -105,7 +105,7 @@ export function hasDesignTokenEvidence(raw) {
       }
     }
     return Object.entries(node).some(
-      ([k, v]) => !k.startsWith("$") && k !== "extensions" && v && typeof v === "object" && isDtcgTree(v, depth + 1, curType)
+      ([k, v]) => (!k.startsWith("$") || k === "$root") && k !== "extensions" && v && typeof v === "object" && isDtcgTree(v, depth + 1, curType)
     );
   };
   if (isDtcgTree(parsed)) return { dtcg: true, valid: true };
@@ -1450,6 +1450,22 @@ function runSelfTest() {
       const r60Res = analyzeDirectory(r60CssSvgDir);
       assert.equal(r60Res.stack.hasTailwindTheme, false, "R60 #9: commented @theme after --icon-hint: <svg> must not trigger hasTailwindTheme");
       assert.equal(r60Res.counts.cssCustomPropDefsSampled, 1, "R60 #9: --icon-hint alone counts as 1 sampled CSS var");
+    }
+
+    // R62 #9: W3C DTCG 2025.10 $root group tokens must be recognized by hasDesignTokenEvidence
+    {
+      const dtcgRootCheck = hasDesignTokenEvidence(
+        JSON.stringify({ button: { primary: { $root: { $type: "color", $value: "#0055aa" } } } })
+      );
+      assert.deepEqual(dtcgRootCheck, { dtcg: true, valid: true }, "R62 #9: $root DTCG group token must be discovered");
+      const schemaCheck = hasDesignTokenEvidence(
+        JSON.stringify({
+          $schema: "https://json-schema.org/draft/2020-12/schema",
+          $defs: { Button: { properties: { $value: { type: "string" } } } },
+          properties: { name: { type: "string" } },
+        })
+      );
+      assert.deepEqual(schemaCheck, { dtcg: false, valid: false }, "R62 #9: JSON Schema with $schema/$defs must still be rejected");
     }
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");

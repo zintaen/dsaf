@@ -1409,6 +1409,31 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
   }
 
   const topFrame = () => (ctxStack.length > 0 ? ctxStack[ctxStack.length - 1] : null);
+  const activeScriptJsx = () => {
+    for (let k = ctxStack.length - 1; k >= 0; k--) {
+      if (ctxStack[k].kind === "script_jsx") return { frame: ctxStack[k], idx: k };
+    }
+    return null;
+  };
+  const enterScriptOrStyleTag = (tagRes, openTagText, bodyStartPos) => {
+    if (tagRes.tag === "script" && /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(openTagText)) {
+      const closeInfo = findScriptCloseRaw(rawSrc, bodyStartPos);
+      ctxStack.push({
+        kind: "script_jsx",
+        closeStart: closeInfo ? closeInfo.closeStart : -1,
+        closeEnd: closeInfo ? closeInfo.closeEnd : -1,
+      });
+      return true;
+    }
+    inRawTag = tagRes.tag;
+    const isScssRaw = tagRes.tag === "style" && /\blang\s*=\s*["']s[ca]ss["']/i.test(openTagText);
+    const closeInfo =
+      tagRes.tag === "script"
+        ? findScriptCloseRaw(rawSrc, bodyStartPos)
+        : findStyleCloseRaw(rawSrc, bodyStartPos, isScssRaw);
+    rawTagCloseEnd = closeInfo ? closeInfo.closeEnd : -1;
+    return false;
+  };
   const advanceTo = (pos) => {
     if (fmFenceEnd !== -1 && i < fmFenceEnd) {
       if (pos <= fmFenceEnd) return null;
@@ -1436,6 +1461,22 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
         lastSig = ">";
         continue;
       }
+      const sjInfo = activeScriptJsx();
+      if (sjInfo && sjInfo.frame.closeStart !== -1 && i >= sjInfo.frame.closeStart) {
+        if (pos < sjInfo.frame.closeEnd) {
+          i = pos;
+          return { inOpenTag: true, exprStart: -1 };
+        }
+        ctxStack.length = sjInfo.idx;
+        quote = null;
+        i = sjInfo.frame.closeEnd;
+        lastSig = ">";
+        continue;
+      }
+      const inScriptJsx = Boolean(sjInfo);
+      const effBraceExprs = inScriptJsx ? true : braceExprs;
+      const effIsMarkupSfc = inScriptJsx ? false : isMarkupSfc;
+      const effAllowJsx = inScriptJsx ? true : (isMarkupSfc ? braceExprs : allowJsx);
       const ch = chars[i];
       if (quote) {
         if (ch === "\\") {
@@ -1462,7 +1503,7 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
       }
       const top = topFrame();
       if (top && top.kind === "markup") {
-        if (mustacheExprs && ch === "{" && chars[i + 1] === "{") {
+        if (!inScriptJsx && mustacheExprs && ch === "{" && chars[i + 1] === "{") {
           const exprClose = findBalancedDelimEndSimple(rawSrc, i, "{", "}", braceExprs, true);
           if (exprClose !== -1) {
             ctxStack.push({ kind: "brace", isTpl: false });
@@ -1471,7 +1512,7 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
             continue;
           }
         }
-        if (braceExprs && ch === "{") {
+        if (effBraceExprs && ch === "{") {
           const exprClose = findBalancedDelimEndSimple(rawSrc, i, "{", "}", true, true);
           if (exprClose !== -1) {
             ctxStack.push({ kind: "brace", isTpl: false });
@@ -1526,29 +1567,23 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
             return { inOpenTag: true, exprStart: -1 };
           }
           const win = chars.slice(i, pos).join("");
-          const tagRes = parseMarkupOpenTagCore(win, 0, braceExprs, isMarkupSfc, {
+          const tagRes = parseMarkupOpenTagCore(win, 0, effBraceExprs, effIsMarkupSfc, {
             fullSrc: rawSrc,
             fullOffset: i,
             preCtx: chars.slice(Math.max(0, i - 32), i).join(""),
           });
           if (tagRes && i + tagRes.end <= pos) {
+            let enteredScriptJsx = false;
             if (!tagRes.selfClosing) {
               if (tagRes.tag === "script" || tagRes.tag === "style") {
-                inRawTag = tagRes.tag;
-                const bodyStartPos = i + tagRes.end;
-                const isScssRaw = tagRes.tag === "style" && /\blang\s*=\s*["']s[ca]ss["']/i.test(win.slice(0, tagRes.end));
-                const closeInfo =
-                  tagRes.tag === "script"
-                    ? findScriptCloseRaw(rawSrc, bodyStartPos)
-                    : findStyleCloseRaw(rawSrc, bodyStartPos, isScssRaw);
-                rawTagCloseEnd = closeInfo ? closeInfo.closeEnd : -1;
+                enteredScriptJsx = enterScriptOrStyleTag(tagRes, win.slice(0, tagRes.end), i + tagRes.end);
               } else if (!(/^[a-z]/.test(win[1] || "") && VOID_HTML_TAGS.has(tagRes.tag))) ctxStack.push({ kind: "markup", tag: tagRes.tag });
             }
             i += tagRes.end;
-            lastSig = ">";
+            lastSig = enteredScriptJsx ? "" : ">";
             continue;
           }
-          const inc = inspectIncompleteOpenTagPrefix(win, 0, braceExprs, isMarkupSfc);
+          const inc = inspectIncompleteOpenTagPrefix(win, 0, effBraceExprs, effIsMarkupSfc);
           if (inc) {
             partialOpenExprStart = inc.exprStart === -1 ? -1 : i + inc.exprStart;
             return { inOpenTag: true, exprStart: partialOpenExprStart };
@@ -1558,10 +1593,11 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
         continue;
       }
       if (ch === "/") {
-        const winFromI = chars.slice(i, Math.min(pos, i + 1024)).join("");
-        const reEnd = skipJsRegexInExpr(winFromI, 0, lastSig, 0);
-        if (reEnd !== -1 && i + reEnd <= pos) {
-          i += reEnd;
+        const lbStart = Math.max(0, i - 8192);
+        const win = chars.slice(lbStart, Math.min(pos, i + 4096)).join("");
+        const reEnd = skipJsRegexInExpr(win, i - lbStart, lastSig, 0);
+        if (reEnd !== -1 && lbStart + reEnd <= pos) {
+          i = lbStart + reEnd;
           lastSig = "/";
           continue;
         }
@@ -1602,33 +1638,27 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
           }
         }
         lastSig = "}";
-      } else if ((isMarkupSfc ? braceExprs : allowJsx) && ch === "<") {
+      } else if (effAllowJsx && ch === "<") {
         const preSlice = chars.slice(Math.max(0, i - 512), i).join("");
         if (isJsxStartAllowedAt(preSlice, preSlice.length, lastSig, 0)) {
           const win = chars.slice(i, pos).join("");
-          const tagRes = parseMarkupOpenTagCore(win, 0, braceExprs, isMarkupSfc, {
+          const tagRes = parseMarkupOpenTagCore(win, 0, effBraceExprs, effIsMarkupSfc, {
             fullSrc: rawSrc,
             fullOffset: i,
             preCtx: chars.slice(Math.max(0, i - 32), i).join(""),
           });
           if (tagRes && i + tagRes.end <= pos) {
+            let enteredScriptJsx = false;
             if (!tagRes.selfClosing) {
               if (tagRes.tag === "script" || tagRes.tag === "style") {
-                inRawTag = tagRes.tag;
-                const bodyStartPos = i + tagRes.end;
-                const isScssRaw = tagRes.tag === "style" && /\blang\s*=\s*["']s[ca]ss["']/i.test(win.slice(0, tagRes.end));
-                const closeInfo =
-                  tagRes.tag === "script"
-                    ? findScriptCloseRaw(rawSrc, bodyStartPos)
-                    : findStyleCloseRaw(rawSrc, bodyStartPos, isScssRaw);
-                rawTagCloseEnd = closeInfo ? closeInfo.closeEnd : -1;
+                enteredScriptJsx = enterScriptOrStyleTag(tagRes, win.slice(0, tagRes.end), i + tagRes.end);
               } else if (!(/^[a-z]/.test(win[1] || "") && VOID_HTML_TAGS.has(tagRes.tag))) ctxStack.push({ kind: "markup", tag: tagRes.tag });
             }
             i += tagRes.end;
-            lastSig = ">";
+            lastSig = enteredScriptJsx ? "" : ">";
             continue;
           }
-          const inc = inspectIncompleteOpenTagPrefix(win, 0, braceExprs, isMarkupSfc);
+          const inc = inspectIncompleteOpenTagPrefix(win, 0, effBraceExprs, effIsMarkupSfc);
           if (inc) {
             partialOpenExprStart = inc.exprStart === -1 ? -1 : i + inc.exprStart;
             return { inOpenTag: true, exprStart: partialOpenExprStart };
@@ -2921,6 +2951,7 @@ export function endsWithGenericTaggedTemplate(src, backtickIdx) {
  */
 export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
   const allowBracedExpr = Boolean(opts?.allowBracedExpr);
+  const allowTemplateExpr = Boolean(opts?.allowTemplateExpr);
   const s = String(cssSlice || "");
   const chars = s.split("");
   let i = 0;
@@ -2932,8 +2963,9 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
         i += 2;
         continue;
       }
-      if (allowBracedExpr && ch === "{") {
-        const endB = findBalancedDelimEndSimple(s, i, "{", "}");
+      if ((allowBracedExpr && ch === "{") || (allowTemplateExpr && ch === "$" && s[i + 1] === "{")) {
+        const openB = ch === "$" ? i + 1 : i;
+        const endB = findBalancedDelimEndSimple(s, openB, "{", "}");
         if (endB !== -1) {
           i = endB + 1;
           continue;
@@ -2947,8 +2979,9 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
       i += 2;
       continue;
     }
-    if (allowBracedExpr && ch === "{") {
-      const endB = findBalancedDelimEndSimple(s, i, "{", "}");
+    if ((allowBracedExpr && ch === "{") || (allowTemplateExpr && ch === "$" && s[i + 1] === "{")) {
+      const openB = ch === "$" ? i + 1 : i;
+      const endB = findBalancedDelimEndSimple(s, openB, "{", "}");
       if (endB !== -1) {
         i = endB + 1;
         continue;
@@ -2976,8 +3009,9 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
                 j += 2;
                 continue;
               }
-              if (allowBracedExpr && dc === "{") {
-                const endB = findBalancedDelimEndSimple(s, j, "{", "}");
+              if ((allowBracedExpr && dc === "{") || (allowTemplateExpr && dc === "$" && s[j + 1] === "{")) {
+                const openB = dc === "$" ? j + 1 : j;
+                const endB = findBalancedDelimEndSimple(s, openB, "{", "}");
                 if (endB !== -1) {
                   j = endB + 1;
                   continue;
@@ -2991,8 +3025,9 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
               j += 2;
               continue;
             }
-            if (allowBracedExpr && dc === "{" && interpDepth === 0) {
-              const endB = findBalancedDelimEndSimple(s, j, "{", "}");
+            if (((allowBracedExpr && dc === "{") || (allowTemplateExpr && dc === "$" && s[j + 1] === "{")) && interpDepth === 0) {
+              const openB = dc === "$" ? j + 1 : j;
+              const endB = findBalancedDelimEndSimple(s, openB, "{", "}");
               if (endB !== -1) {
                 j = endB + 1;
                 continue;
@@ -4226,6 +4261,14 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
       }
       copyCssSpanMasked(segStart, innerEnd);
     }
+  }
+  for (const m of sForCtx.matchAll(/(?<![a-zA-Z0-9_:-])css\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+    if (!inRealTagAttrNamePos(m.index)) continue;
+    const val = m[1] !== undefined ? m[1] : m[2];
+    const qChar = m[1] !== undefined ? '"' : "'";
+    const innerStart = m.index + m[0].indexOf(qChar) + 1;
+    const innerEnd = innerStart + val.length;
+    copyCssSpanMasked(innerStart, innerEnd);
   }
   for (const m of sForCtx.matchAll(/(?<![a-zA-Z0-9_-])(?:style(?::(?:--[a-zA-Z0-9_-]+|[a-z][a-z0-9-]*)(?<imp>\|important)?)?|sx|css)\s*=\s*\{/gi)) {
     const propHead = m[0].slice(0, m[0].search(/[\s=:]/));
@@ -8796,6 +8839,40 @@ function runSelfTest() {
         extractImportantStyleSurfacePreservingLines("const K = keyframes`from { background: #ff00aa !important; }`;\n", false),
         /!important/,
         "R61 #3: extractImportantStyleSurfacePreservingLines must include keyframes``"
+      );
+
+      // R62 #12 (createOpenMarkupCursor regex lookback) & #13 (<script lang="tsx"> JSX tracking):
+      const r62RetRe = [
+        "const fn = () => { return /<div>/g; }; // strip-me-r62",
+        "const ok = <div>https://example.com</div>;",
+      ].join("\n");
+      const r62RetOut = stripCommentsPreservingLines(r62RetRe, { filePath: "R62Ret.tsx" });
+      assert.doesNotMatch(r62RetOut, /strip-me-r62/, "R62 #12: regex after return inside markup cursor must not trap JSX open tag");
+      assert.match(r62RetOut, /https:\/\/example\.com/, "R62 #12: following JSX child URL must stay intact");
+
+      const r62BangDiv = "const v = x! / 2; // strip-me-bang\nconst d = x++ / 2; /* strip-me-inc */\n";
+      const r62BangOut = stripCommentsPreservingLines(r62BangDiv, { filePath: "R62Div.tsx" });
+      assert.doesNotMatch(r62BangOut, /strip-me-bang|strip-me-inc/, "R62 #12: postfix ++ and TS ! before / must not misparse regex");
+
+      const r62SfcTsx = [
+        '<script setup lang="tsx">',
+        "// js-comment-inside-tsx",
+        "const V = () => <div>https://example.com<span>ok</span></div>;",
+        "</script>",
+      ].join("\n");
+      const r62SfcOut = stripCommentsPreservingLines(r62SfcTsx, {
+        filePath: "R62.vue",
+        isMarkupSfc: true,
+        braceExprs: false,
+        mustacheExprs: true,
+      });
+      assert.doesNotMatch(r62SfcOut, /js-comment-inside-tsx/, "R62 #13: JS comment inside <script lang='tsx'> must still strip");
+      assert.match(r62SfcOut, /https:\/\/example\.com<span>ok<\/span>/, "R62 #13: JSX children inside <script lang='tsx'> must preserve URL");
+
+      assert.match(
+        extractImportantStyleSurfacePreservingLines('<div css="color: #ff00aa !important;" />\n', false, { filePath: "R62CssAttr.tsx" }),
+        /#ff00aa\s*!important/,
+        "R62 #1: extractImportantStyleSurfacePreservingLines must include quoted css='...' attribute"
       );
     }
 
