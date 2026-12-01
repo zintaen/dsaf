@@ -588,8 +588,12 @@ function countLocalOutdated(localState) {
 
 function resolveEffectiveCachePath(opts = {}) {
   if (opts.cachePath !== undefined) return opts.cachePath;
-  if (typeof opts.home === "string" && opts.home.trim() && !process.env.DSAF_UPDATE_CACHE && !process.env.DSAF_UPDATE_CACHE_DIR) {
-    return join(opts.home.trim(), ".dsaf", "update-check.json");
+  if (process.env.DSAF_UPDATE_CACHE || process.env.DSAF_UPDATE_CACHE_DIR) return undefined;
+  if (Object.prototype.hasOwnProperty.call(opts, "home") && opts.home !== undefined) {
+    if (typeof opts.home === "string" && opts.home.trim()) {
+      return join(opts.home.trim(), ".dsaf", "update-check.json");
+    }
+    return null;
   }
   return undefined;
 }
@@ -1220,6 +1224,36 @@ async function runSelfTest() {
       env: r64CliEnv,
     });
     assert.equal(r64CliOutdated.status, 1, "R64 #1: CLI --fail-if-outdated must read HOME/.dsaf/update-check.json");
+
+    // Round 65 (#2): explicit opts.home === "" or null must disable host HOME cache reads and writes
+    const savedEnvCache = process.env.DSAF_UPDATE_CACHE;
+    const savedEnvCacheDir = process.env.DSAF_UPDATE_CACHE_DIR;
+    const savedEnvHome = process.env.HOME;
+    delete process.env.DSAF_UPDATE_CACHE;
+    delete process.env.DSAF_UPDATE_CACHE_DIR;
+    process.env.HOME = r64DirtyHome;
+    try {
+      const r65HomeEmpty = await inspectProjectUpdates(r32WfRepo, { offline: true, home: "" });
+      assert.equal(r65HomeEmpty.cli.outdated, false, "R65 #2: opts.home='' must not fall back to host HOME cache");
+      assert.equal(r65HomeEmpty.cli.fromCache, false);
+      const r65HomeNull = await inspectProjectUpdates(r32WfRepo, { offline: true, home: null });
+      assert.equal(r65HomeNull.cli.outdated, false, "R65 #2: opts.home=null must not fall back to host HOME cache");
+      assert.equal(r65HomeNull.cli.fromCache, false);
+      const dirtyBeforeRun = readFileSync(join(r64DirtyHome, ".dsaf/update-check.json"), "utf8");
+      await runUpdate(r32WfRepo, { offline: false, check: true, home: "", fetchImpl: mockFetch });
+      assert.equal(
+        readFileSync(join(r64DirtyHome, ".dsaf/update-check.json"), "utf8"),
+        dirtyBeforeRun,
+        "R65 #2: opts.home='' must never overwrite host HOME cache"
+      );
+    } finally {
+      if (savedEnvHome === undefined) delete process.env.HOME;
+      else process.env.HOME = savedEnvHome;
+      if (savedEnvCache === undefined) delete process.env.DSAF_UPDATE_CACHE;
+      else process.env.DSAF_UPDATE_CACHE = savedEnvCache;
+      if (savedEnvCacheDir === undefined) delete process.env.DSAF_UPDATE_CACHE_DIR;
+      else process.env.DSAF_UPDATE_CACHE_DIR = savedEnvCacheDir;
+    }
 
     console.log("DSAF_UPDATE_SELF_TEST_PASSED (CLI check + skills + personas preserve + guardrails + workflows + MCP)");
     return 0;

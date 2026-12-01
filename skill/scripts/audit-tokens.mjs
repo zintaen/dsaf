@@ -595,19 +595,67 @@ function aliasTarget(value) {
   return m ? m[1].trim().replace(/\.\$root$/i, "") : null;
 }
 
-function pointerTarget(ref, byPath) {
-  if (typeof ref !== "string" || !ref.startsWith("#/")) return typeof ref === "string" ? ref : null;
+function traversePointerSubPath(rootObj, subSegs) {
+  let cur = rootObj;
+  for (const seg of subSegs) {
+    if (cur == null || typeof cur !== "object") return { found: false, value: undefined };
+    if (Array.isArray(cur)) {
+      if (!/^(?:0|[1-9]\d*)$/.test(seg)) return { found: false, value: undefined };
+      const idx = Number(seg);
+      if (idx >= cur.length) return { found: false, value: undefined };
+      cur = cur[idx];
+    } else {
+      if (!Object.prototype.hasOwnProperty.call(cur, seg)) return { found: false, value: undefined };
+      cur = cur[seg];
+    }
+  }
+  return { found: cur !== undefined, value: cur };
+}
+
+function resolveJsonPointerRef(ref, byPath) {
+  if (typeof ref !== "string" || !ref.startsWith("#/")) {
+    return { valid: typeof ref === "string", path: typeof ref === "string" ? ref : null, subPath: [], extSubPath: null };
+  }
   const segs = ref
     .slice(2)
     .split("/")
     .filter(Boolean)
     .map((p) => p.replaceAll("~1", "/").replaceAll("~0", "~"));
   for (let i = segs.length; i > 0; i--) {
-    if (i < segs.length && segs[i] !== "$value") continue;
     const candidate = segs.slice(0, i).filter((seg) => seg !== "$root").join(".");
-    if (byPath.has(candidate)) return candidate;
+    if (!byPath.has(candidate)) continue;
+    const tok = byPath.get(candidate);
+    const rest = segs.slice(i);
+    if (rest.length === 0) {
+      return { valid: true, path: candidate, subPath: [], extSubPath: null };
+    }
+    if (rest[0] === "$value" || rest[0] === "value") {
+      const sub = rest.slice(1);
+      if (sub.length === 0) return { valid: true, path: candidate, subPath: [], extSubPath: null };
+      const trav = traversePointerSubPath(tok?.value, sub);
+      return { valid: trav.found, path: candidate, subPath: sub, extSubPath: null };
+    }
+    if (rest[0] === "$extensions" || rest[0] === "extensions") {
+      const sub = rest.slice(1);
+      const trav = traversePointerSubPath(tok?.rawExtensions, sub);
+      return { valid: trav.found, path: candidate, subPath: [], extSubPath: sub };
+    }
+    break;
   }
   const cleanSegs = segs.filter((seg, idx) => seg !== "$root" && !(idx === segs.length - 1 && idx > 0 && seg === "$value"));
+  return { valid: false, path: cleanSegs.join("."), subPath: [], extSubPath: null };
+}
+
+function pointerTarget(ref, byPath) {
+  if (typeof ref !== "string" || !ref.startsWith("#/")) return typeof ref === "string" ? ref : null;
+  const info = resolveJsonPointerRef(ref, byPath);
+  if (info.valid) return info.path;
+  const segs = ref
+    .slice(2)
+    .split("/")
+    .filter(Boolean)
+    .map((p) => p.replaceAll("~1", "/").replaceAll("~0", "~"));
+  const cleanSegs = segs.filter((seg, idx) => seg !== "$root" && !(idx === segs.length - 1 && idx > 0 && (seg === "$value" || seg === "value")));
   return cleanSegs.join(".");
 }
 
@@ -2012,6 +2060,23 @@ function selectLightDarkBranches(cssStr, mode) {
   return cur;
 }
 
+function extractPointerValue(ref, byPath, mode = null) {
+  const info = resolveJsonPointerRef(ref, byPath);
+  if (!info.valid || !info.path) return undefined;
+  const tTok = byPath.get(info.path);
+  if (!tTok) return undefined;
+  if (info.extSubPath) {
+    const trav = traversePointerSubPath(tTok.rawExtensions, info.extSubPath);
+    return trav.found ? unwrapModeEntry(trav.value) : undefined;
+  }
+  if (info.subPath.length > 0) {
+    const baseVal = tTok.value != null ? tTok.value : resolveTokenModeValue(tTok, mode);
+    const trav = traversePointerSubPath(baseVal, info.subPath);
+    return trav.found ? trav.value : undefined;
+  }
+  return resolveTokenModeValue(tTok, mode);
+}
+
 function resolveColorRgba(val, byPath, stack = [], mode = null) {
   const pickModeTarget = (t) => {
     if (!t) return null;
@@ -2077,11 +2142,19 @@ function resolveColorRgba(val, byPath, stack = [], mode = null) {
   }
   if (val && typeof val === "object") {
     if (val.$ref) {
-      const pt = pickModeTarget(pointerTarget(val.$ref, byPath));
-      if (pt) {
-        const tTok = byPath.get(pt);
-        return resolveColorRgba(resolveTokenModeValue(tTok, mode), byPath, [...stack, pt], mode);
+      const ptrInfo = resolveJsonPointerRef(val.$ref, byPath);
+      if (ptrInfo.valid && ptrInfo.path && !stack.includes(ptrInfo.path)) {
+        if (ptrInfo.subPath.length > 0 || ptrInfo.extSubPath) {
+          const subVal = extractPointerValue(val.$ref, byPath, mode);
+          return subVal != null ? resolveColorRgba(subVal, byPath, [...stack, ptrInfo.path], mode) : null;
+        }
+        const pt = pickModeTarget(ptrInfo.path);
+        if (pt) {
+          const tTok = byPath.get(pt);
+          return resolveColorRgba(resolveTokenModeValue(tTok, mode), byPath, [...stack, pt], mode);
+        }
       }
+      return null;
     }
     if (Array.isArray(val.components) && val.components.length >= 3) {
       const cs = String(val.colorSpace || "srgb").toLowerCase();
@@ -2173,6 +2246,28 @@ export function analyzeDtcgModesAndContrast(source) {
   const leafModeParentRe =
     /(?:^|[._-])(?:bg|background|surface|canvas|card|panel|text|fg|foreground|ink|border|stroke|outline|ring|divider|shadow|icon|theme|mode)(?:\d+)?(?:$|[._-])/;
 
+  const customColorModeKeys = new Map();
+  const customModeCandidateSet = new Set();
+  for (const tok of tokens) {
+    const extModes = getTokenExtModes(tok);
+    if (!extModes) continue;
+    for (const mk of Object.keys(extModes)) {
+      const mkLow = mk.toLowerCase();
+      if (mkLow !== "light" && mkLow !== "dark") customModeCandidateSet.add(mkLow);
+    }
+  }
+  const customExplicitResolved = new Map();
+  const tokenHasScopedLightDarkPath = (pStr) => {
+    const parts = String(pStr || "").split(".");
+    const lowerPaths = getLowerTokenPathSet(byPath);
+    return parts.some((seg, sIdx) => {
+      const low = seg.toLowerCase();
+      if (low !== "light" && low !== "dark") return false;
+      if (sIdx < parts.length - 1) return true;
+      const opp = low === "light" ? "dark" : "light";
+      return lowerPaths.has([...parts.slice(0, sIdx), opp].join(".").toLowerCase());
+    });
+  };
   for (const tok of tokens) {
     const extModes = getTokenExtModes(tok);
     const lightExtKey = getModeKey(extModes, "light");
@@ -2181,6 +2276,21 @@ export function analyzeDtcgModesAndContrast(source) {
     const pushResolved = (modeName, rgba, isInv) => {
       if (rgba) resolvedColors.push({ path: tok.path, mode: modeName, rgb: [rgba[0], rgba[1], rgba[2]], alpha: rgba[3], isInvariant: isInv });
     };
+    if (extModes) {
+      for (const mk of Object.keys(extModes)) {
+        const mkLow = mk.toLowerCase();
+        if (mkLow === "light" || mkLow === "dark") continue;
+        const cVal = unwrapModeEntry(extModes[mk]);
+        const cRgba = cVal != null ? resolveColorRgba(cVal, byPath, [tok.path], mkLow) : null;
+        if (cRgba) {
+          if (!customColorModeKeys.has(mkLow)) customColorModeKeys.set(mkLow, new Set());
+          customColorModeKeys.get(mkLow).add(tok.path);
+          if (!customExplicitResolved.has(mkLow)) customExplicitResolved.set(mkLow, new Set());
+          customExplicitResolved.get(mkLow).add(tok.path);
+          pushResolved(mkLow, cRgba, false);
+        }
+      }
+    }
     if (hasThemeExtMode) {
       const lightVal = lightExtKey ? unwrapModeEntry(extModes[lightExtKey]) : tok.value ?? (tok.ref ? { $ref: tok.ref } : null);
       const darkVal = darkExtKey ? unwrapModeEntry(extModes[darkExtKey]) : tok.value ?? (tok.ref ? { $ref: tok.ref } : null);
@@ -2295,8 +2405,49 @@ export function analyzeDtcgModesAndContrast(source) {
     }
   }
 
+  const sortedCustomColorModes = [...customColorModeKeys.keys()].sort();
+  for (const cm of sortedCustomColorModes) {
+    const explicitSet = customExplicitResolved.get(cm) || new Set();
+    const cmKeySet = customColorModeKeys.get(cm);
+    for (const tok of tokens) {
+      if (explicitSet.has(tok.path) || tokenHasScopedLightDarkPath(tok.path)) continue;
+      const baseVal = tok.value ?? (tok.ref ? { $ref: tok.ref } : null);
+      if (baseVal == null) continue;
+      const cmRgba = resolveColorRgba(baseVal, byPath, [tok.path], cm);
+      if (!cmRgba) continue;
+      const baseRgba = resolveColorRgba(baseVal, byPath, [tok.path], null);
+      const differsFromBase = Boolean(
+        !baseRgba ||
+          cmRgba[0] !== baseRgba[0] ||
+          cmRgba[1] !== baseRgba[1] ||
+          cmRgba[2] !== baseRgba[2] ||
+          cmRgba[3] !== baseRgba[3]
+      );
+      if (differsFromBase) cmKeySet.add(tok.path);
+      resolvedColors.push({
+        path: tok.path,
+        mode: cm,
+        rgb: [cmRgba[0], cmRgba[1], cmRgba[2]],
+        alpha: cmRgba[3],
+        isInvariant: !differsFromBase,
+      });
+    }
+  }
+
   const missingInDark = [...lightKeys].filter((k) => !darkKeys.has(k)).sort();
   const missingInLight = [...darkKeys].filter((k) => !lightKeys.has(k)).sort();
+  const customModeAllKeys = new Set([...lightKeys, ...darkKeys]);
+  for (const cmSet of customColorModeKeys.values()) {
+    for (const k of cmSet) customModeAllKeys.add(k);
+  }
+  const customModes = sortedCustomColorModes.map((cm) => {
+    const ks = customColorModeKeys.get(cm) || new Set();
+    return {
+      mode: cm,
+      count: ks.size,
+      missing: [...customModeAllKeys].filter((k) => !ks.has(k)).sort(),
+    };
+  });
   const inverseSegRe = /(?:^|[._-])invers(?:e|ed)(?:$|[._-])/;
   const nonFillRe = /(?:^|[._-])(?:border|stroke|outline|ring|divider|shadow|icon)(?:\d+)?(?:$|[._-])/;
   const isNonFillPath = (p) => nonFillRe.test(stripCompSlug(splitCamel(p)));
@@ -2305,14 +2456,15 @@ export function analyzeDtcgModesAndContrast(source) {
   const subRoleRe = /(?:^|[._-])(container|subtle|soft|muted|tint|wash|lighter|darker|light|dark)(?=$|[._-])/gi;
   const stripModePath = (rawPath, mode, isInvariant) => {
     const np = splitCamel(rawPath);
-    if (!isInvariant && (mode === "light" || mode === "dark")) {
-      return np.replace(new RegExp(`(^|\\.)${mode}(?:\\.|$)`), (m, pre) => (pre && m.endsWith(".") ? pre : ""));
+    if (!isInvariant && mode && mode !== "default") {
+      const escMode = String(mode).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      return np.replace(new RegExp(`(^|\\.)${escMode}(?:\\.|$)`), (m, pre) => (pre && m.endsWith(".") ? pre : ""));
     }
     return np;
   };
   const sameStrSet = (a, b) => a.size === b.size && [...a].every((x) => b.has(x));
   const modeFlags = new Map();
-  for (const mName of ["default", "light", "dark"]) {
+  for (const mName of ["default", "light", "dark", ...sortedCustomColorModes]) {
     const modeCols = resolvedColors.filter((c) => {
       if (c.mode !== mName) return false;
       const np = splitCamel(c.path);
@@ -2526,6 +2678,7 @@ export function analyzeDtcgModesAndContrast(source) {
       darkCount: darkKeys.size,
       missingInDark,
       missingInLight,
+      ...(customModes.length > 0 ? { customModes } : {}),
     },
     contrast: {
       pairsEvaluated: pairs.length,
@@ -2650,16 +2803,25 @@ function maskCssSelectorHeadersInRange(chars, src, start, end) {
         }
       }
       const hdr = src.slice(headerStart, i);
-      let hasOutsideHash = false;
-      for (let k = headerStart; k < i; k++) {
-        if (src[k] === "#" && !inInterp(k)) {
-          hasOutsideHash = true;
-          break;
+      const hdrTrim = hdr.trimStart();
+      if (!/^@(?:mixin|function|include|each|if|else\s+if|while|for)\b/i.test(hdrTrim)) {
+        let shouldMaskHdr = false;
+        if (/^@supports\b/i.test(hdrTrim)) {
+          shouldMaskHdr = true;
+        } else if (/^@container\b/i.test(hdrTrim)) {
+          shouldMaskHdr = !/\bstyle\s*\(/i.test(hdrTrim);
+        } else {
+          for (let k = headerStart; k < i; k++) {
+            if (src[k] === "#" && !inInterp(k)) {
+              shouldMaskHdr = true;
+              break;
+            }
+          }
         }
-      }
-      if (!/^[\s]*$/.test(hdr) && (hasOutsideHash || /^\s*@(?:supports|container)\b/i.test(hdr))) {
-        for (let k = headerStart; k < i; k++) {
-          if (chars[k] !== "\n" && !inInterp(k)) chars[k] = " ";
+        if (shouldMaskHdr && !/^[\s]*$/.test(hdr)) {
+          for (let k = headerStart; k < i; k++) {
+            if (chars[k] !== "\n" && !inInterp(k)) chars[k] = " ";
+          }
         }
       }
       headerStart = i + 1;
@@ -7459,8 +7621,10 @@ function runSelfTest() {
         lchZero: { $type: "color", $value: { colorSpace: "lch", components: [60, 0, 30] } },
       },
     });
-    const r45Pairs = Object.fromEntries(r45NegChromaContrast.contrast.samplePairs.map((p) => [p.pair, p.wcagRatio]));
+    const r45Pairs = Object.fromEntries(r45NegChromaContrast.contrast.samplePairs.map((p) => [`${p.fg} vs ${p.bg}`, p.wcagRatio]));
+    assert.ok(Number.isFinite(r45Pairs["text.ok vs surface.bg"]), "R45 A2-L1: text.ok pair must be finite");
     assert.equal(r45Pairs["text.ok vs surface.bg"], r45Pairs["text.okZero vs surface.bg"], "R45 A2-L1: W3C oklch negative C must match C=0");
+    assert.ok(Number.isFinite(r45Pairs["text.lchNeg vs surface.bg"]), "R45 A2-L1: text.lchNeg pair must be finite");
     assert.equal(r45Pairs["text.lchNeg vs surface.bg"], r45Pairs["text.lchZero vs surface.bg"], "R45 A2-L1: W3C lch negative C must match C=0");
 
     // Round 46 (A2-M2 cross-file root $type isolation, A2-M3 TW arb color()/color-mix/light-dark, A2-M4 @theme v4 namespaces, A2-L8 display-p3-linear):
@@ -8233,6 +8397,73 @@ function runSelfTest() {
         r64CrossRes.dtcg.missingTypeIssues.map((i) => i.path),
         ["base.sm"],
         "R64 #6: only untyped source token base.sm should report missing_type"
+      );
+    }
+
+    // Round 65 (#4 @supports vs @container/@include, #9 JSON pointer sub-path exactness, #13 custom modes parity & contrast)
+    {
+      const r65CssSupDir = join(scratch, "r65-css-sup");
+      mkdirSync(r65CssSupDir, { recursive: true });
+      writeFileSync(join(r65CssSupDir, "ok.css"), "@supports (color: #ff00aa) { .a { color: var(--fg); } }\n");
+      assert.equal(scanTarget(r65CssSupDir).drift.hardcodedColorHits, 0, "R65 #4: @supports color prelude must stay clean");
+
+      const r65CssBadDir = join(scratch, "r65-css-bad");
+      mkdirSync(r65CssBadDir, { recursive: true });
+      writeFileSync(
+        join(r65CssBadDir, "bad.scss"),
+        "@container style(color: #ff00aa) { .a { color: var(--fg); } }\n@include chip(#ff00aa) { color: var(--fg); }\n"
+      );
+      assert.ok(
+        scanTarget(r65CssBadDir).drift.hardcodedColorHits >= 2,
+        "R65 #4: @container style() and @include block preludes with hex colors must be flagged"
+      );
+
+      const r65PtrContrast = analyzeDtcgModesAndContrast({
+        palette: {
+          accent: { $type: "color", $value: "#ffffff", $extensions: { modes: { dark: "#000000" } } },
+        },
+        surface: {
+          bg: { $type: "color", $ref: "#/palette/accent/$extensions/modes/dark" },
+          badPtr: { $type: "color", $ref: "#/palette/accent/$extensions/modes/missing" },
+        },
+        text: {
+          fg: { $type: "color", $value: "#ffffff" },
+        },
+      });
+      const r65BgPairs = r65PtrContrast.contrast.samplePairs.filter((p) => p.bg === "surface.bg");
+      assert.equal(
+        r65BgPairs.length,
+        2,
+        "R65 #9: valid JSON pointer to $extensions.modes.dark must evaluate in light and dark modes"
+      );
+      assert.ok(
+        r65BgPairs.every((p) => p.wcagRatio === 21),
+        "R65 #9: resolved pointer must equal #000000 against #ffffff (21:1)"
+      );
+      assert.equal(
+        r65PtrContrast.contrast.samplePairs.filter((p) => p.bg === "surface.badPtr").length,
+        0,
+        "R65 #9: missing pointer sub-path must return null rather than falling back to base #ffffff"
+      );
+
+      const r65CustomModes = analyzeDtcgModesAndContrast({
+        surface: {
+          bg: { $type: "color", $value: "#ffffff", $extensions: { modes: { dark: "#0f172a", "high-contrast": "#000000" } } },
+          panel: { $type: "color", $value: "{surface.bg}" },
+        },
+        text: {
+          primary: { $type: "color", $value: "#111827", $extensions: { modes: { dark: "#f8fafc", "high-contrast": "#ffffff" } } },
+          subtle: { $type: "color", $value: "#334155", $extensions: { modes: { dark: "#cbd5e1" } } },
+        },
+      });
+      assert.equal(r65CustomModes.parity.hasModes, true);
+      assert.ok(Array.isArray(r65CustomModes.parity.customModes), "R65 #13: customModes parity report must exist");
+      const hcMeta = r65CustomModes.parity.customModes.find((m) => m.mode === "high-contrast");
+      assert.ok(hcMeta, "R65 #13: high-contrast custom mode must be tracked");
+      assert.ok(hcMeta.missing.includes("text.subtle"), "R65 #13: token lacking high-contrast override must appear in missing");
+      assert.ok(
+        r65CustomModes.contrast.failingPairs.some((p) => p.mode === "high-contrast" && p.fg === "text.subtle" && p.bg === "surface.panel"),
+        "R65 #13: high-contrast contrast failure through transitive alias must be detected"
       );
     }
 

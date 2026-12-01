@@ -4898,29 +4898,8 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
       if (cssQuote) {
         if (ch === cssQuote || ch === "\n") cssQuote = null;
       } else if (ch === "/" && sForCtx[i + 1] === "*") {
-        let ci = i + 2;
-        while (ci < sForCtx.length) {
-          if (sForCtx[ci] === "\\") {
-            ci = advanceTemplateEscapeOutsideQuote(sForCtx, ci, sForCtx.length);
-            continue;
-          }
-          if (sForCtx[ci] === "$" && sForCtx[ci + 1] === "{") {
-            const endE = findBalancedDelimEndSimple(sForCtx, ci + 1, "{", "}");
-            if (endE === -1) {
-              ci = sForCtx.length;
-              break;
-            }
-            ci = endE + 1;
-            continue;
-          }
-          if (sForCtx[ci] === "`") break;
-          if (sForCtx[ci] === "*" && sForCtx[ci + 1] === "/") {
-            ci += 2;
-            break;
-          }
-          ci++;
-        }
-        i = ci;
+        const endC = findTemplateBlockCommentEnd(sForCtx, i, sForCtx.length, true);
+        i = endC === -1 ? sForCtx.length : endC;
         continue;
       } else if (ch === '"' || ch === "'") {
         cssQuote = ch;
@@ -4942,6 +4921,26 @@ function advanceTemplateEscapeOutsideQuote(s, idx, end) {
     return idx + (bs % 4 === 0 ? bs : bs + 1);
   }
   return idx + (bs % 2 === 1 && idx + bs < end ? bs + 1 : bs);
+}
+
+function findTemplateBlockCommentEnd(s, startIdx, endLimit = s.length, stopAtBacktick = false) {
+  let ci = startIdx + 2;
+  while (ci < endLimit) {
+    if (s[ci] === "\\") {
+      ci = advanceTemplateEscapeOutsideQuote(s, ci, endLimit);
+      continue;
+    }
+    if (s[ci] === "$" && s[ci + 1] === "{") {
+      const endE = findBalancedDelimEndSimple(s, ci + 1, "{", "}");
+      if (endE === -1 || endE >= endLimit) return -1;
+      ci = endE + 1;
+      continue;
+    }
+    if (stopAtBacktick && s[ci] === "`") return ci;
+    if (s[ci] === "*" && s[ci + 1] === "/") return ci + 2;
+    ci++;
+  }
+  return -1;
 }
 
 export function stripCssCommentsInTemplatePreservingLines(tplText) {
@@ -4982,8 +4981,8 @@ export function stripCssCommentsInTemplatePreservingLines(tplText) {
       continue;
     }
     if (ch === "/" && s[i + 1] === "*") {
-      const endC = s.indexOf("*/", i + 2);
-      const stopC = endC === -1 ? s.length : endC + 2;
+      const endC = findTemplateBlockCommentEnd(s, i, s.length, false);
+      const stopC = endC === -1 ? s.length : endC;
       maskRangePreservingLines(chars, i, stopC);
       i = stopC - 1;
     }
@@ -5336,6 +5335,37 @@ export function assertWritableOutputFile(targetPath, label = "--out", opts = {})
 
 export function assertWritableOutputDir(targetPath, label = "--out", opts = {}) {
   return assertWritableOutputTarget(targetPath, "dir", label, opts);
+}
+
+export function unwrapStaticJsPropKey(rawKey, findBalFn = null) {
+  const k = String(rawKey || "").trim();
+  if (!k) return "";
+  const bal = findBalFn || ((str, oi, oc, cc) => findBalancedDelimEndSimple(str, oi, oc, cc, false));
+  if (k.startsWith("[") && bal(k, 0, "[", "]") === k.length - 1) {
+    let innerKey = k.slice(1, -1).trim();
+    while (innerKey) {
+      const cut = stripTrailingTsCastEnd(innerKey, 0, innerKey.length, bal);
+      if (cut !== innerKey.length) {
+        innerKey = innerKey.slice(0, cut).trim();
+        continue;
+      }
+      if (innerKey.startsWith("(") && bal(innerKey, 0, "(", ")") === innerKey.length - 1) {
+        innerKey = innerKey.slice(1, -1).trim();
+        continue;
+      }
+      break;
+    }
+    const staticStrM = /^(?:"((?:\\.|[^"\\\n])*)"|'((?:\\.|[^'\\\n])*)'|`((?:\\.|[^`\\$]|\$(?!\{))*)`)$/.exec(innerKey);
+    if (staticStrM) {
+      return (staticStrM[1] ?? staticStrM[2] ?? staticStrM[3] ?? "").replace(/\\(.)/g, "$1");
+    }
+    return k;
+  }
+  const litM = /^(?:"((?:\\.|[^"\\\n])*)"|'((?:\\.|[^'\\\n])*)')$/.exec(k);
+  if (litM) {
+    return (litM[1] ?? litM[2] ?? "").replace(/\\(.)/g, "$1");
+  }
+  return k;
 }
 
 export function stripTrailingTsCastEnd(str, start, end, findBalFn = null) {
@@ -6426,9 +6456,8 @@ export function parseInlineIgnores(raw, options = {}) {
         continue;
       }
       if (ch === "/" && cleaned[p + 1] === "*") {
-        const closeC = cleaned.indexOf("*/", p + 2);
-        if (closeC !== -1 && closeC + 2 <= tr.contentEnd) {
-          const cStop = closeC + 2;
+        const cStop = findTemplateBlockCommentEnd(cleaned, p, tr.contentEnd, false);
+        if (cStop !== -1) {
           if (!seenStarts.has(p)) {
             seenStarts.add(p);
             allTokens.push({ kind: "block", text: s.slice(p, cStop), start: p, end: cStop });
@@ -9576,6 +9605,44 @@ function runSelfTest() {
         /keep/,
         "R64 #14: TypeScript extends keyword immediately before single quote must treat string literally"
       );
+    }
+
+    // Round 65 (#6 computed static prop keys, #16 template CSS block comments across quotes/interpolations, #17 template ignore directives)
+    {
+      assert.equal(unwrapStaticJsPropKey('["text-red-500"]'), "text-red-500", "R65 #6: bracketed string key");
+      assert.equal(unwrapStaticJsPropKey('[("bg-[#fff]") as const]'), "bg-[#fff]", "R65 #6: bracketed as const key");
+      assert.equal(unwrapStaticJsPropKey('[("p-4" satisfies string)]'), "p-4", "R65 #6: bracketed satisfies key");
+      assert.equal(unwrapStaticJsPropKey("[`m-2`]"), "m-2", "R65 #6: bracketed static template key");
+      assert.equal(unwrapStaticJsPropKey("[`m-${x}`]"), "[`m-${x}`]", "R65 #6: dynamic template key stays unchanged");
+
+      const r65TplMasked = stripCssCommentsInTemplatePreservingLines(
+        "/* outer */ .a {\n  content: '/* keep */';\n  color: /* inner ${x} */ red !important;\n} /* ${y} */\n"
+      );
+      assert.match(r65TplMasked, /\/\* keep \*\//, "R65 #16: quoted CSS string must preserve literal comment text");
+      assert.doesNotMatch(r65TplMasked, /\bouter\b|\binner\b/, "R65 #16: real CSS comments with ${} must be stripped");
+      assert.match(r65TplMasked, /!important/, "R65 #16: !important after commented ${} must remain");
+      assert.equal(r65TplMasked.split("\n").length, 5, "R65 #16: line count must be preserved");
+
+      const r65ImportantSurf = extractImportantStyleSurfacePreservingLines(
+        "const A = styled.div`/* unclosed`;\nconst B = styled.div`color: red !important;`;\n",
+        false,
+        { filePath: "Comp.tsx" }
+      );
+      assert.match(r65ImportantSurf, /!important/, "R65 #16: unclosed template comment must stop at backtick");
+
+      const r65Ignores = parseInlineIgnores(
+        [
+          "const Box = styled.div`",
+          "  /* prep ${x} */ content: '/* dsaf-ignore dsaf/important-override -- fake in string */';",
+          "  /* dsaf-ignore dsaf/important-override -- intentional override */",
+          "  color: red !important;",
+          "`;",
+        ].join("\n"),
+        { filePath: "Box.tsx" }
+      );
+      assert.equal(r65Ignores.length, 1, "R65 #17: parseInlineIgnores must detect template ignore outside quoted CSS string");
+      assert.equal(r65Ignores[0].ruleId, "dsaf/important-override");
+      assert.equal(r65Ignores[0].targetLine, 4);
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

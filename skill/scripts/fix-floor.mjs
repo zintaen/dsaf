@@ -34,6 +34,7 @@ import {
   isUnmutedAutoplayVideo,
   maskAtApplyDeclsPreservingLines,
   maskCssQuotedStringsPreservingLines,
+  scanUiContent,
   splitTailwindVariants,
   stripCssParens,
   stripNotPseudo,
@@ -1628,6 +1629,46 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
 
   if (edits.length === 0 && skipped.length === 0) return null;
   const { content: newContent, applied } = applyReplacements(raw, edits);
+  if (newContent !== raw && skipped.length > 0) {
+    const remaining = scanUiContent(newContent, relDisplay, { tier: "floor", externalCssBlocks }).active.filter(
+      (f) => !ruleFilter || ruleFilter.has(f.ruleId)
+    );
+    if (remaining.length === 0) {
+      skipped.length = 0;
+    } else {
+      const shiftedLineAt = (origLine) => {
+        let origOff = 0;
+        if (origLine > 1) {
+          let ln = 1;
+          origOff = raw.length;
+          for (let k = 0; k < raw.length; k++) {
+            if (raw[k] === "\n") {
+              ln++;
+              if (ln === origLine) {
+                origOff = k + 1;
+                break;
+              }
+            }
+          }
+        }
+        let delta = 0;
+        for (const ed of applied) {
+          if (ed.end <= origOff) {
+            delta += (ed.replacement.split("\n").length - 1) - (raw.slice(ed.start, ed.end).split("\n").length - 1);
+          }
+        }
+        return origLine + delta;
+      };
+      for (let si = skipped.length - 1; si >= 0; si--) {
+        const sk = skipped[si];
+        const shiftedLine = shiftedLineAt(sk.line);
+        const ruleRem = remaining.filter((f) => f.ruleId === sk.ruleId);
+        if (ruleRem.length === 0 || !ruleRem.some((f) => Math.abs(f.line - shiftedLine) <= 25)) {
+          skipped.splice(si, 1);
+        }
+      }
+    }
+  }
   return {
     file: absFile,
     rel: relDisplay,
@@ -3176,6 +3217,24 @@ function runSelfTest() {
       const r63HtmlRes = applyFloorFixes(r63HtmlFile, { dryRun: false });
       assert.equal(r63HtmlRes.beforeFloor, 3, "R63 #4: uppercase HTML CLASS= must detect 3 Floor issues");
       assert.equal(r63HtmlRes.afterFloor, 0, "R63 #4: uppercase HTML CLASS= must be cleanly remediated");
+
+      // R65 #8: resolved rules must not emit stale manualSkipped entries when afterFloor === 0
+      const r65ImpDup = join(r63Dir, "apply-imp-dup.css");
+      writeFileSync(r65ImpDup, ".btn { @apply outline-none !outline-none; box-shadow: none !important; }\n");
+      const r65ImpDupRes = applyFloorFixes(r65ImpDup, { dryRun: false });
+      assert.equal(r65ImpDupRes.afterFloor, 0, "R65 #8: !outline-none remediation must leave afterFloor=0");
+      assert.equal(r65ImpDupRes.patchesApplied, 1);
+      assert.deepEqual(r65ImpDupRes.manualSkipped, [], "R65 #8: resolved rule must not report stale manualSkipped");
+
+      const r65ImpReset = join(r63Dir, "apply-imp-reset.css");
+      writeFileSync(
+        r65ImpReset,
+        ".btn {\n  @apply focus:outline-none focus-visible:outline-none;\n  outline-color: transparent !important;\n}\n"
+      );
+      const r65ImpResetRes = applyFloorFixes(r65ImpReset, { dryRun: false });
+      assert.equal(r65ImpResetRes.afterFloor, 0, "R65 #8: focus-visible:ring-2 remediation must leave afterFloor=0");
+      assert.equal(r65ImpResetRes.patchesApplied, 1);
+      assert.deepEqual(r65ImpResetRes.manualSkipped, [], "R65 #8: resolved focus-ring rule must not report stale !important manualSkipped");
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

@@ -43,6 +43,7 @@ import {
   maskCssQuotedStringsPreservingLines,
   maskProseAndDocStringsPreservingLines,
   maskRangePreservingLines,
+  unwrapStaticJsPropKey,
   offsetToLine,
   scanMarkupContexts,
   skipJsRegexInExpr,
@@ -3875,7 +3876,7 @@ export function extractClassAttributes(src, options = {}) {
           if (aeL >= aeR || s.startsWith("...", aeL)) continue;
           const acIdx = findTopLevelColonInSpan(aeL, aeR);
           if (acIdx === -1) continue;
-          const aKey = s.slice(aeL, acIdx).trim().replace(/^["']|["']$/g, "");
+          const aKey = unwrapStaticJsPropKey(s.slice(aeL, acIdx));
           if (aKey === "class" || aKey === "className") {
             scanCvaVariantArg(acIdx + 1, aeR, baseSib, false);
           }
@@ -3910,7 +3911,7 @@ export function extractClassAttributes(src, options = {}) {
           if (eL >= eR || s.startsWith("...", eL)) continue;
           const cIdx = findTopLevelColonInSpan(eL, eR);
           if (cIdx === -1) continue;
-          const rawKey = s.slice(eL, cIdx).trim().replace(/^["']|["']$/g, "");
+          const rawKey = unwrapStaticJsPropKey(s.slice(eL, cIdx));
           if (isTopConfig && rawKey === "defaultVariants") continue;
           if (isTopConfig && (rawKey === "compoundVariants" || rawKey === "compoundSlots")) {
             scanCompoundArr(cIdx + 1, eR, baseSib);
@@ -3931,11 +3932,12 @@ export function extractClassAttributes(src, options = {}) {
     let helperCursor = 0;
     for (const hm of s.matchAll(/(?<![a-zA-Z0-9_$.])(cn|clsx|cx|twMerge|twJoin|classNames|classnames|cva|tv)\b/g)) {
       if (hm.index < helperCursor || insideAttr(hm.index) || isHelperBlockedPos(hm.index)) continue;
-      if (/\bfunction\s+$/.test(s.slice(Math.max(0, hm.index - 20), hm.index))) continue;
+      if (/\bfunction\s*\*?\s*$/.test(s.slice(Math.max(0, hm.index - 24), hm.index))) continue;
       const openP = skipOptionalTsGenericAt(hm.index + hm[0].length);
       if (openP === -1 || s[openP] !== "(") continue;
       const closeP = findBalancedDelimEnd(openP, "(", ")");
       if (closeP === -1) continue;
+      if (isNonCallHelperDecl(s, hm.index, openP, closeP, (str, oi, oc, cc) => findBalancedDelimEnd(oi, oc, cc))) continue;
       const args = splitTopLevelSpan(openP + 1, closeP, ",");
       const isCva = hm[1] === "cva";
       const isTv = hm[1] === "tv";
@@ -3962,7 +3964,7 @@ export function extractClassAttributes(src, options = {}) {
             if (eL >= eR || s.startsWith("...", eL)) continue;
             const cIdx = findTopLevelColonInSpan(eL, eR);
             if (cIdx === -1) continue;
-            const rawKey = s.slice(eL, cIdx).trim().replace(/^["']|["']$/g, "");
+            const rawKey = unwrapStaticJsPropKey(s.slice(eL, cIdx));
             topEnts.push({ rawKey, cIdx, eR });
           }
           const baseEnt = topEnts.find((e) => e.rawKey === "base");
@@ -4101,6 +4103,7 @@ export function isStaticallyFalsySvelteExpr(rawExpr) {
   const e = stripOuter(rawExpr);
   if (!e) return false;
   if (/^(?:false|null|undefined|0|""|''|``|!true|!1|!\s*\[\s*\])$/.test(e)) return true;
+  const topOrs = [];
   const topAnds = [];
   let q = null;
   let p = 0;
@@ -4110,6 +4113,7 @@ export function isStaticallyFalsySvelteExpr(rawExpr) {
   let colPos = -1;
   let td = 0;
   let lastSig = "";
+  let orStart = 0;
   let partStart = 0;
   for (let k = 0; k < e.length; k++) {
     const c = e[k];
@@ -4162,6 +4166,10 @@ export function isStaticallyFalsySvelteExpr(rawExpr) {
       } else if (c === ":" && td > 0) {
         td--;
         if (td === 0) colPos = k;
+      } else if (((c === "|" && e[k + 1] === "|") || (c === "?" && e[k + 1] === "?")) && td === 0) {
+        topOrs.push(e.slice(orStart, k));
+        orStart = k + 2;
+        k++;
       } else if (c === "&" && e[k + 1] === "&" && td === 0) {
         topAnds.push(e.slice(partStart, k));
         partStart = k + 2;
@@ -4172,6 +4180,10 @@ export function isStaticallyFalsySvelteExpr(rawExpr) {
   }
   if (qPos !== -1 && colPos !== -1) {
     return isStaticallyFalsySvelteExpr(e.slice(qPos + 1, colPos)) && isStaticallyFalsySvelteExpr(e.slice(colPos + 1));
+  }
+  if (topOrs.length > 0) {
+    topOrs.push(e.slice(orStart));
+    return topOrs.every((seg) => isStaticallyFalsySvelteExpr(seg));
   }
   if (topAnds.length > 0) {
     topAnds.push(e.slice(partStart));
@@ -9056,20 +9068,126 @@ export function scanUiContent(raw, filePath, options = {}) {
       };
       const extractCssInJsObjectGroup = (spanStart, spanEnd, rootInKeyframes = false) => {
         const nodes = [];
+        const collectNestedObjSpans = (spanS, spanE, inCondBranch = false) => {
+          let l = spanS;
+          let r = spanE;
+          while (true) {
+            while (l < r && /\s/.test(nonStyleClean[l])) l++;
+            while (r > l && /\s/.test(nonStyleClean[r - 1])) r--;
+            const nextR = stripTrailingTsCastEnd(nonStyleClean, l, r);
+            if (nextR !== r) {
+              r = nextR;
+              continue;
+            }
+            if (l < r && nonStyleClean[l] === "(" && findBal(nonStyleClean, l, "(", ")") === r - 1) {
+              l++;
+              r--;
+              continue;
+            }
+            break;
+          }
+          if (l >= r) return [];
+          let qPos = -1;
+          let colonPos = -1;
+          let qDepth = 0;
+          let p = 0;
+          let b = 0;
+          let br = 0;
+          let q = null;
+          let lastSig = "";
+          const parenStack = [];
+          const logicSplits = [];
+          for (let k = l; k < r; k++) {
+            const c = nonStyleClean[k];
+            if (q) {
+              if (c === "\\" && k + 1 < r) { k++; continue; }
+              if (q === "`" && c === "$" && k + 1 < r && nonStyleClean[k + 1] === "{") {
+                const se = findBal(nonStyleClean, k + 1, "{", "}");
+                if (se !== -1 && se < r) { lastSig = "}"; k = se; continue; }
+              }
+              if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
+              continue;
+            }
+            const reEnd = skipJsRegexInExpr(nonStyleClean, k, lastSig, l);
+            if (reEnd !== -1 && reEnd <= r) { k = reEnd - 1; lastSig = "/"; continue; }
+            if (c === '"' || c === "'" || c === "`") { q = c; continue; }
+            if (c === "(") {
+              parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(nonStyleClean.slice(Math.max(l, k - 16), k)));
+              p++;
+              lastSig = "(";
+              continue;
+            }
+            if (c === ")") {
+              p = Math.max(0, p - 1);
+              lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+              continue;
+            }
+            if (c === "[") { b++; lastSig = "["; continue; }
+            if (c === "]") { b = Math.max(0, b - 1); lastSig = "]"; continue; }
+            if (c === "{") { br++; lastSig = "{"; continue; }
+            if (c === "}") { br = Math.max(0, br - 1); lastSig = "}"; continue; }
+            if (p === 0 && b === 0 && br === 0) {
+              if (c === "?" && nonStyleClean[k + 1] === "?" && k + 1 < r) {
+                logicSplits.push(k);
+                lastSig = "?";
+                k++;
+              } else if (c === "?" && nonStyleClean[k + 1] !== "?" && nonStyleClean[k + 1] !== ".") {
+                if (qPos === -1) qPos = k;
+                qDepth++;
+                lastSig = "?";
+              } else if (c === ":" && qDepth > 0) {
+                qDepth--;
+                if (qDepth === 0) {
+                  colonPos = k;
+                  break;
+                }
+                lastSig = ":";
+              } else if (((c === "&" && nonStyleClean[k + 1] === "&") || (c === "|" && nonStyleClean[k + 1] === "|")) && k + 1 < r) {
+                logicSplits.push(k);
+                lastSig = c;
+                k++;
+              } else if (!/\s/.test(c)) {
+                lastSig = c;
+              }
+            } else if (!/\s/.test(c)) {
+              lastSig = c;
+            }
+          }
+          if (qPos !== -1 && colonPos !== -1) {
+            return [
+              ...collectNestedObjSpans(qPos + 1, colonPos, true),
+              ...collectNestedObjSpans(colonPos + 1, r, true),
+            ];
+          }
+          if (logicSplits.length > 0) {
+            const spans = [];
+            let curS = l;
+            for (const opIdx of logicSplits) {
+              spans.push(...collectNestedObjSpans(curS, opIdx, true));
+              curS = opIdx + 2;
+            }
+            spans.push(...collectNestedObjSpans(curS, r, true));
+            return spans;
+          }
+          if (nonStyleClean[l] === "{" && findBal(nonStyleClean, l, "{", "}") === r - 1) {
+            return [{ start: l + 1, end: r - 1, isCondBranch: inCondBranch }];
+          }
+          return [];
+        };
         const collectObj = (sStart, sEnd, selectorPath, conds, inKeyframes) => {
           const entries = parseJsObjectEntries(sStart, sEnd);
           const decls = [];
           for (const ent of entries) {
-            if (ent.rhs.startsWith("{") && ent.rhs.endsWith("}")) {
-              const subOpen = nonStyleClean.indexOf("{", ent.rhsStart);
-              const subClose = findBal(nonStyleClean, subOpen, "{", "}");
-              if (subClose !== -1 && subClose <= ent.rhsEnd) {
-                const rawSel = ent.key.trim();
-                const isKf = inKeyframes || /^@(?:-webkit-|-moz-)?keyframes\b/i.test(rawSel);
-                const isCond = /^@(?:media|supports|container|document|scope)\b/i.test(rawSel) && !/^@media\s+(?:all|screen)\s*$/i.test(rawSel);
-                const nextConds = isCond ? [...conds, rawSel.replace(/\s+/g, " ").toLowerCase()] : conds;
-                const nextSel = rawSel.startsWith("@") ? selectorPath : resolveNestedSelector(selectorPath || ".dsaf-styled-root", rawSel);
-                collectObj(subOpen + 1, subClose, nextSel, nextConds, isKf);
+            const nestedSpans = collectNestedObjSpans(ent.rhsStart, ent.rhsEnd, false);
+            if (nestedSpans.length > 0) {
+              const rawSel = ent.key.trim();
+              const isKf = inKeyframes || /^@(?:-webkit-|-moz-)?keyframes\b/i.test(rawSel);
+              const isCond = /^@(?:media|supports|container|document|scope)\b/i.test(rawSel) && !/^@media\s+(?:all|screen)\s*$/i.test(rawSel);
+              const baseConds = isCond ? [...conds, rawSel.replace(/\s+/g, " ").toLowerCase()] : conds;
+              const nextSel = rawSel.startsWith("@") ? selectorPath : resolveNestedSelector(selectorPath || ".dsaf-styled-root", rawSel);
+              for (const sp of nestedSpans) {
+                const branchConds = sp.isCondBranch ? [...baseConds, `__dsaf_cond_branch_${sp.start}`] : baseConds;
+                collectObj(sp.start, sp.end, nextSel, branchConds, isKf);
               }
               continue;
             }
@@ -10326,7 +10444,10 @@ export function scanUiContent(raw, filePath, options = {}) {
               interpDepth++;
             } else {
               const hdr = cssStr.slice(hStart, i);
-              if (hdr.includes("#") || /^\s*@(?:supports|container)\b/i.test(hdr)) {
+              const hdrTrim = hdr.trimStart();
+              if (/^@supports\b/i.test(hdrTrim)) {
+                maskRangePreservingLines(chars, hStart, i);
+              } else if (!/^@(?:mixin|function|include|each|if|else\s+if|while|for|container)\b/i.test(hdrTrim) && hdr.includes("#")) {
                 maskRangePreservingLines(chars, hStart, i);
               }
               hStart = i + 1;
@@ -14403,6 +14524,83 @@ function runSelfTest() {
         r64StyleJsx.active.map((f) => f.ruleId).sort(),
         ["dsaf/hardcoded-color", "dsaf/important-override"],
         "R64 #10: <style jsx> with escaped quote in template CSS string must still catch color and !important"
+      );
+      // Round 65 (#3 conditional CSS-in-JS focus branches, #4 @supports vs @container/@include, #6 computed static keys, #7 non-call helper decls)
+      const r65CondFocus = scanUiContent(
+        'const Box = styled.div({ "&:focus": cond ? { outline: "none" } : { outline: "none", boxShadow: "0 0 0 2px var(--ring)" } });\n',
+        "R65CondFocus.tsx",
+        { tier: "all" }
+      );
+      assert.ok(
+        r65CondFocus.active.some((f) => f.ruleId === "dsaf/no-outline-none-naked"),
+        "R65 #3: conditional CSS-in-JS focus branch omitting fallback must fail Floor"
+      );
+      const r65CondClean = scanUiContent(
+        'const Ok = styled.div({ "&:focus": cond ? { outline: "2px solid var(--ring)" } : { outline: "none", boxShadow: "0 0 0 2px var(--ring)" } });\n',
+        "R65CondClean.tsx",
+        { tier: "all" }
+      );
+      assert.equal(
+        r65CondClean.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length,
+        0,
+        "R65 #3: valid conditional focus branches must stay clean"
+      );
+      assert.equal(
+        scanUiContent("@supports (color: #ff00aa) { .a { color: var(--fg); } }\n", "r65Supports.css", { tier: "all" }).active.length,
+        0,
+        "R65 #4: @supports prelude color syntax check must stay clean"
+      );
+      assert.equal(
+        scanUiContent("@container style(color: #ff00aa) { .a { color: var(--fg); } }\n", "r65Container.css", { tier: "all" })
+          .active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length,
+        1,
+        "R65 #4: @container style() hardcoded color must be flagged"
+      );
+      assert.equal(
+        scanUiContent("@include chip(#ff00aa) { color: var(--fg); }\n", "r65Include.scss", { tier: "all" })
+          .active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length,
+        1,
+        "R65 #4: @include block with hardcoded color arg must be flagged"
+      );
+      assert.equal(
+        scanUiContent(
+          'const b = tv({ base: "px-2", [("defaultVariants") as const]: { tone: "bg-[#ff00aa]" }, variants: { t: { a: "px-2" } } });\n',
+          "R65CvaClean.tsx",
+          { tier: "all" }
+        ).active.length,
+        0,
+        "R65 #6: tv computed static ['defaultVariants'] as const must be skipped"
+      );
+      assert.equal(
+        scanUiContent(
+          'const b = cva("px-2", { compoundVariants: [{ tone: "a", [("className") as const]: "bg-[#ff00aa]" }] });\n',
+          "R65CvaBad.tsx",
+          { tier: "all" }
+        ).active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length,
+        1,
+        "R65 #6: cva computed static ['className'] as const in compoundVariants must be scanned"
+      );
+      assert.equal(
+        scanUiContent(
+          '<div class:p-[13px]={false && cond || active}>bad</div>\n',
+          "R65SvelteOr.svelte",
+          { tier: "all" }
+        ).active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length,
+        1,
+        "R65 #5 parity: false && cond || active must not be suppressed as statically falsy"
+      );
+      assert.equal(
+        scanUiContent(
+          [
+            "interface API { cva(x: string): string; tv(cfg: { base: string }): string; }",
+            "class Factory { *cn(a: string): Generator<string> { yield a; } async clsx(b: string): Promise<string> { return b; } }",
+            "function* twMerge(base: string) { yield base; }",
+          ].join("\n"),
+          "R65Decls.ts",
+          { tier: "all" }
+        ).active.length,
+        0,
+        "R65 #7: non-call helper declarations and TS interface signatures must stay clean"
       );
     }
 

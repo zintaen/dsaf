@@ -2920,29 +2920,8 @@ function maskCssNonColorHashes(cssSrc, allowBackticks = false) {
     const hdrTrim = noUrls.slice(hdrStart, idx).trimStart();
     if (/^@(?:mixin|function|include|each|if|else\\s+if|while|for|container)\\b/i.test(hdrTrim)) return;
     if (/^@supports\\b/i.test(hdrTrim)) {
-      const hdrSlice = noUrls.slice(hdrStart, idx);
-      for (const sm of hdrSlice.matchAll(/(?<![a-zA-Z0-9_-])selector\\(/gi)) {
-        const openIdx = hdrStart + sm.index + sm[0].length - 1;
-        let depth = 1;
-        let k = openIdx + 1;
-        let sq = null;
-        while (k < idx && depth > 0) {
-          const kc = noUrls[k];
-          if (sq) {
-            if (kc === "\\\\" && k + 1 < idx) { k += 2; continue; }
-            if (kc === sq) sq = null;
-          } else if (kc === '"' || kc === "'") {
-            sq = kc;
-          } else if (kc === "(") {
-            depth++;
-          } else if (kc === ")") {
-            depth--;
-          }
-          if (depth > 0 && kc !== "\\n" && !interpSpans.some(([s0, e0]) => k >= s0 && k <= e0)) {
-            chars[k] = " ";
-          }
-          k++;
-        }
+      for (let k = hdrStart; k < idx; k++) {
+        if (chars[k] !== "\\n" && !interpSpans.some(([s0, e0]) => k >= s0 && k <= e0)) chars[k] = " ";
       }
       return;
     }
@@ -3336,6 +3315,298 @@ function findTemplateLiteralEnd(str, openBtIdx) {
 
 function findBalancedParenEnd(str, openParenIdx) {
   return findBalancedDelimEnd(str, openParenIdx, "(", ")");
+}
+
+function isNonCallHelperDecl(src, matchIndex, openParen, closeParen) {
+  const BT = String.fromCharCode(96);
+  const s = String(src || "");
+  const pre = s.slice(Math.max(0, matchIndex - 48), matchIndex);
+  if (/\\bfunction\\s*\\*?\\s*$/.test(pre)) return true;
+  if (/(?:^|[{;,\\n])[ \\t]*\\*\\s*$/.test(pre)) return true;
+  if (/(?:^|[^\\w$.])(?:async|static|public|private|protected|readonly|abstract|override|get|set)\\s*\\*?\\s*$/.test(pre)) return true;
+  let pos = closeParen + 1;
+  while (pos < s.length && /\\s/.test(s[pos])) pos++;
+  if (pos >= s.length) return false;
+  if (s[pos] === "{") return true;
+  if (s[pos] !== ":") return false;
+  let p = pos + 1;
+  const limit = Math.min(s.length, pos + 1024);
+  while (p < limit) {
+    while (p < limit && (s[p] === " " || s[p] === "\\t" || s[p] === "\\r")) p++;
+    if (p >= limit) break;
+    const c = s[p];
+    if (c === '"' || c === "'" || c === BT) {
+      const q = c;
+      p++;
+      while (p < limit) {
+        if (s[p] === "\\\\" && p + 1 < limit) { p += 2; continue; }
+        if (s[p] === q || (q !== BT && s[p] === "\\n")) { p++; break; }
+        p++;
+      }
+      continue;
+    }
+    if (c === "(" || c === "[" || c === "<") {
+      const cc = c === "(" ? ")" : c === "[" ? "]" : ">";
+      const endD = c === "<"
+        ? (() => {
+            let d = 1;
+            let k = p + 1;
+            let gq = null;
+            while (k < limit && d > 0) {
+              const gc = s[k];
+              if (gq) { if (gc === "\\\\" && k + 1 < limit) { k += 2; continue; } if (gc === gq) gq = null; k++; continue; }
+              if (gc === '"' || gc === "'" || gc === BT) gq = gc;
+              else if (gc === "<") d++;
+              else if (gc === ">" && s[k - 1] !== "=") d--;
+              k++;
+            }
+            return d === 0 ? k - 1 : -1;
+          })()
+        : findBalancedDelimEnd(s, p, c, cc, false);
+      if (endD === -1 || endD >= limit) return false;
+      p = endD + 1;
+      continue;
+    }
+    if (c === "{") {
+      const beforeBrace = s.slice(pos + 1, p).trim();
+      if (beforeBrace.length > 0 && !/[|&(?=,]$/.test(beforeBrace) && !/=>$/.test(beforeBrace)) {
+        return true;
+      }
+      const endB = findBalancedDelimEnd(s, p, "{", "}", false);
+      if (endB === -1 || endB >= limit) return false;
+      let afterB = endB + 1;
+      while (afterB < limit && /\\s/.test(s[afterB])) afterB++;
+      if (afterB < limit && s[afterB] === "{") return true;
+      p = endB + 1;
+      continue;
+    }
+    if (c === ";" || c === "," || c === "}" || c === "\\n") {
+      const isMemberBoundary = /(?:^|[{;,\\n])[ \\t]*$/.test(pre);
+      const argInner = s.slice(openParen + 1, closeParen).trim();
+      const looksLikeParamList = argInner === "" || /^(?:\\.\\.\\.|[A-Za-z_$][\\w$]*\\s*[?:,=)]|this\\s*:)/.test(argInner);
+      return isMemberBoundary && looksLikeParamList;
+    }
+    p++;
+  }
+  return false;
+}
+
+function stripTsCastTailLocal(str, start = 0, end = str.length) {
+  const BT = String.fromCharCode(96);
+  let l = start;
+  let r = end;
+  while (l < r && /\\s/.test(str[l])) l++;
+  while (r > l && /\\s/.test(str[r - 1])) r--;
+  if (l >= r) return r;
+  let p = 0;
+  let b = 0;
+  let br = 0;
+  let q = null;
+  let lastSig = "";
+  let firstCastPos = -1;
+  let hasOuterSwitch = false;
+  const parenStack = [];
+  for (let k = l; k < r; k++) {
+    const c = str[k];
+    if (q) {
+      if (c === "\\\\" && k + 1 < r) { k++; continue; }
+      if (q === BT && c === "$" && k + 1 < r && str[k + 1] === "{") {
+        const se = findBalancedDelimEnd(str, k + 1, "{", "}", false);
+        if (se === -1 || se >= r) break;
+        k = se;
+        lastSig = "}";
+        continue;
+      }
+      if (c === q || (q !== BT && c === "\\n")) { q = null; lastSig = c; }
+      continue;
+    }
+    const reEnd = skipJsRegexLiteral(str, k, lastSig, l);
+    if (reEnd !== -1 && reEnd <= r) {
+      k = reEnd - 1;
+      lastSig = "/";
+      continue;
+    }
+    if (c === '"' || c === "'" || c === BT) { q = c; continue; }
+    if (c === "(") {
+      parenStack.push(/(?:^|[^\\w$.])(?:if|while|for(?:\\s+await)?)\\s*$/.test(str.slice(Math.max(l, k - 24), k)));
+      p++;
+      lastSig = "(";
+    } else if (c === ")") {
+      lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+      p = Math.max(0, p - 1);
+    } else if (c === "[") { b++; lastSig = "["; }
+    else if (c === "]") { b = Math.max(0, b - 1); lastSig = "]"; }
+    else if (c === "{") { br++; lastSig = "{"; }
+    else if (c === "}") { br = Math.max(0, br - 1); lastSig = "}"; }
+    else if (p === 0 && b === 0 && br === 0) {
+      if (
+        (c === "?" && str[k + 1] !== "." && str[k + 1] !== "?") ||
+        (c === "&" && str[k + 1] === "&") ||
+        (c === "|" && str[k + 1] === "|") ||
+        (c === "?" && str[k + 1] === "?")
+      ) {
+        hasOuterSwitch = true;
+        break;
+      }
+      if (
+        firstCastPos === -1 &&
+        lastSig &&
+        lastSig !== "." &&
+        (c === "a" || c === "s") &&
+        (k === l || !/[A-Za-z0-9_$]/.test(str[k - 1]))
+      ) {
+        const kwMatch = /^(?:as|satisfies)(?=\\s)/.exec(str.slice(k, Math.min(r, k + 12)));
+        if (kwMatch) {
+          firstCastPos = k;
+          k += kwMatch[0].length - 1;
+          lastSig = kwMatch[0][kwMatch[0].length - 1];
+          continue;
+        }
+      }
+      if (!/\\s/.test(c)) lastSig = c;
+    } else if (!/\\s/.test(c)) {
+      lastSig = c;
+    }
+  }
+  if (hasOuterSwitch) return r;
+  if (firstCastPos !== -1) {
+    let nr = firstCastPos;
+    while (nr > l && /\\s/.test(str[nr - 1])) nr--;
+    if (nr > l) return nr;
+  }
+  if (
+    r > l + 1 &&
+    str[r - 1] === "!" &&
+    str[r - 2] !== "!" &&
+    str[r - 2] !== "=" &&
+    (str[r - 2] === ")" || str[r - 2] === "}" || str[r - 2] === "]" || /[A-Za-z0-9_$'"]/.test(str[r - 2]))
+  ) {
+    return r - 1;
+  }
+  return r;
+}
+
+function unwrapStaticJsPropKey(rawKey) {
+  const BT = String.fromCharCode(96);
+  const k = String(rawKey || "").trim();
+  if (!k) return "";
+  if (k.startsWith("[") && findBalancedDelimEnd(k, 0, "[", "]", false) === k.length - 1) {
+    let innerKey = k.slice(1, -1).trim();
+    while (innerKey) {
+      const cut = stripTsCastTailLocal(innerKey, 0, innerKey.length);
+      if (cut !== innerKey.length) {
+        innerKey = innerKey.slice(0, cut).trim();
+        continue;
+      }
+      if (innerKey.startsWith("(") && findBalancedDelimEnd(innerKey, 0, "(", ")", false) === innerKey.length - 1) {
+        innerKey = innerKey.slice(1, -1).trim();
+        continue;
+      }
+      break;
+    }
+    const litM = /^(?:"((?:\\\\.|[^"\\\\\\n])*)"|'((?:\\\\.|[^'\\\\\\n])*)')$/.exec(innerKey);
+    if (litM) {
+      return (litM[1] ?? litM[2] ?? "").replace(/\\\\(.)/g, "$1");
+    }
+    if (innerKey.startsWith(BT) && innerKey.endsWith(BT) && innerKey.length >= 2) {
+      let okTpl = true;
+      let tplOut = "";
+      for (let ti = 1; ti < innerKey.length - 1; ti++) {
+        if (innerKey[ti] === "\\\\" && ti + 1 < innerKey.length - 1) { tplOut += innerKey[++ti]; continue; }
+        if (innerKey[ti] === BT || (innerKey[ti] === "$" && innerKey[ti + 1] === "{")) { okTpl = false; break; }
+        tplOut += innerKey[ti];
+      }
+      if (okTpl) return tplOut;
+    }
+    return k;
+  }
+  const bareLitM = /^(?:"((?:\\\\.|[^"\\\\\\n])*)"|'((?:\\\\.|[^'\\\\\\n])*)')$/.exec(k);
+  if (bareLitM) {
+    return (bareLitM[1] ?? bareLitM[2] ?? "").replace(/\\\\(.)/g, "$1");
+  }
+  return k;
+}
+
+function isStaticallyFalsySvelteExpr(rawExpr) {
+  const BT = String.fromCharCode(96);
+  let s0 = String(rawExpr || "").trim();
+  while (s0) {
+    const cut = stripTsCastTailLocal(s0, 0, s0.length);
+    if (cut !== s0.length) {
+      s0 = s0.slice(0, cut).trim();
+      continue;
+    }
+    if (s0.startsWith("(") && findBalancedParenEnd(s0, 0) === s0.length - 1) {
+      s0 = s0.slice(1, -1).trim();
+      continue;
+    }
+    break;
+  }
+  if (!s0) return false;
+  if (new RegExp("^(?:false|null|undefined|0|\\"\\"|''|" + BT + BT + "|!true|!1|!\\\\s*\\\\[\\\\s*\\\\])$").test(s0)) return true;
+  const topOrs = [];
+  const topAnds = [];
+  let q = null;
+  let p = 0;
+  let b = 0;
+  let br = 0;
+  let qPos = -1;
+  let colPos = -1;
+  let td = 0;
+  let lastSig = "";
+  let orStart = 0;
+  let partStart = 0;
+  for (let k = 0; k < s0.length; k++) {
+    const c = s0[k];
+    if (q) {
+      if (c === "\\\\" && k + 1 < s0.length) { k++; continue; }
+      if (q === BT && c === "$" && k + 1 < s0.length && s0[k + 1] === "{") {
+        const se = findBalancedDelimEnd(s0, k + 1, "{", "}", false);
+        if (se === -1) break;
+        k = se;
+        continue;
+      }
+      if (c === q || (q !== BT && c === "\\n")) { q = null; lastSig = c; }
+      continue;
+    }
+    const reEnd = skipJsRegexLiteral(s0, k, lastSig, 0);
+    if (reEnd !== -1) { k = reEnd - 1; lastSig = "/"; continue; }
+    if (c === '"' || c === "'" || c === BT) q = c;
+    else if (c === "(") { p++; lastSig = c; }
+    else if (c === ")") { p = Math.max(0, p - 1); lastSig = c; }
+    else if (c === "[") { b++; lastSig = c; }
+    else if (c === "]") { b = Math.max(0, b - 1); lastSig = c; }
+    else if (c === "{") { br++; lastSig = c; }
+    else if (c === "}") { br = Math.max(0, br - 1); lastSig = c; }
+    else if (p === 0 && b === 0 && br === 0) {
+      if (c === "?" && s0[k + 1] !== "?" && s0[k + 1] !== ".") { if (qPos === -1) qPos = k; td++; }
+      else if (c === ":" && td > 0) { td--; if (td === 0) colPos = k; }
+      else if (((c === "|" && s0[k + 1] === "|") || (c === "?" && s0[k + 1] === "?")) && td === 0) {
+        topOrs.push(s0.slice(orStart, k));
+        orStart = k + 2;
+        k++;
+      } else if (c === "&" && s0[k + 1] === "&" && td === 0) {
+        topAnds.push(s0.slice(partStart, k));
+        partStart = k + 2;
+        k++;
+      }
+      if (!/\\s/.test(c)) lastSig = c;
+    } else if (!/\\s/.test(c)) {
+      lastSig = c;
+    }
+  }
+  if (qPos !== -1 && colPos !== -1) {
+    return isStaticallyFalsySvelteExpr(s0.slice(qPos + 1, colPos)) && isStaticallyFalsySvelteExpr(s0.slice(colPos + 1));
+  }
+  if (topOrs.length > 0) {
+    topOrs.push(s0.slice(orStart));
+    return topOrs.every((seg) => isStaticallyFalsySvelteExpr(seg));
+  }
+  if (topAnds.length > 0) {
+    topAnds.push(s0.slice(partStart));
+    return topAnds.some((seg) => isStaticallyFalsySvelteExpr(seg));
+  }
+  return false;
 }
 
 function stripSvelteCssPropDecls(jsExpr) {
@@ -5426,79 +5697,6 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         !t.attrStrSpans.some(([as, ae]) => idx >= as && idx < ae) &&
         !t.exprSpans.some(([es, ee]) => idx >= es && idx < ee)
     );
-  const isNonCallHelperDecl = (src, matchIndex, openParen, closeParen) => {
-    const BT = String.fromCharCode(96);
-    const s = String(src || "");
-    const pre = s.slice(Math.max(0, matchIndex - 48), matchIndex);
-    if (/\\bfunction\\s*\\*?\\s*$/.test(pre)) return true;
-    if (/(?:^|[{;,\\n])[ \\t]*\\*\\s*$/.test(pre)) return true;
-    if (/(?:^|[^\\w$.])(?:async|static|public|private|protected|readonly|abstract|override|get|set)\\s*\\*?\\s*$/.test(pre)) return true;
-    let pos = closeParen + 1;
-    while (pos < s.length && /\\s/.test(s[pos])) pos++;
-    if (pos >= s.length) return false;
-    if (s[pos] === "{") return true;
-    if (s[pos] !== ":") return false;
-    let p = pos + 1;
-    const limit = Math.min(s.length, pos + 1024);
-    while (p < limit) {
-      while (p < limit && (s[p] === " " || s[p] === "\\t" || s[p] === "\\r")) p++;
-      if (p >= limit) break;
-      const c = s[p];
-      if (c === '"' || c === "'" || c === BT) {
-        const q = c;
-        p++;
-        while (p < limit) {
-          if (s[p] === "\\\\" && p + 1 < limit) { p += 2; continue; }
-          if (s[p] === q || (q !== BT && s[p] === "\\n")) { p++; break; }
-          p++;
-        }
-        continue;
-      }
-      if (c === "(" || c === "[" || c === "<") {
-        const cc = c === "(" ? ")" : c === "[" ? "]" : ">";
-        const endD = c === "<"
-          ? (() => {
-              let d = 1;
-              let k = p + 1;
-              let gq = null;
-              while (k < limit && d > 0) {
-                const gc = s[k];
-                if (gq) { if (gc === "\\\\" && k + 1 < limit) { k += 2; continue; } if (gc === gq) gq = null; k++; continue; }
-                if (gc === '"' || gc === "'" || gc === BT) gq = gc;
-                else if (gc === "<") d++;
-                else if (gc === ">" && s[k - 1] !== "=") d--;
-                k++;
-              }
-              return d === 0 ? k - 1 : -1;
-            })()
-          : findBalancedDelimEnd(s, p, c, cc, false);
-        if (endD === -1 || endD >= limit) return false;
-        p = endD + 1;
-        continue;
-      }
-      if (c === "{") {
-        const beforeBrace = s.slice(pos + 1, p).trim();
-        if (beforeBrace.length > 0 && !/[|&(?=,]$/.test(beforeBrace) && !/=>$/.test(beforeBrace)) {
-          return true;
-        }
-        const endB = findBalancedDelimEnd(s, p, "{", "}", false);
-        if (endB === -1 || endB >= limit) return false;
-        let afterB = endB + 1;
-        while (afterB < limit && /\\s/.test(s[afterB])) afterB++;
-        if (afterB < limit && s[afterB] === "{") return true;
-        p = endB + 1;
-        continue;
-      }
-      if (c === ";" || c === "," || c === "}" || c === "\\n") {
-        const isMemberBoundary = /(?:^|[{;,\\n])[ \\t]*$/.test(pre);
-        const argInner = s.slice(openParen + 1, closeParen).trim();
-        const looksLikeParamList = argInner === "" || /^(?:\\.\\.\\.|[A-Za-z_$][\\w$]*\\s*[?:,=)]|this\\s*:)/.test(argInner);
-        return isMemberBoundary && looksLikeParamList;
-      }
-      p++;
-    }
-    return false;
-  };
   let taggedCursor = 0;
   for (const m of afterStyleTags.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled|css|createGlobalStyle|keyframes)(?![a-zA-Z0-9_$])/g)) {
     if (m.index < taggedCursor || inJsStr(m.index) || inProse(m.index) || inPreSvg(m.index)) continue;
@@ -6452,8 +6650,26 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
           p++;
         }
         const clsName = tagSlice.slice(m.index + m[0].length, p);
+        let isFalsyDirective = false;
+        let eqPos = p;
+        while (eqPos < tagSlice.length && /\\s/.test(tagSlice[eqPos])) eqPos++;
+        if (eqPos < tagSlice.length && tagSlice[eqPos] === "=") {
+          let valPos = eqPos + 1;
+          while (valPos < tagSlice.length && /\\s/.test(tagSlice[valPos])) valPos++;
+          if (valPos < tagSlice.length && tagSlice[valPos] === "{") {
+            const ex = t.exprSpans.find(([es]) => es === t.start + valPos + 1);
+            let exprTxt = "";
+            if (ex) {
+              exprTxt = s.slice(ex[0], ex[1]);
+            } else {
+              const localClose = findBalancedDelimEnd(tagSlice, valPos, "{", "}", false);
+              if (localClose !== -1) exprTxt = tagSlice.slice(valPos + 1, localClose);
+            }
+            if (exprTxt && isStaticallyFalsySvelteExpr(exprTxt)) isFalsyDirective = true;
+          }
+        }
         if (clsName && clsName !== "list") {
-          pushTwChunk(clsName, lineAtOff(s, absIdx));
+          if (!isFalsyDirective) pushTwChunk(clsName, lineAtOff(s, absIdx));
           maskRanges.push([absIdx + 6, absIdx + 6 + clsName.length]);
         }
       }
@@ -6573,7 +6789,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
         if (aeL >= aeR || str.startsWith("...", aeL)) continue;
         const acIdx = findTwTopColon(str, aeL, aeR);
         if (acIdx === -1) continue;
-        const aKey = str.slice(aeL, acIdx).trim().replace(/^["']|["']$/g, "");
+        const aKey = unwrapStaticJsPropKey(str.slice(aeL, acIdx));
         if (aKey === "class" || aKey === "className") {
           scanCvaConfigVal(str, acIdx + 1, aeR, baseLn, false, absBase);
         }
@@ -6601,7 +6817,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
           if (eL >= eR || str.startsWith("...", eL)) continue;
           const cIdx = findTwTopColon(str, eL, eR);
           if (cIdx === -1) continue;
-          const rawKey = str.slice(eL, cIdx).trim().replace(/^["']|["']$/g, "");
+          const rawKey = unwrapStaticJsPropKey(str.slice(eL, cIdx));
           if (isTopConfig && rawKey === "defaultVariants") continue;
           if (isTopConfig && (rawKey === "compoundVariants" || rawKey === "compoundSlots")) {
             scanCvaCompoundArr(str, cIdx + 1, eR, baseLn, absBase);
@@ -6634,6 +6850,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
   for (const m of s.matchAll(/(?<![a-zA-Z0-9_$.])(cn|clsx|classNames|classnames|cx|twMerge|twJoin|cva|tv)\\b/g)) {
     if (inProse(m.index) || inJsStr(m.index)) continue;
     if (coveredRanges.some(([cs, ce]) => m.index >= cs && m.index < ce)) continue;
+    if (/\\bfunction\\s*\\*?\\s*$/.test(s.slice(Math.max(0, m.index - 24), m.index))) continue;
     const helperName = m[1];
     let pos = m.index + m[0].length;
     while (pos < s.length && /\\s/.test(s[pos])) pos++;
@@ -6644,6 +6861,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     const openP = pos;
     const closeP = findBalancedParenEnd(s, openP);
     if (closeP !== -1) {
+      if (isNonCallHelperDecl(s, m.index, openP, closeP)) continue;
       coveredRanges.push([openP, closeP + 1]);
       const hBase = lineAtOff(s, openP + 1);
       if (helperName === "cva" || helperName === "tv") {
@@ -9938,7 +10156,10 @@ export const Logo = () => (
     assert.equal(runGate(checker, r45Supports).status, 0, "R45 A3-L2: @supports selector(#abcdef) must not flag ID as hardcoded hex");
     const r45SupportsColor = join(appDir, "R45SupportsColor.css");
     writeFileSync(r45SupportsColor, "@supports (color: #abcdef) { .a { color: var(--fg); } }\n");
-    assert.equal(runGate(checker, r45SupportsColor).status, 1, "R45 A3-L2: @supports (color: #abcdef) outside selector() must still flag hardcoded hex");
+    assert.equal(runGate(checker, r45SupportsColor).status, 0, "R65 #4: @supports (color: #abcdef) capability probe prelude must match hook/rgb behavior");
+    const r45SupportsBodyFail = join(appDir, "R45SupportsBodyFail.css");
+    writeFileSync(r45SupportsBodyFail, "@supports (color: #abcdef) { .a { color: #123456; } }\n");
+    assert.match(runGate(checker, r45SupportsBodyFail).stdout, /styleColors=1\b/, "R65 #4: hardcoded hex in @supports body must still fail");
 
     // Round 46 (A3-H2 nested template waivers, A3-M3 call-form object-prop css`` waivers, A3-M4 non-JSX block }, A2-M3 TW arb color/light-dark):
     const r46CondTpl = join(appDir, "R46CondTpl.tsx");
@@ -10933,6 +11154,73 @@ export const Logo = () => (
       assert.equal(r64TernaryRes.status, 1, `R64 #5: ternary css() call must still fail guardrails: ${r64TernaryRes.stdout}`);
       assert.match(r64TernaryRes.stdout, /styleColors=1\b/);
       assert.match(r64TernaryRes.stdout, /important=1\b/);
+
+      // Round 65 (#4 @supports vs @container/@include, #5 Svelte falsy class:, #6 computed cva/tv keys, #7 non-call decls)
+      const r65SupOk = join(r48Dir, "supportsOk.css");
+      writeFileSync(r65SupOk, "@supports (color: #ff00aa) { .btn { color: var(--fg); } }\n");
+      assert.equal(runGate(checker, r65SupOk).status, 0, "R65 #4: @supports prelude color syntax check must stay clean");
+
+      const r65ContainerBad = join(r48Dir, "containerBad.css");
+      writeFileSync(r65ContainerBad, "@container style(color: #ff00aa) { .btn { color: var(--fg); } }\n");
+      const r65ContRes = runGate(checker, r65ContainerBad);
+      assert.equal(r65ContRes.status, 1, `R65 #4: @container style() hardcoded color must fail guardrails: ${r65ContRes.stdout}`);
+      assert.match(r65ContRes.stdout, /styleColors=1\b/);
+
+      const r65SvelteFalsy = join(r48Dir, "falsyDir.svelte");
+      writeFileSync(
+        r65SvelteFalsy,
+        "<div class:p-[13px]={false} class:bg-[#ff00aa]={cond && false} class:m-[5px]={cond ? false : null}>ok</div>\n"
+      );
+      assert.equal(runGate(checker, r65SvelteFalsy).status, 0, "R65 #5: statically falsy Svelte class: directives must stay clean");
+
+      const r65SvelteTruthy = join(r48Dir, "truthyDir.svelte");
+      writeFileSync(r65SvelteTruthy, "<div class:p-[13px]={!false}>bad</div>\n");
+      const r65SvelteRes = runGate(checker, r65SvelteTruthy);
+      assert.equal(r65SvelteRes.status, 1, `R65 #5: truthy Svelte class: directive must still fail guardrails: ${r65SvelteRes.stdout}`);
+      assert.match(r65SvelteRes.stdout, /twArbitrary=1\b/);
+
+      const r65SvelteAssetAnd = join(r48Dir, "assetAndDir.svelte");
+      writeFileSync(r65SvelteAssetAnd, "<div class:p-[13px]={asset && false}>ok</div>\n");
+      assert.equal(runGate(checker, r65SvelteAssetAnd).status, 0, "R65 #5: asset && false must not confuse 'asset' with 'as' cast");
+
+      const r65SvelteOr = join(r48Dir, "orDir.svelte");
+      writeFileSync(r65SvelteOr, "<div class:p-[13px]={false && cond || active}>bad</div>\n");
+      const r65SvelteOrRes = runGate(checker, r65SvelteOr);
+      assert.equal(r65SvelteOrRes.status, 1, `R65 #5: false && cond || active must still fail guardrails: ${r65SvelteOrRes.stdout}`);
+      assert.match(r65SvelteOrRes.stdout, /twArbitrary=1\b/);
+
+      const r65SvelteAsOr = join(r48Dir, "asOrDir.svelte");
+      writeFileSync(r65SvelteAsOr, "<div class:p-[13px]={false as boolean || active}>bad</div>\n");
+      const r65SvelteAsOrRes = runGate(checker, r65SvelteAsOr);
+      assert.equal(r65SvelteAsOrRes.status, 1, `R65 #5: false as boolean || active must still fail guardrails: ${r65SvelteAsOrRes.stdout}`);
+      assert.match(r65SvelteAsOrRes.stdout, /twArbitrary=1\b/);
+
+      const r65CvaClean = join(r48Dir, "cvaKeysClean.tsx");
+      writeFileSync(
+        r65CvaClean,
+        'const b = tv({ base: "px-2", [("defaultVariants") as const]: { tone: "bg-[#ff00aa]" }, variants: { t: { a: "px-2" } } });\n'
+      );
+      assert.equal(runGate(checker, r65CvaClean).status, 0, "R65 #6: tv computed static ['defaultVariants'] as const must stay clean");
+
+      const r65CvaBad = join(r48Dir, "cvaKeysBad.tsx");
+      writeFileSync(
+        r65CvaBad,
+        'const b = cva("px-2", { compoundVariants: [{ tone: "a", [("className") as const]: "bg-[#ff00aa]" }] });\n'
+      );
+      const r65CvaRes = runGate(checker, r65CvaBad);
+      assert.equal(r65CvaRes.status, 1, `R65 #6: cva computed static ['className'] as const must fail guardrails: ${r65CvaRes.stdout}`);
+      assert.match(r65CvaRes.stdout, /twArbitrary=1\b/);
+
+      const r65DeclsFile = join(r48Dir, "helperDecls.ts");
+      writeFileSync(
+        r65DeclsFile,
+        [
+          "interface API { cva(x: string): string; tv(cfg: { base: string }): string; }",
+          "class Factory { *cn(a: string): Generator<string> { yield a; } async clsx(b: string): Promise<string> { return b; } }",
+          "function* twMerge(base: string) { yield base; }",
+        ].join("\n") + "\n"
+      );
+      assert.equal(runGate(checker, r65DeclsFile).status, 0, "R65 #7: non-call helper declarations must stay clean");
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

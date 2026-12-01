@@ -1190,6 +1190,18 @@ async function probePixelBehindElements(page) {
       const sum = el.closest("summary");
       return !(sum && sum.parentElement === det);
     };
+    const isHiddenSubtree = (el) => {
+      if (!el || el.nodeType !== 1) return false;
+      if (isInsideClosedDetails(el)) return true;
+      if (el.closest("[hidden]")) return true;
+      let cur = el;
+      while (cur && cur.nodeType === 1) {
+        if (getComputedStyle(cur).contentVisibility === "hidden") return true;
+        if (cur === document.documentElement) break;
+        cur = cur.parentElement;
+      }
+      return false;
+    };
     let colorCtx = null;
     const parseColor = (str, allowZeroAlpha = false) => {
       const m = (str || "").match(/rgba?\((\d+),\s*(\d+),\s*(\d+)(?:,\s*([\d.]+))?\)/);
@@ -1312,7 +1324,7 @@ async function probePixelBehindElements(page) {
     let idx = 0;
     for (const el of candidates) {
       if (seen.has(el) || idx >= 8) continue;
-      if (el.matches(DEV_OVERLAY_SEL) || el.closest(DEV_OVERLAY_SEL) || isInsideClosedDetails(el)) continue;
+      if (el.matches(DEV_OVERLAY_SEL) || el.closest(DEV_OVERLAY_SEL) || el.closest("[inert]") || isHiddenSubtree(el)) continue;
       const cs = getComputedStyle(el);
       const effOp = effectiveOpacity(el);
       if (cs.display === "none" || cs.visibility === "hidden" || effOp === 0) continue;
@@ -2244,6 +2256,18 @@ async function auditGeometryApcaInventoryAndSlop(page, isMobile) {
       const sum = el.closest("summary");
       return !(sum && sum.parentElement === det);
     };
+    const isHiddenSubtree = (el) => {
+      if (!el || el.nodeType !== 1) return false;
+      if (isInsideClosedDetails(el)) return true;
+      if (el.closest("[hidden]")) return true;
+      let cur = el;
+      while (cur && cur.nodeType === 1) {
+        if (getComputedStyle(cur).contentVisibility === "hidden") return true;
+        if (cur === document.documentElement) break;
+        cur = cur.parentElement;
+      }
+      return false;
+    };
     let colorCtx = null;
     const parseColorToRgba = (str) => {
       const m = String(str || "").trim().match(/^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*(?:,\s*([\d.]+))?\s*\)$/);
@@ -2417,7 +2441,7 @@ async function auditGeometryApcaInventoryAndSlop(page, isMobile) {
       return op;
     };
     const visible = (el) => {
-      if (el.matches(DEV_OVERLAY_SEL) || el.closest(DEV_OVERLAY_SEL) || el.closest("[inert]") || isInsideClosedDetails(el)) return false;
+      if (el.matches(DEV_OVERLAY_SEL) || el.closest(DEV_OVERLAY_SEL) || el.closest("[inert]") || isHiddenSubtree(el)) return false;
       const cs = getComputedStyle(el);
       if (cs.display === "none" || cs.visibility === "hidden" || effectiveOpacity(el) === 0) return false;
       const r = el.getBoundingClientRect();
@@ -2793,12 +2817,12 @@ async function auditGeometryApcaInventoryAndSlop(page, isMobile) {
       'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
     for (const c of document.querySelectorAll('[aria-hidden="true"], [data-drawer="closed"]')) {
       const cs = getComputedStyle(c);
-      if (cs.display === "none" || cs.visibility === "hidden" || c.closest("[inert], fieldset[disabled]")) continue;
+      if (cs.display === "none" || cs.visibility === "hidden" || isHiddenSubtree(c) || c.closest("[inert], fieldset[disabled]")) continue;
       const candidates = c.matches(FOCUSABLE_SEL)
         ? [c, ...c.querySelectorAll(FOCUSABLE_SEL)]
         : [...c.querySelectorAll(FOCUSABLE_SEL)];
       for (const t of candidates) {
-        if (leakedNodes.has(t) || t.hasAttribute("disabled") || t.closest("[inert], fieldset[disabled]")) continue;
+        if (leakedNodes.has(t) || t.hasAttribute("disabled") || isHiddenSubtree(t) || t.closest("[inert], fieldset[disabled]")) continue;
         const rawTi = t.getAttribute("tabindex");
         if (rawTi !== null) {
           const ti = Number.parseInt(rawTi.trim(), 10);
@@ -2815,7 +2839,7 @@ async function auditGeometryApcaInventoryAndSlop(page, isMobile) {
 
     const hiddenAtRest = [];
     for (const el of document.querySelectorAll("main section, main article, main h1, main h2, main h3, .uxs-canvas > *")) {
-      if (el.matches(DEV_OVERLAY_SEL) || el.closest(DEV_OVERLAY_SEL) || isInsideClosedDetails(el)) continue;
+      if (el.matches(DEV_OVERLAY_SEL) || el.closest(DEV_OVERLAY_SEL) || el.closest("[inert]") || isHiddenSubtree(el)) continue;
       const cs = getComputedStyle(el);
       if (cs.display === "none" || cs.visibility === "hidden") continue;
       const r = el.getBoundingClientRect();
