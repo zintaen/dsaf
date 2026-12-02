@@ -576,7 +576,7 @@ function flattenTokensFromExpanded(expandedSource, extendsIssues = []) {
         walk(v, [...path], nextType);
         continue;
       }
-      if (k.startsWith("$")) continue;
+      if (k.startsWith("$") || k === "extensions") continue;
       if ((k === "type" || k === "description") && (v == null || typeof v !== "object")) continue;
       walk(v, [...path, k], nextType);
     }
@@ -4491,7 +4491,7 @@ export function scanTarget(targetPath, options = {}) {
             collectFilePaths(v, segs);
             continue;
           }
-          if (k.startsWith("$")) continue;
+          if (k.startsWith("$") || k === "extensions") continue;
           if ((k === "type" || k === "description") && (v == null || typeof v !== "object")) continue;
           if (v && typeof v === "object" && !Array.isArray(v)) collectFilePaths(v, [...segs, k]);
         }
@@ -4629,7 +4629,7 @@ export function scanTarget(targetPath, options = {}) {
           if (pStr && !leafOriginByPath.has(pStr)) leafOriginByPath.set(pStr, originInfo);
           continue;
         }
-        if (k.startsWith("$")) continue;
+        if (k.startsWith("$") || k === "extensions") continue;
         if ((k === "type" || k === "description") && (v == null || typeof v !== "object")) continue;
         if (v && typeof v === "object" && !Array.isArray(v)) {
           recordOrigins(v, [...pathSegs, k]);
@@ -9189,6 +9189,17 @@ function runSelfTest() {
         true,
         "R75 A3 #1 negative: accent.light with missing shadow.card.light must still emit unresolved_reference"
       );
+
+      // Round 76 #4: group-level unprefixed `extensions` metadata bag must be skipped during DTCG flattening
+      const r76ExtRes = validateDtcgTokens({
+        color: {
+          $type: "color",
+          extensions: { "com.figma": { value: "{missing.vendorRef}" } },
+          primary: { $value: "#2563eb" },
+        },
+      });
+      assert.equal(r76ExtRes.tokenCount, 1, "R76 #4: group-level extensions bag must not emit phantom child token");
+      assert.deepEqual(r76ExtRes.blockingIssues, []);
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

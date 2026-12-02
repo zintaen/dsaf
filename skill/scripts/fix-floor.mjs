@@ -1483,9 +1483,9 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           const ln = offsetToLine(nonStyleClean, absOff);
           if (!transLines.has(ln)) continue;
           seenTrans.add(absOff);
-          const rawPref = span.content.slice(index, index + parts.coreStart);
-          const rawCore = span.content.slice(index + parts.coreStart, index + parts.coreEnd);
-          const rawSuf = span.content.slice(index + parts.coreEnd, end);
+          const rawPref = raw.slice(absOff, absOff + parts.coreStart);
+          const rawCore = raw.slice(absOff + parts.coreStart, absOff + parts.coreEnd);
+          const rawSuf = raw.slice(absOff + parts.coreEnd, span.contentStart + end);
           if (/^(?:transition-all|transition-\[all\]|\[transition(?:-property)?:all\])$/i.test(rawCore)) {
             edits.push({
               start: absOff,
@@ -1518,9 +1518,9 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           const ln = offsetToLine(nonStyleClean, absOff);
           if (!vwLines.has(ln)) continue;
           seenVw.add(absOff);
-          const rawPref = span.content.slice(index, index + parts.coreStart);
-          const rawCore = span.content.slice(index + parts.coreStart, index + parts.coreEnd);
-          const rawSuf = span.content.slice(index + parts.coreEnd, end);
+          const rawPref = raw.slice(absOff, absOff + parts.coreStart);
+          const rawCore = raw.slice(absOff + parts.coreStart, absOff + parts.coreEnd);
+          const rawSuf = raw.slice(absOff + parts.coreEnd, span.contentStart + end);
           const stdM = /^((?:min-|max-)?w)-(?:\[100vw\]|screen)$/i.exec(rawCore);
           const arbM = /^\[((?:min-|max-)?(?:width|inline-size)):100vw\]$/i.exec(rawCore);
           if (stdM) {
@@ -1565,8 +1565,9 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         const seenTargetPrefs = new Set();
         for (const rem of twUncovered) {
           const { tokStr, tokIdx } = rem;
-          const origTokStr = attr.content.slice(tokIdx, tokIdx + tokStr.length);
           const start = attr.contentStart + tokIdx;
+          const origTokStr = raw.slice(start, start + tokStr.length);
+          const sanOrigTokStr = attr.content.slice(tokIdx, tokIdx + tokStr.length);
           const ln = offsetToLine(nonStyleClean, start);
           const remInfo = splitTailwindVariants(tokStr);
           if (remInfo.targetPrefixes.size > 0 && [...remInfo.targetPrefixes].some((tp) => tp.startsWith("["))) {
@@ -1643,12 +1644,16 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             });
             continue;
           }
-          const candRingPair =
+          const buildRingPair = (cPref, fSeg) =>
             remInfo.focusTargetOrder === "before" && targetPref
-              ? `${condPref}${focusSeg}:${targetPref}ring-2 ${condPref}${focusSeg}:${targetPref}ring-offset-2`
-              : `${condPref}${targetPref}${focusSeg}:ring-2 ${condPref}${targetPref}${focusSeg}:ring-offset-2`;
+              ? `${cPref}${fSeg}:${targetPref}ring-2 ${cPref}${fSeg}:${targetPref}ring-offset-2`
+              : `${cPref}${targetPref}${fSeg}:ring-2 ${cPref}${targetPref}${fSeg}:ring-offset-2`;
+          const candRingPair = buildRingPair(condPref, focusSeg);
           const candReplText = `${origTokStr} ${candRingPair}`;
-          const maskedCandRepl = maskCssQuotedStringsPreservingLines(candReplText, "_");
+          const sanFocusSeg = extractUnmaskedFocusSeg(tokStr, sanOrigTokStr, remInfo);
+          const sanCondPref = extractNonFocusCondPrefix(tokStr, sanOrigTokStr);
+          const sanCandReplText = `${sanOrigTokStr} ${buildRingPair(sanCondPref, sanFocusSeg)}`;
+          const maskedCandRepl = maskTailwindQuotedContentPreservingLines(sanCandReplText, "_", Boolean(attr.isJsString));
           const candMasked = maskedContent.slice(0, tokIdx) + maskedCandRepl + maskedContent.slice(tokIdx + tokStr.length);
           const candOut = analyzeTailwindOutline(candMasked, maskedSiblings);
           if (candOut.uncovered.some((u) => u.tokIdx === tokIdx)) {
@@ -3814,6 +3819,51 @@ function runSelfTest() {
       assert.equal(r75CvaFixRes.beforeFloor, 2);
       assert.equal(r75CvaFixRes.afterFloor, 0);
       assert.match(readFileSync(r75CvaFixTsx, "utf8"), /defaultVariants:\s*\{\s*s:\s*"transition-all"\s*\}/);
+
+      // Round 76 #1: Tailwind autofix must slice raw source to preserve ${...} interpolations and JS escapes
+      const r76TplTrans = join(r72Dir, "r76-tpl-trans.tsx");
+      writeFileSync(r76TplTrans, "export const B = ({id}: any) => <div className={`[&[data-x='${id}']]:transition-all`} />;\n");
+      const r76TplTransRes = applyFloorFixes(r76TplTrans, { dryRun: false });
+      assert.equal(r76TplTransRes.beforeFloor, 1);
+      assert.equal(r76TplTransRes.afterFloor, 0);
+      assert.equal(
+        readFileSync(r76TplTrans, "utf8"),
+        "export const B = ({id}: any) => <div className={`[&[data-x='${id}']]:transition-colors`} />;\n",
+        "R76 #1: transition-all fix must preserve ${id} inside template literal"
+      );
+
+      const r76TplVw = join(r72Dir, "r76-tpl-vw.tsx");
+      writeFileSync(r76TplVw, "export const C = ({id}: any) => <div className={`[&[data-x='${id}']]:w-[100vw]`} />;\n");
+      const r76TplVwRes = applyFloorFixes(r76TplVw, { dryRun: false });
+      assert.equal(r76TplVwRes.beforeFloor, 1);
+      assert.equal(r76TplVwRes.afterFloor, 0);
+      assert.equal(
+        readFileSync(r76TplVw, "utf8"),
+        "export const C = ({id}: any) => <div className={`[&[data-x='${id}']]:w-full`} />;\n",
+        "R76 #1: w-[100vw] fix must preserve ${id} inside template literal"
+      );
+
+      const r76TplOut = join(r72Dir, "r76-tpl-outline.tsx");
+      writeFileSync(r76TplOut, "export const A = ({id}: any) => <button className={`focus:[&[data-x='${id}']]:outline-none`} />;\n");
+      const r76TplOutRes = applyFloorFixes(r76TplOut, { dryRun: false });
+      assert.equal(r76TplOutRes.beforeFloor, 1);
+      assert.equal(r76TplOutRes.afterFloor, 0);
+      assert.equal(
+        readFileSync(r76TplOut, "utf8"),
+        "export const A = ({id}: any) => <button className={`focus:[&[data-x='${id}']]:outline-none [&[data-x='${id}']]:focus-visible:ring-2 [&[data-x='${id}']]:focus-visible:ring-offset-2`} />;\n",
+        "R76 #1: outline-none fix must preserve ${id} in existing variant prefix and generated ring pair"
+      );
+
+      const r76EscTrans = join(r72Dir, "r76-esc-trans.tsx");
+      writeFileSync(r76EscTrans, 'export const E = () => <div className={"[&[data-x=\'a\\\\tb\']]:transition-all"} />;\n');
+      const r76EscTransRes = applyFloorFixes(r76EscTrans, { dryRun: false });
+      assert.equal(r76EscTransRes.beforeFloor, 1);
+      assert.equal(r76EscTransRes.afterFloor, 0);
+      assert.equal(
+        readFileSync(r76EscTrans, "utf8"),
+        'export const E = () => <div className={"[&[data-x=\'a\\\\tb\']]:transition-colors"} />;\n',
+        "R76 #1: transition-all fix must preserve JS \\t escape inside string literal"
+      );
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

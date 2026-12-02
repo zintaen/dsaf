@@ -1201,7 +1201,10 @@ function isTokenizedTwArbitraryColor(tok) {
   const innerBracket = extractTwArbitraryBracket(tok);
   if (!innerBracket) return false;
   const inner = innerBracket
-    .replace(/^(?:color|background-color|background|border-color|outline-color|fill|stroke|accent-color|caret-color):/i, "")
+    .replace(
+      /^(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color|shadow|image|length):/i,
+      ""
+    )
     .trim();
   if (!inner || inner.startsWith("#")) return false;
   const normFn = inner.replace(/--[a-zA-Z0-9_-]+|_/g, (m) => (m === "_" ? " " : m));
@@ -7735,7 +7738,7 @@ if (isStyle) {
       const twChars = nonVarsNoQ.split("");
       for (const st of cssApplies) {
         const seg = nonVarsNoQ.slice(st.start, st.bodyEnd);
-        const cleanSeg = seg.replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) ? t.replace(/[^\\n]/g, " ") : t));
+        const cleanSeg = seg.replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) || isTokenizedTwArbitraryColor(t) ? t.replace(/[^\\n]/g, " ") : t));
         for (let k = 0; k < cleanSeg.length && st.start + k < twChars.length; k++) twChars[st.start + k] = cleanSeg[k];
       }
       nonTwCss = twChars.join("");
@@ -7790,7 +7793,7 @@ if (isStyle) {
           const chChars = ch.text.split("");
           for (const st of aps) {
             const seg = ch.text.slice(st.start, st.bodyEnd);
-            const cleanSeg = seg.replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) ? t.replace(/[^\\n]/g, " ") : t));
+            const cleanSeg = seg.replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) || isTokenizedTwArbitraryColor(t) ? t.replace(/[^\\n]/g, " ") : t));
             for (let k = 0; k < cleanSeg.length && st.start + k < chChars.length; k++) chChars[st.start + k] = cleanSeg[k];
           }
           return { text: chChars.join(""), baseLine: ch.baseLine };
@@ -11870,6 +11873,28 @@ export const Logo = () => (
       assert.equal(r75CvaRes.status, 1, "R75 A2 #4: single-arg cva object config must still flag base/variants/compoundVariants class");
       assert.match(r75CvaRes.stdout, /twArbitrary=3\b/, `Expected exact twArbitrary=3 (skipping defaultVariants & compound discriminator), got: ${r75CvaRes.stdout}`);
       assert.doesNotMatch(r75CvaRes.stdout, /p-\[17px\]/, "R75 A2 #4: compoundVariants discriminator token must not be reported");
+
+      // Round 76 #2: tokenized Tailwind @apply arbitrary color utilities must be masked before countStyleColorsUnwaived
+      const r76TwApplyToks = [
+        [join(r72Dir, "src/t1.css"), ".card { @apply bg-[oklch(from_var(--brand)_0.7_c_h)]; }\n"],
+        [join(r72Dir, "src/t2.css"), ".card { @apply bg-[hsl(from_var(--brand)_h_s_50%)]; }\n"],
+        [join(r72Dir, "src/a3.vue"), "<template><style>.x { @apply bg-[oklch(from_var(--brand)_0.7_c_h)]; }</style></template>\n"],
+        [join(r72Dir, "src/a4.tsx"), "export const C = styled.div`@apply bg-[hsl(from_var(--brand)_h_s_50%)];`;\n"],
+        [join(r72Dir, "src/a5.css"), ".x { @apply [border-top-color:oklch(from_var(--brand)_0.7_c_h)]; }\n"],
+      ];
+      mkdirSync(join(r72Dir, "src"), { recursive: true });
+      for (const [fp, content] of r76TwApplyToks) {
+        writeFileSync(fp, content);
+        const res = runGate(checker, fp);
+        assert.equal(res.status, 0, `R76 #2 (${fp}): tokenized Tailwind @apply color must pass with styleColors=0: ${res.stdout}`);
+        assert.match(res.stdout, /styleColors=0\b/);
+        assert.match(res.stdout, /twArbitrary=0\b/);
+      }
+      const r76TwApplyBad = join(r72Dir, "src/bad.css");
+      writeFileSync(r76TwApplyBad, ".bad { @apply bg-[oklch(from_#ff00aa_0.7_c_h)]; }\n");
+      const r76TwApplyBadRes = runGate(checker, r76TwApplyBad);
+      assert.equal(r76TwApplyBadRes.status, 1);
+      assert.match(r76TwApplyBadRes.stdout, /twArbitrary=1\b/);
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

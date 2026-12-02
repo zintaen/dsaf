@@ -1732,7 +1732,7 @@ function flattenGenericTokens(
       flattenGenericTokens(v, [...prefix], out, rawAliases, compositeRaws, modeSet, true, curType, treeRoot);
       continue;
     }
-    if (k.startsWith("$")) continue;
+    if (k.startsWith("$") || k === "extensions") continue;
     if ((k === "type" || k === "description") && (v == null || typeof v !== "object")) continue;
     if (v && typeof v === "object" && !Array.isArray(v)) {
       flattenGenericTokens(v, [...prefix, k], out, rawAliases, compositeRaws, modeSet, true, curType, treeRoot);
@@ -3151,7 +3151,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
           collectRawPaths(v, segs, fm);
           continue;
         }
-        if (k.startsWith("$")) continue;
+        if (k.startsWith("$") || k === "extensions") continue;
         if ((k === "type" || k === "description") && (v == null || typeof v !== "object")) continue;
         if (v && typeof v === "object" && !Array.isArray(v)) collectRawPaths(v, [...segs, k], fm);
       }
@@ -3374,6 +3374,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
         mergedDarkComposites.delete(dk);
       } else if (darkAliases.has(dk)) {
         mergedDarkOut.delete(dk);
+        if (!darkFallbacks.has(dk)) mergedDarkFallbacks.delete(dk);
         mergedDarkComposites.delete(dk);
       } else if (darkComposites.has(dk)) {
         mergedDarkOut.delete(dk);
@@ -7522,6 +7523,60 @@ function runSelfTest() {
       const r75CmpDarkOnly = compareVertices({ figmaPath: r75FigDarkOnly, tokensArg: r75TwinTokDir });
       assert.equal(r75CmpDarkOnly.summary.matchedCount, 1);
       assert.equal(r75CmpDarkOnly.summary.codeOnlyCount, 1, "R75 A3 #2 negative: unmatched light mode reports once (not duplicated for twin)");
+
+      // Round 76 #3: dark-mode CSS var() alias without fallback must clear stale light-mode fallback from mergedDarkFallbacks
+      const r76Dir = join(scratch, "r76-dark-fb-ext");
+      const r76NoFbCssDir = join(r76Dir, "no-fb-css");
+      mkdirSync(r76NoFbCssDir, { recursive: true });
+      writeFileSync(
+        join(r76NoFbCssDir, "tokens.css"),
+        ':root { --surface-card: var(--card-light, #ffffff); }\n[data-theme="dark"] { --surface-card: var(--card-dark); }\n'
+      );
+      const r76NoFbDef = loadDefinedTokens(r76NoFbCssDir);
+      assert.equal(
+        r76NoFbDef.__darkCssTokens?.has("surface.card") ?? false,
+        false,
+        "R76 #3: dark alias without fallback must not resolve to light mode fallback #ffffff"
+      );
+      const r76FigDark = join(r76Dir, "fig-dark.json");
+      writeFileSync(r76FigDark, JSON.stringify({ dark: { surface: { card: { $type: "color", $value: "#111111" } } } }));
+      const r76NoFbCmp = compareVertices({ figmaPath: r76FigDark, tokensArg: r76NoFbCssDir });
+      assert.equal(r76NoFbCmp.summary.matchedCount, 0);
+      assert.equal(r76NoFbCmp.summary.valueDriftCount, 0, "R76 #3: must not report false valueDrift against stale #ffffff");
+      assert.equal(r76NoFbCmp.summary.designOnlyCount, 1);
+
+      const r76WithFbCssDir = join(r76Dir, "with-fb-css");
+      mkdirSync(r76WithFbCssDir, { recursive: true });
+      writeFileSync(
+        join(r76WithFbCssDir, "tokens.css"),
+        ':root { --surface-card: var(--card-light, #ffffff); }\n[data-theme="dark"] { --surface-card: var(--card-dark, #111111); }\n'
+      );
+      const r76WithFbDef = loadDefinedTokens(r76WithFbCssDir);
+      assert.equal(r76WithFbDef.__darkCssTokens?.get("surface.card"), "#111111", "R76 #3 positive: explicit dark fallback must still resolve");
+      const r76WithFbCmp = compareVertices({ figmaPath: r76FigDark, tokensArg: r76WithFbCssDir });
+      assert.equal(r76WithFbCmp.summary.matchedCount, 1);
+      assert.equal(r76WithFbCmp.summary.valueDriftCount, 0);
+
+      // Round 76 #4: group-level unprefixed `extensions` bag must be skipped during generic flattening
+      const r76ExtTokDir = join(r76Dir, "ext-tokens");
+      mkdirSync(r76ExtTokDir, { recursive: true });
+      writeFileSync(
+        join(r76ExtTokDir, "tokens.json"),
+        JSON.stringify({
+          color: {
+            $type: "color",
+            extensions: { figma: { collectionId: "c1" } },
+            primary: { $value: "#2563eb" },
+          },
+        })
+      );
+      const r76ExtFig = join(r76Dir, "ext-fig.json");
+      writeFileSync(r76ExtFig, JSON.stringify({ color: { primary: { $type: "color", $value: "#2563eb" } } }));
+      const r76ExtDef = loadDefinedTokens(r76ExtTokDir);
+      assert.equal(r76ExtDef.has("color.extensions.figma.collection.id"), false, "R76 #4: extensions metadata must not flatten into token map");
+      const r76ExtCmp = compareVertices({ figmaPath: r76ExtFig, tokensArg: r76ExtTokDir });
+      assert.equal(r76ExtCmp.summary.matchedCount, 1);
+      assert.equal(r76ExtCmp.summary.codeOnlyCount, 0);
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

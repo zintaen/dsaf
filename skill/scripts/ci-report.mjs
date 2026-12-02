@@ -186,7 +186,7 @@ function skipWsAndBlockCommentsBack(s, pos, minStart = 0, allowNewlines = true) 
   return cur;
 }
 
-function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStart) {
+function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStart, allowJsx = true) {
   const firstSlash = str.indexOf("//", lineStart);
   if (firstSlash === -1 || firstSlash >= lineEnd) return -1;
   const btIdx = str.indexOf("`", lineStart);
@@ -257,7 +257,7 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
       continue;
     }
     if (ch === "/") {
-      const reEnd = skipJsRegexInExpr(str, k, lastSig, scanStart, false);
+      const reEnd = skipJsRegexInExpr(str, k, lastSig, scanStart, false, allowJsx);
       if (reEnd !== -1 && reEnd <= lineEnd) {
         lastSig = "/";
         k = reEnd - 1;
@@ -281,13 +281,13 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
   return -1;
 }
 
-function skipWsAndJsCommentsBack(s, pos, minStart = 0) {
+function skipWsAndJsCommentsBack(s, pos, minStart = 0, allowJsx = true) {
   let cur = pos;
   while (cur >= minStart) {
     cur = skipWsAndBlockCommentsBack(s, cur, minStart, true);
     if (cur < minStart) break;
     const lineStart = Math.max(minStart, s.lastIndexOf("\n", cur) + 1);
-    const lc = findLineCommentStartOnLine(s, lineStart, cur + 1, minStart);
+    const lc = findLineCommentStartOnLine(s, lineStart, cur + 1, minStart, allowJsx);
     if (lc !== -1) {
       cur = lc - 1;
       continue;
@@ -306,7 +306,7 @@ function isRawHtmlTag(tagObjOrRaw, expectedLower, caseSensitive = false) {
 }
 
 function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx = true) {
-  const p = skipLineComments ? skipWsAndJsCommentsBack(s, idx - 1, minStart) : skipWsAndBlockCommentsBack(s, idx - 1, minStart, true);
+  const p = skipLineComments ? skipWsAndJsCommentsBack(s, idx - 1, minStart, allowJsx) : skipWsAndBlockCommentsBack(s, idx - 1, minStart, true);
   if (p < minStart || s[p] !== "!") return false;
   if (p > minStart && s[p - 1] === "!") return false;
   const q = skipWsAndBlockCommentsBack(s, p - 1, minStart, false);
@@ -370,7 +370,7 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
       const nextC = s[rxStart + 1] || "";
       if (s[rxStart] !== "/" || nextC === "/" || nextC === "*" || nextC === ">") return -1;
       if (rxStart > scanStart && s[rxStart - 1] === "<") return -1;
-      const kwEndF = skipLineComments ? skipWsAndJsCommentsBack(s, rxStart - 1, scanStart) : skipWsAndBlockCommentsBack(s, rxStart - 1, scanStart, true);
+      const kwEndF = skipLineComments ? skipWsAndJsCommentsBack(s, rxStart - 1, scanStart, allowJsx) : skipWsAndBlockCommentsBack(s, rxStart - 1, scanStart, true);
       const winStartF = Math.max(scanStart, kwEndF - 23);
       const cleanBeforeF = kwEndF >= scanStart ? s.slice(winStartF, kwEndF + 1) : "";
       const isPost = (lastSigF === "+" || lastSigF === "-") && /(?:\+\+|--)$/.test(cleanBeforeF);
@@ -379,7 +379,7 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
       let hasDotF = false;
       if (kwMatchF) {
         const kwStartF = winStartF + (kwMatchF[0].length - kwMatchF[1].length);
-        const df = skipLineComments ? skipWsAndJsCommentsBack(s, kwStartF - 1, scanStart) : skipWsAndBlockCommentsBack(s, kwStartF - 1, scanStart, true);
+        const df = skipLineComments ? skipWsAndJsCommentsBack(s, kwStartF - 1, scanStart, allowJsx) : skipWsAndBlockCommentsBack(s, kwStartF - 1, scanStart, true);
         hasDotF = df >= scanStart && s[df] === ".";
       }
       const okS =
@@ -683,7 +683,7 @@ export function skipJsRegexInExpr(s, idx, lastSig, minStart = 0, skipLineComment
   if (next === "/" || next === "*" || next === ">") return -1;
   if (idx > minStart && s[idx - 1] === "<") return -1;
   const skipBack = (pos) =>
-    skipLineComments ? skipWsAndJsCommentsBack(s, pos, minStart) : skipWsAndBlockCommentsBack(s, pos, minStart, true);
+    skipLineComments ? skipWsAndJsCommentsBack(s, pos, minStart, allowJsx) : skipWsAndBlockCommentsBack(s, pos, minStart, true);
   const kwEnd = skipBack(idx - 1);
   const winStart = Math.max(minStart, kwEnd - 23);
   const cleanBefore = kwEnd >= minStart ? s.slice(winStart, kwEnd + 1) : "";
@@ -769,7 +769,7 @@ export function findSvgBlockRanges(src, options = {}) {
         continue;
       }
       if (brace > 0) {
-        const reEnd = skipJsRegexInExpr(s, i, lastSig, openStart + 4);
+        const reEnd = skipJsRegexInExpr(s, i, lastSig, openStart + 4, true, allowSvgJsx);
         if (reEnd !== -1) {
           i = reEnd;
           lastSig = "/";
@@ -899,7 +899,7 @@ export function findSvgBlockRanges(src, options = {}) {
               continue;
             }
             if (tb > 0) {
-              const reEnd = skipJsRegexInExpr(s, ti, tLastSig, scan + 1);
+              const reEnd = skipJsRegexInExpr(s, ti, tLastSig, scan + 1, true, allowSvgJsx);
               if (reEnd !== -1) { ti = reEnd; tLastSig = "/"; continue; }
             }
             if (tc === '"' || tc === "'" || tc === BT) tq = tc;
@@ -1672,7 +1672,7 @@ function findAstroFrontmatterEnd(srcText, fmBodyStart) {
       k = closeC === -1 ? srcText.length : closeC + 2;
       continue;
     }
-    const reEnd = skipJsRegexInExpr(srcText, k, lastSig, fmBodyStart);
+    const reEnd = skipJsRegexInExpr(srcText, k, lastSig, fmBodyStart, true, false);
     if (reEnd !== -1 && reEnd <= srcText.length) {
       lastSig = "/";
       k = reEnd;
@@ -2178,6 +2178,13 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
     getPartialAt(pos);
     return Boolean(activeScriptJsx()) || (!isMarkupSfc && allowJsx);
   };
+  isInOpenMarkup.inJsExpr = (pos) => {
+    const partial = getPartialAt(pos);
+    if (partial) return partial.exprStart !== -1;
+    if (inRawTag === "script" || (fmFenceEnd !== -1 && pos < fmFenceEnd) || Boolean(activeScriptJsx())) return true;
+    const top = topFrame();
+    return Boolean(!inRawTag && top && top.kind === "brace");
+  };
   return isInOpenMarkup;
 }
 
@@ -2602,10 +2609,11 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
       lastSig === "!" &&
       isTsNonNullBang(chars.slice(tsBangWinStart, i).join(""), i - tsBangWinStart, 0, true, allowJsxAtBang);
     const isJsColonRegexStart =
+      isCandidateSlash &&
       lastSig === ":" &&
       !isCssOnlyScan &&
       !inSfcStyleBlock &&
-      (!optObj.isMarkupSfc || jsBoundaryStart > 0);
+      (!optObj.isMarkupSfc || jsBoundaryStart > 0 || Boolean(isInOpenMarkupAt.inJsExpr?.(i)));
     const kwRegexStartM =
       /(?:^|[^\w$.])(return|case|default|throw|typeof|void|delete|in|of|new|yield|await|else|do)$/.exec(cleanLookback);
     let hasDotBeforeKw = false;
@@ -3972,7 +3980,10 @@ export function isTokenizedTwArbitraryColor(tok) {
   const innerBracket = extractTwArbitraryBracket(tok);
   if (!innerBracket) return false;
   const inner = innerBracket
-    .replace(/^(?:color|background-color|background|border-color|outline-color|fill|stroke|accent-color|caret-color):/i, "")
+    .replace(
+      /^(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color|shadow|image|length):/i,
+      ""
+    )
     .trim();
   if (!inner || inner.startsWith("#")) return false;
   const normFn = inner.replace(/--[a-zA-Z0-9_-]+|_/g, (m) => (m === "_" ? " " : m));
@@ -4100,7 +4111,7 @@ function findBalancedDelimEndSimple(s, openIdx, openCh, closeCh, allowJsx = fals
       i = nl;
       continue;
     }
-    const reEnd = isCss ? -1 : skipJsRegexInExpr(s, i, lastSig, openIdx + 1);
+    const reEnd = isCss ? -1 : skipJsRegexInExpr(s, i, lastSig, openIdx + 1, true, allowJsx);
     if (reEnd !== -1) {
       i = reEnd - 1;
       lastSig = "/";
@@ -4244,6 +4255,7 @@ function isCssTaggedTemplateAt(s, btIdx, minStart) {
 }
 
 function copyStringLiteralsPreservingLines(s, start, end, copySpan, opts = {}) {
+  const allowJsx = opts?.allowJsx !== undefined ? Boolean(opts.allowJsx) : true;
   let i = start;
   let quote = null;
   let quoteState = null;
@@ -4309,7 +4321,7 @@ function copyStringLiteralsPreservingLines(s, start, end, copySpan, opts = {}) {
       i = nl === -1 || nl + 1 > end ? end : nl + 1;
       continue;
     }
-    const reEnd = skipJsRegexInExpr(s, i, lastSig, start);
+    const reEnd = skipJsRegexInExpr(s, i, lastSig, start, true, allowJsx);
     if (reEnd !== -1 && reEnd <= end) {
       i = reEnd;
       lastSig = "/";
@@ -4699,7 +4711,7 @@ export function findScriptCloseRaw(src, bodyStart, allowJsx = false) {
       continue;
     }
     if (ch === "/") {
-      const reEnd = skipJsRegexInExpr(s, i, lastSig, bodyStart);
+      const reEnd = skipJsRegexInExpr(s, i, lastSig, bodyStart, true, allowJsx);
       if (reEnd !== -1) {
         i = reEnd;
         lastSig = "/";
@@ -5672,6 +5684,11 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
   const skipTsGenericArgs = (startCur) => {
     return skipTsGenericArgsInSrc(sForCtx, startCur);
   };
+  const allowJsxInSurface =
+    options?.allowJsx !== undefined
+      ? Boolean(options.allowJsx)
+      : !options?.isMarkupSfc && !isNonJsxPath(options?.filePath);
+  const tplCopyOpts = { statefulCssQuotes: true, allowJsx: allowJsxInSurface };
   for (const m of sForCtx.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled\b|\bcss\b|\bcreateGlobalStyle\b|\bkeyframes\b)\s*/g)) {
     if (
       inSpans(m.index, ctx.proseSpans) ||
@@ -5721,7 +5738,7 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
           cur = -1;
           break;
         }
-        copyStringLiteralsPreservingLines(sForCtx, cur + 1, endChainParen, copyCssSpanMasked, { statefulCssQuotes: true });
+        copyStringLiteralsPreservingLines(sForCtx, cur + 1, endChainParen, copyCssSpanMasked, tplCopyOpts);
         cur = endChainParen + 1;
         while (cur < sForCtx.length && /\s/.test(sForCtx[cur])) cur++;
       }
@@ -5733,7 +5750,7 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
     if (sForCtx[cur] === "(") {
       const endObjCall = findBalancedDelimEndSimple(sForCtx, cur, "(", ")");
       if (endObjCall !== -1 && !(isBareHelper && isNonCallHelperDecl(sForCtx, m.index, cur, endObjCall))) {
-        copyStringLiteralsPreservingLines(sForCtx, cur + 1, endObjCall, copyCssSpanMasked, { statefulCssQuotes: true });
+        copyStringLiteralsPreservingLines(sForCtx, cur + 1, endObjCall, copyCssSpanMasked, tplCopyOpts);
       }
       continue;
     }
@@ -5759,7 +5776,7 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
         const endExpr = findBalancedDelimEndSimple(sForCtx, i + 1, "{", "}");
         if (endExpr === -1) break;
         if (!cssQuote) {
-          copyStringLiteralsPreservingLines(sForCtx, i + 2, endExpr, copyCssSpanMasked, { statefulCssQuotes: true });
+          copyStringLiteralsPreservingLines(sForCtx, i + 2, endExpr, copyCssSpanMasked, tplCopyOpts);
         }
         i = endExpr + 1;
         continue;
@@ -6905,7 +6922,7 @@ export function scanMarkupContexts(src, options = {}) {
         i = nl === -1 || nl + 1 > endIdx ? endIdx : nl + 1;
         continue;
       }
-      const reEnd = skipJsRegexInExpr(s, i, lastSig, startIdx);
+      const reEnd = skipJsRegexInExpr(s, i, lastSig, startIdx, true, allowJsx);
       if (reEnd !== -1 && reEnd <= endIdx) {
         i = reEnd;
         lastSig = "/";
@@ -11144,6 +11161,96 @@ function runSelfTest() {
       const r75ScssOut = extractImportantStyleSurfacePreservingLines(r75ScssLineImp, true, { filePath: "a.scss" });
       assert.doesNotMatch(r75ScssOut, /red/, "R75 A4 #8: SCSS // line comment with quote must strip cleanly when isStyle=true");
       assert.match(r75ScssOut, /#112233 !important/, "R75 A4 #8: SCSS rule after // comment must preserve !important");
+
+      // Round 76 #2 parity + #5 non-JSX allowJsx forwarding + #6 SFC template colon-regex quote tracking:
+      assert.equal(
+        isTokenizedTwArbitraryColor("[border-top-color:oklch(from_var(--brand)_0.7_c_h)]"),
+        true,
+        "R76 #2 parity: logical/physical border property prefix must work in isTokenizedTwArbitraryColor"
+      );
+      assert.equal(isTokenizedTwArbitraryColor("[border-top-color:oklch(from_#ff00aa_0.7_c_h)]"), false);
+
+      const r76VueTs = [
+        '<script lang="ts">',
+        "const x = <Foo>bar;",
+        'if (ok) !/`"/.test(x);',
+        "</script>",
+        '<template><div style="color: #ff00aa"></div></template>',
+        "",
+      ].join("\n");
+      assert.ok(findScriptCloseRaw(r76VueTs, r76VueTs.indexOf(">") + 1, false), "R76 #5: findScriptCloseRaw must close <script lang='ts'> after <Foo> and !/`\"/");
+      assert.deepEqual(
+        scanMarkupContexts(r76VueTs, { isMarkupSfc: true, braceExprs: false, mustacheExprs: true, filePath: "A.vue" }).openTags.map((t) => t.tag),
+        ["script", "template", "div"]
+      );
+
+      const r76AstroFm = [
+        "---",
+        "const x = <Foo>bar;",
+        'if (ok) !/`"/.test(x);',
+        "// dsaf-ignore dsaf/hardcoded-color -- valid frontmatter waiver",
+        'const color = "#ff00aa";',
+        "---",
+        '<div class="outline-none">real</div>',
+        "",
+      ].join("\n");
+      const r76AstroIg = parseInlineIgnores(r76AstroFm, { filePath: "A.astro", isMarkupSfc: true, braceExprs: true });
+      assert.equal(r76AstroIg.length, 1, "R76 #5: Astro frontmatter waiver after <Foo> + !/`\"/ must parse");
+      assert.equal(r76AstroIg[0].line, 4);
+      assert.doesNotMatch(
+        stripCommentsPreservingLines(r76AstroFm, { filePath: "A.astro", isMarkupSfc: true, braceExprs: true }),
+        /valid frontmatter waiver/
+      );
+      assert.deepEqual(
+        scanMarkupContexts(r76AstroFm, { filePath: "A.astro", isMarkupSfc: true, braceExprs: true }).openTags.map((t) => t.tag),
+        ["div"]
+      );
+
+      const r76TsStyled = [
+        "const Box = styled.div`",
+        '  --a: ${(() => { const x = <Foo>bar; if (ok) !/`"/.test(x); return "#112233"; })()};',
+        '  ${(() => { const y = <Bar>baz; if (ok) !/`"/.test(y); return "outline: none;"; })()}',
+        "  color: #ff00aa !important;",
+        "`;",
+        "",
+      ].join("\n");
+      assert.equal(findCssInJsTemplateRanges(r76TsStyled, null, { filePath: "a.ts" }).length, 1);
+      assert.match(extractImportantStyleSurfacePreservingLines(r76TsStyled, false, { filePath: "a.ts" }), /#ff00aa !important/);
+
+      const r76SvelteColon = [
+        '<div data-ok={cond ? /x/ : /k: "/.test(v)} class="p-4',
+        "  /* dsaf-ignore dsaf/hardcoded-color -- spoofed inside attr */",
+        '" style="color: #ff00aa" />',
+        "",
+      ].join("\n");
+      assert.deepEqual(
+        parseInlineIgnores(r76SvelteColon, { filePath: "Comp.svelte", isMarkupSfc: true, braceExprs: true }),
+        [],
+        "R76 #6: Svelte colon-preceded regex in {expr} must not invert class attribute quotes"
+      );
+      assert.equal(
+        applyIgnores(
+          [{ file: "Comp.svelte", line: 3, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", message: "#ff00aa" }],
+          r76SvelteColon,
+          "Comp.svelte",
+          { reportUnusedIgnores: true }
+        ).active.length,
+        1
+      );
+
+      const r76VueColon = [
+        "<template>",
+        '  <div>{{ cond ? /x/ : /k: "/.test(v) }} <span class="p-4',
+        "    /* dsaf-ignore dsaf/hardcoded-color -- spoofed inside attr */",
+        '  " style="color: #ff00aa" /></div>',
+        "</template>",
+        "",
+      ].join("\n");
+      assert.deepEqual(
+        parseInlineIgnores(r76VueColon, { filePath: "Comp.vue", isMarkupSfc: true, braceExprs: false, mustacheExprs: true }),
+        [],
+        "R76 #6: Vue mustache colon-preceded regex must not invert class attribute quotes"
+      );
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");
