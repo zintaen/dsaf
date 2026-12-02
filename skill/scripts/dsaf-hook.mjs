@@ -28,6 +28,7 @@ import {
   exitAfterStdoutFlush,
   extractImportantStyleSurfacePreservingLines,
   extractRealStyleBlocks,
+  findBalancedDelimEndSimple,
   findCssInJsTemplateRanges,
   findHardcodedColorFunctions,
   findSvelteStyleDirectives,
@@ -1169,6 +1170,13 @@ export function extractAtApplyStatements(cssStr) {
       i++;
       continue;
     }
+    if (ch === "$" && s[i + 1] === "{") {
+      const endE = findBalancedDelimEndSimple(s, i + 1, "{", "}");
+      if (endE !== -1) {
+        i = endE + 1;
+        continue;
+      }
+    }
     if ((ch === "#" || ch === "@") && s[i + 1] === "{") {
       interpDepth++;
       i += 2;
@@ -1272,6 +1280,13 @@ export function extractAtApplyStatements(cssStr) {
             sq = kc;
             k++;
             continue;
+          }
+          if (kc === "$" && s[k + 1] === "{") {
+            const endE = findBalancedDelimEndSimple(s, k + 1, "{", "}");
+            if (endE !== -1) {
+              k = endE + 1;
+              continue;
+            }
           }
           if ((kc === "#" || kc === "@") && s[k + 1] === "{") {
             sInterp++;
@@ -4913,6 +4928,58 @@ export function buildTailwindScanSurfacePreservingLines(surface, isStyle = false
     }
     return applyOut.join("");
   };
+  const maskTemplateInterpPreservingLines = (tplStr) => {
+    const ts = String(tplStr || "");
+    if (!ts.includes("${")) return ts;
+    const chars = ts.split("");
+    let cssQ = null;
+    let brDepth = 0;
+    for (let i = 0; i < ts.length; i++) {
+      const ch = ts[i];
+      if (ch === "\\") {
+        let runEnd = i;
+        while (runEnd < ts.length && ts[runEnd] === "\\") runEnd++;
+        const bs = runEnd - i;
+        const nextCh = runEnd < ts.length ? ts[runEnd] : "";
+        if ((nextCh === '"' || nextCh === "'") && (bs % 4 === 1 || bs % 4 === 2)) {
+          if (cssQ === nextCh) cssQ = null;
+          else if (!cssQ) cssQ = nextCh;
+          i = runEnd;
+          continue;
+        }
+        if (bs % 2 === 1 && runEnd < ts.length) {
+          i = runEnd;
+          continue;
+        }
+        i = runEnd - 1;
+        continue;
+      }
+      if (ch === "$" && ts[i + 1] === "{") {
+        const endE = findBalancedDelimEndSimple(ts, i + 1, "{", "}");
+        if (endE !== -1) {
+          const fill = cssQ || brDepth > 0 ? "_" : " ";
+          for (let k = i; k <= endE; k++) {
+            if (chars[k] !== "\n") chars[k] = fill;
+          }
+          if (ch === "\n") brDepth = 0;
+          i = endE;
+          continue;
+        }
+      }
+      if (cssQ) {
+        if (ch === cssQ || ch === "\n") {
+          cssQ = null;
+          if (ch === "\n") brDepth = 0;
+        }
+        continue;
+      }
+      if (ch === "\n") brDepth = 0;
+      else if (ch === "[") brDepth++;
+      else if (ch === "]") brDepth = Math.max(0, brDepth - 1);
+      else if (ch === '"' || ch === "'") cssQ = ch;
+    }
+    return chars.join("");
+  };
   let twSurface;
   if (isStyle) {
     twSurface = extractApplyOnlyPreservingLines(s);
@@ -4932,9 +4999,8 @@ export function buildTailwindScanSurfacePreservingLines(surface, isStyle = false
       if (isJsxStyle) {
         rawSeg = cleanStyleBlockTextPreservingLines(rawSeg, true);
       } else if (isJsEscapedCss) {
-        rawSeg = normalizeJsCssQuoteEscapesPreservingOffsets(
-          isTemplateCss ? stripCssCommentsInTemplatePreservingLines(rawSeg) : rawSeg
-        );
+        const seg = isTemplateCss ? maskTemplateInterpPreservingLines(stripCssCommentsInTemplatePreservingLines(rawSeg)) : rawSeg;
+        rawSeg = normalizeJsCssQuoteEscapesPreservingOffsets(seg);
       }
       copySlice(s0, e0, extractApplyOnlyPreservingLines(rawSeg));
     }
@@ -11195,10 +11261,10 @@ export function scanUiContent(raw, filePath, options = {}) {
         styleTagRanges.push([blk.bodyStart, blk.bodyEnd, Boolean(blk.isJsxStyle)]);
       }
       for (const tr of findCssInJsTemplateRanges(surface, twSurfCtx, markupOpts)) {
-        styleTagRanges.push([tr.contentStart, tr.contentEnd]);
+        styleTagRanges.push([tr.contentStart, tr.contentEnd, false, true, true]);
       }
       for (const ar of collectReflexRawCssAttrRanges(surface, twSurfCtx)) {
-        styleTagRanges.push([ar.start, ar.end]);
+        styleTagRanges.push([ar.start, ar.end, false, Boolean(ar.isJsString || ar.isTemplate), Boolean(ar.isTemplate)]);
       }
       for (const cr of collectReflexCssInJsCallRanges(surface, twSurfCtx)) {
         styleTagRanges.push([cr.start, cr.end, false, true, Boolean(cr.isTemplate)]);
@@ -16249,6 +16315,81 @@ function runSelfTest() {
       );
       const r78GlobalCallRef = scanUiContent('const G = createGlobalStyle(".a { @apply w-[123px]; }");\n', "r78-global-call-reflex.tsx", { tier: "reflex" });
       assert.equal(r78GlobalCallRef.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 1);
+
+      // Round 79 #1: unnormalized JS quote escapes in CSS-in-JS tagged templates and raw CSS attributes must still report @apply tailwind-arbitrary
+      for (const [fn, code] of [
+        ["r79-esc-dq.tsx", '<div css={".a { @apply content-[\\"x\\"] bg-[#ff00aa]; }"} />\n'],
+        ["r79-esc-sq.tsx", "<div css={'.a { @apply content-[\\'x\\'] p-[13px]; }'} />\n"],
+        ["r79-esc-tpl.tsx", "const C = styled.div`\n  .a { @apply content-[\\\"x\\\"] p-[13px]; }\n`;\n"],
+      ]) {
+        const r79Esc = scanUiContent(code, fn, { tier: "reflex" });
+        assert.ok(
+          r79Esc.active.some((f) => f.ruleId === "dsaf/tailwind-arbitrary"),
+          `R79 #1 (${fn}): expected dsaf/tailwind-arbitrary, got ${JSON.stringify(r79Esc.active)}`
+        );
+      }
+
+      // Round 79 #2: JS template ${...} inside @apply must not truncate downstream utilities
+      for (const [fn, code] of [
+        ["r79-interp-styled.tsx", "const C = styled.div`\n  .a { @apply ${tw} bg-[#ff00aa]; }\n`;\n"],
+        ["r79-interp-css.tsx", "const s = css(`\n  .a { @apply ${tw} p-[13px]; }\n`);\n"],
+        ["r79-interp-attr.tsx", "<div css={`.a { @apply ${tw} bg-[#ff00aa]; }`} />\n"],
+        ["r79-interp-mix.tsx", "const M = styled.div`.a { @apply [data-x=${id}]:bg-[#ff00aa] ${fn(\"don't\")} p-[13px]; }`;\n"],
+      ]) {
+        const r79Int = scanUiContent(code, fn, { tier: "all" });
+        assert.ok(
+          r79Int.active.some((f) => f.ruleId === "dsaf/tailwind-arbitrary"),
+          `R79 #2 (${fn}): expected dsaf/tailwind-arbitrary, got ${JSON.stringify(r79Int.active)}`
+        );
+      }
+      assert.equal(
+        scanUiContent("const M = styled.div`.a { @apply [data-x=${id}]:bg-[#ff00aa] ${fn(\"don't\")} p-[13px]; }`;\n", "r79-interp-mix2.tsx", { tier: "reflex" }).active.filter(
+          (f) => f.ruleId === "dsaf/tailwind-arbitrary"
+        ).length,
+        2,
+        "R79 #2: both interpolated bracket token and downstream p-[13px] must trigger tailwind-arbitrary"
+      );
+
+      // Round 79 #3 & #8: inline waivers in css(`...`), styled("div")(`...`), css={`...`}, and Vue :style / v-bind:style
+      for (const [fn, code] of [
+        ["r79-waive-cssattr.tsx", 'export function P() {\n  return (\n    <div\n      css={`\n        /* dsaf-ignore dsaf/hardcoded-color -- brand gradient fallback */\n        color: #ff00aa;\n      `}\n    />\n  );\n}\n'],
+        ["r79-waive-csscall.tsx", "const s = css(`\n  /* dsaf-ignore dsaf/hardcoded-color -- brand gradient fallback */\n  color: #ff00aa;\n`);\n"],
+        ["r79-waive-styledcall.tsx", 'const B = styled("div")(`\n  /* dsaf-ignore dsaf/important-override -- override third-party style */\n  color: red !important;\n`);\n'],
+        ["r79-waive-vue-colon.vue", "<template>\n  <div :style=\"{\n    /* dsaf-ignore dsaf/important-override -- third-party tooltip override */\n    color: 'red !important'\n  }\" />\n</template>\n"],
+        ["r79-waive-vue-vbind.vue", '<template>\n  <div v-bind:style="`\n    /* dsaf-ignore dsaf/important-override -- third-party tooltip override */\n    color: red !important;\n  `" />\n</template>\n'],
+      ]) {
+        const r79W = scanUiContent(code, fn, { tier: "all" });
+        assert.equal(r79W.active.length, 0, `R79 #3/#8 (${fn}): justified Reflex finding must be waived, got ${JSON.stringify(r79W.active)}`);
+        assert.equal(r79W.counts.waived, 1, `R79 #3/#8 (${fn}): expected 1 waived finding`);
+      }
+      const r79FloorRej = scanUiContent(
+        "export const X = () => <div css={`\n  /* dsaf-ignore dsaf/no-transition-all -- cannot waive floor */\n  transition: all 0.2s;\n`} />;\n",
+        "r79-floor-rej.tsx",
+        { tier: "all" }
+      );
+      assert.ok(
+        r79FloorRej.active.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"),
+        `R79 #3: Floor waiver inside css={\`...\`} must emit floor-waiver-rejected, got ${JSON.stringify(r79FloorRej)}`
+      );
+
+      // Round 79 #6 & #7: control-header templates and JSX prose backticks before TS generic arrows
+      const r79Ctrl = scanUiContent('export function Demo({ ok }) {\n  if (ok) `hello`;\n  return <div className="transition-all" />;\n}\n', "r79-ctrl.tsx", { tier: "all" });
+      assert.equal(r79Ctrl.counts.floor, 1, "R79 #6: if (ok) `hello` must not invert parity and drop downstream Floor finding");
+      const r79Astro = scanUiContent("---\nif (ok) `\n---\n`;\nconst x = '<div class=\"transition-all\" />';\n---\n<main>clean</main>\n", "r79-astro.astro", { tier: "all" });
+      assert.equal(r79Astro.counts.floor, 0, "R79 #6: template inside Astro frontmatter after if (ok) must not close frontmatter early");
+      const r79Prose = scanUiContent(
+        "export function App() {\n  const hint = <kbd>`</kbd>;\n  const fn = // note `tick`\n  <T>(x: T) => x;\n  /* const Box = styled.div`transition: all 0.2s;`; */\n  return <div />;\n}\n",
+        "r79-prose.tsx",
+        { tier: "all" }
+      );
+      assert.equal(r79Prose.counts.floor, 0, "R79 #7: <kbd>`</kbd> before // note `tick` must not misclassify <T>(x: T) => x");
+      const r79ProseWaive = scanUiContent(
+        "export function App() {\n  const hint = <kbd>`</kbd>;\n  const fn = // note `tick`\n  <T>(x: T) => x;\n  // dsaf-ignore dsaf/important-override -- button elevation requires override\n  const Box = styled.div`border: 1px solid var(--c) !important;`;\n  return <Box />;\n}\n",
+        "r79-prose-waive.tsx",
+        { tier: "all" }
+      );
+      assert.equal(r79ProseWaive.active.length, 0);
+      assert.equal(r79ProseWaive.counts.waived, 1);
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

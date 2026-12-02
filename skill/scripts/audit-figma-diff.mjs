@@ -1473,6 +1473,12 @@ function propagateModeAffectedTokens(out, aliases, composites) {
     }
     if (set.size > 0) modeAffectedCanons.set(mp, set);
   }
+  const registerSynthLightTwin = (baseCk, synthCk) => {
+    if (!baseCk || !synthCk || baseCk === synthCk) return;
+    const twins = out.__extModeLightTwins instanceof Map ? out.__extModeLightTwins : (out.__extModeLightTwins = new Map());
+    if (!twins.has(baseCk)) twins.set(baseCk, synthCk);
+    if (!twins.has(synthCk)) twins.set(synthCk, baseCk);
+  };
   for (const [mp, affectedSet] of modeAffectedCanons.entries()) {
     let changed = true;
     while (changed) {
@@ -1496,6 +1502,7 @@ function propagateModeAffectedTokens(out, aliases, composites) {
             if (pointerRefs && pointerRefs.has(k) && !pointerRefs.has(synthKey)) {
               pointerRefs.set(synthKey, pointerRefs.get(k));
             }
+            if (mp === "light") registerSynthLightTwin(ck, synthCk);
           }
         }
       }
@@ -1520,6 +1527,7 @@ function propagateModeAffectedTokens(out, aliases, composites) {
               if (aliases.has(k) && !aliases.has(synthKey)) {
                 aliases.set(synthKey, aliases.get(k));
               }
+              if (mp === "light") registerSynthLightTwin(ck, synthCk);
             }
           }
         }
@@ -1541,6 +1549,7 @@ function propagateModeAffectedTokens(out, aliases, composites) {
             !hasCanonInMap(pointerRefs, synthCk)
           ) {
             composites.set(synthKey, rawComp);
+            if (mp === "light") registerSynthLightTwin(ck, synthCk);
           }
         }
       }
@@ -7640,6 +7649,104 @@ function runSelfTest() {
       }));
       const r78CmpExt = compareVertices({ figmaPath: r78FigExt, tokensArg: r78TokExt });
       assert.equal(r78CmpExt.summary.valueDriftCount, 0, `R78 #7 $extensions.mode pointer must resolve dark.hex, got ${JSON.stringify(r78CmpExt.valueDrift)}`);
+
+      // Round 79 #4: mode-propagated aliases/$ref/composites must register light twins in __extModeLightTwins
+      const r79Dir = join(r76Dir, "r79-twins");
+      mkdirSync(r79Dir, { recursive: true });
+      const r79TokPath = join(r79Dir, "tokens.json");
+      const r79FigPrefixed = join(r79Dir, "fig-prefixed.json");
+      const r79FigBare = join(r79Dir, "fig-bare.json");
+      const r79FigMissing = join(r79Dir, "fig-missing.json");
+      writeFileSync(
+        r79TokPath,
+        JSON.stringify({
+          bg: {
+            surface: {
+              $type: "color",
+              $value: "#ffffff",
+              $extensions: { mode: { light: "#ffffff", dark: "#0f172a" } },
+            },
+          },
+          card: {
+            bg: { $type: "color", $value: "{bg.surface}" },
+            panel: { $type: "color", $ref: "#/bg/surface" },
+            border: { $type: "border", $value: { color: "{bg.surface}", width: "1px", style: "solid" } },
+          },
+        })
+      );
+      writeFileSync(
+        r79FigPrefixed,
+        JSON.stringify({
+          light: {
+            bg: { surface: { $type: "color", $value: "#ffffff" } },
+            card: {
+              bg: { $type: "color", $value: "#ffffff" },
+              panel: { $type: "color", $value: "#ffffff" },
+              border: { $type: "border", $value: { color: "#ffffff", width: "1px", style: "solid" } },
+            },
+          },
+          dark: {
+            bg: { surface: { $type: "color", $value: "#0f172a" } },
+            card: {
+              bg: { $type: "color", $value: "#0f172a" },
+              panel: { $type: "color", $value: "#0f172a" },
+              border: { $type: "border", $value: { color: "#0f172a", width: "1px", style: "solid" } },
+            },
+          },
+        })
+      );
+      writeFileSync(
+        r79FigBare,
+        JSON.stringify({
+          bg: { surface: { $type: "color", $value: "#ffffff" } },
+          card: {
+            bg: { $type: "color", $value: "#ffffff" },
+            panel: { $type: "color", $value: "#ffffff" },
+            border: { $type: "border", $value: { color: "#ffffff", width: "1px", style: "solid" } },
+          },
+          dark: {
+            bg: { surface: { $type: "color", $value: "#0f172a" } },
+            card: {
+              bg: { $type: "color", $value: "#0f172a" },
+              panel: { $type: "color", $value: "#0f172a" },
+              border: { $type: "border", $value: { color: "#0f172a", width: "1px", style: "solid" } },
+            },
+          },
+        })
+      );
+      writeFileSync(
+        r79FigMissing,
+        JSON.stringify({
+          light: {
+            bg: { surface: { $type: "color", $value: "#ffffff" } },
+            card: {
+              panel: { $type: "color", $value: "#ffffff" },
+              border: { $type: "border", $value: { color: "#ffffff", width: "1px", style: "solid" } },
+            },
+          },
+          dark: {
+            bg: { surface: { $type: "color", $value: "#0f172a" } },
+            card: {
+              bg: { $type: "color", $value: "#0f172a" },
+              panel: { $type: "color", $value: "#0f172a" },
+              border: { $type: "border", $value: { color: "#0f172a", width: "1px", style: "solid" } },
+            },
+          },
+        })
+      );
+      const r79PrefCmp = compareVertices({ figmaPath: r79FigPrefixed, tokensArg: r79TokPath });
+      assert.equal(r79PrefCmp.summary.matchedCount, 8);
+      assert.equal(r79PrefCmp.summary.codeOnlyCount, 0, `R79 #4 prefixed: unexpected codeOnlyTokens ${JSON.stringify(r79PrefCmp.codeOnlyTokens)}`);
+      assert.equal(r79PrefCmp.summary.designOnlyCount, 0);
+      assert.equal(r79PrefCmp.summary.valueDriftCount, 0);
+      const r79BareCmp = compareVertices({ figmaPath: r79FigBare, tokensArg: r79TokPath });
+      assert.equal(r79BareCmp.summary.matchedCount, 8);
+      assert.equal(r79BareCmp.summary.codeOnlyCount, 0, `R79 #4 bare: unexpected codeOnlyTokens ${JSON.stringify(r79BareCmp.codeOnlyTokens)}`);
+      assert.equal(r79BareCmp.summary.designOnlyCount, 0);
+      assert.equal(r79BareCmp.summary.valueDriftCount, 0);
+      const r79MissCmp = compareVertices({ figmaPath: r79FigMissing, tokensArg: r79TokPath });
+      assert.equal(r79MissCmp.summary.codeOnlyCount, 1, `R79 #4 missing: card.bg must appear once, got ${JSON.stringify(r79MissCmp.codeOnlyTokens)}`);
+      assert.equal(r79MissCmp.codeOnlyTokens[0].key, "card.bg");
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

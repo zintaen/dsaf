@@ -2493,6 +2493,8 @@ export function analyzeDtcgModesAndContrast(source) {
   const leafModeParentRe =
     /(?:^|[._-])(?:bg|background|surface|canvas|card|panel|text|fg|foreground|ink|border|stroke|outline|ring|divider|shadow|icon|theme|mode)(?:\d+)?(?:$|[._-])/;
 
+  const lightColorKeys = new Set();
+  const darkColorKeys = new Set();
   const customColorModeKeys = new Map();
   const customModeCandidateSet = new Set();
   for (const tok of tokens) {
@@ -2553,16 +2555,20 @@ export function analyzeDtcgModesAndContrast(source) {
       );
       if (lightExtKey) {
         lightKeys.add(tok.path);
+        if (lightRgba) lightColorKeys.add(tok.path);
         pushResolved("light", lightRgba, false);
       } else if (tok.value != null || tok.ref) {
         lightKeys.add(tok.path);
+        if (lightRgba) lightColorKeys.add(tok.path);
         pushResolved("light", lightRgba, sameRgba);
       }
       if (darkExtKey) {
         darkKeys.add(tok.path);
+        if (darkRgba) darkColorKeys.add(tok.path);
         pushResolved("dark", darkRgba, false);
       } else if (tok.value != null || tok.ref) {
         darkKeys.add(tok.path);
+        if (darkRgba) darkColorKeys.add(tok.path);
         pushResolved("dark", darkRgba, sameRgba);
       }
       continue;
@@ -2584,9 +2590,10 @@ export function analyzeDtcgModesAndContrast(source) {
       return lowerPaths.has([...parts.slice(0, sIdx), opp].join(".").toLowerCase());
     });
     let mode = "default";
+    let modeKeyPath = tok.path;
     if (modeIdx !== -1) {
       mode = parts[modeIdx].toLowerCase();
-      const modeKeyPath = [...parts.slice(0, modeIdx), ...parts.slice(modeIdx + 1)].join(".");
+      modeKeyPath = [...parts.slice(0, modeIdx), ...parts.slice(modeIdx + 1)].join(".");
       if (mode === "light") lightKeys.add(modeKeyPath);
       else darkKeys.add(modeKeyPath);
     }
@@ -2603,19 +2610,28 @@ export function analyzeDtcgModesAndContrast(source) {
       if (differsByMode) {
         lightKeys.add(tok.path);
         darkKeys.add(tok.path);
+        lightColorKeys.add(tok.path);
+        darkColorKeys.add(tok.path);
         pushResolved("light", lRgba, false);
         pushResolved("dark", dRgba, false);
       } else if (lRgba && !dRgba) {
         lightKeys.add(tok.path);
+        lightColorKeys.add(tok.path);
         pushResolved("light", lRgba, false);
       } else if (dRgba && !lRgba) {
         darkKeys.add(tok.path);
+        darkColorKeys.add(tok.path);
         pushResolved("dark", dRgba, false);
       } else {
         invariantTokens.push(tok);
       }
     } else {
-      pushResolved(mode, resolveColorRgba(tok.value ?? (tok.ref ? { $ref: tok.ref } : null), byPath, [tok.path], mode), false);
+      const modeRgba = resolveColorRgba(tok.value ?? (tok.ref ? { $ref: tok.ref } : null), byPath, [tok.path], mode);
+      if (modeRgba) {
+        if (mode === "light") lightColorKeys.add(modeKeyPath);
+        else darkColorKeys.add(modeKeyPath);
+      }
+      pushResolved(mode, modeRgba, false);
     }
   }
 
@@ -2639,12 +2655,20 @@ export function analyzeDtcgModesAndContrast(source) {
         pushResolved("dark", darkRgba, actuallyInvariant);
       } else {
         if (!inLight) {
-          if (inDark) lightKeys.add(tok.path);
-          pushResolved("light", resolveColorRgba(baseVal, byPath, [tok.path], "light"), true);
+          const lFbRgba = resolveColorRgba(baseVal, byPath, [tok.path], "light");
+          if (inDark) {
+            lightKeys.add(tok.path);
+            if (lFbRgba) lightColorKeys.add(tok.path);
+          }
+          pushResolved("light", lFbRgba, true);
         }
         if (!inDark) {
-          if (inLight) darkKeys.add(tok.path);
-          pushResolved("dark", resolveColorRgba(baseVal, byPath, [tok.path], "dark"), true);
+          const dFbRgba = resolveColorRgba(baseVal, byPath, [tok.path], "dark");
+          if (inLight) {
+            darkKeys.add(tok.path);
+            if (dFbRgba) darkColorKeys.add(tok.path);
+          }
+          pushResolved("dark", dFbRgba, true);
         }
       }
     } else {
@@ -2683,7 +2707,7 @@ export function analyzeDtcgModesAndContrast(source) {
 
   const missingInDark = [...lightKeys].filter((k) => !darkKeys.has(k)).sort();
   const missingInLight = [...darkKeys].filter((k) => !lightKeys.has(k)).sort();
-  const customModeAllKeys = new Set([...lightKeys, ...darkKeys]);
+  const customModeAllKeys = new Set([...lightColorKeys, ...darkColorKeys]);
   for (const cmSet of customColorModeKeys.values()) {
     for (const k of cmSet) customModeAllKeys.add(k);
   }
@@ -9229,6 +9253,59 @@ function runSelfTest() {
       assert.equal(r78PtrRes.parity.lightCount, 3, `R78 #6: expected lightCount=3, got ${JSON.stringify(r78PtrRes.parity)}`);
       assert.equal(r78PtrRes.parity.darkCount, 3, `R78 #6: expected darkCount=3, got ${JSON.stringify(r78PtrRes.parity)}`);
       assert.deepEqual(r78PtrRes.contrast.failingPairs, [], `R78 #6: dark $ref sub-property must pass contrast, got ${JSON.stringify(r78PtrRes.contrast.failingPairs)}`);
+
+      // Round 79 #5: non-color multi-mode tokens (e.g. dimension) must not appear in customModes[].missing
+      const r79ExtDimRes = analyzeDtcgModesAndContrast({
+        color: {
+          bg: {
+            $type: "color",
+            $value: "#ffffff",
+            $extensions: { mode: { light: "#ffffff", dark: "#0f172a", "high-contrast": "#000000" } },
+          },
+          text: {
+            $type: "color",
+            $value: "#000000",
+            $extensions: { mode: { light: "#000000", dark: "#ffffff", "high-contrast": "#ffffff" } },
+          },
+        },
+        space: {
+          md: {
+            $type: "dimension",
+            $value: "16px",
+            $extensions: { mode: { light: "16px", dark: "16px", "high-contrast": "20px" } },
+          },
+        },
+      });
+      assert.equal(r79ExtDimRes.parity.lightCount, 3);
+      assert.equal(r79ExtDimRes.parity.darkCount, 3);
+      const r79HcExt = r79ExtDimRes.parity.customModes.find((m) => m.mode === "high-contrast");
+      assert.ok(r79HcExt, "R79 #5: high-contrast customMode must exist");
+      assert.equal(r79HcExt.count, 2);
+      assert.deepEqual(r79HcExt.missing, [], `R79 #5: non-color space.md must not appear in missing, got ${JSON.stringify(r79HcExt.missing)}`);
+
+      const r79ScopedDimRes = analyzeDtcgModesAndContrast({
+        color: {
+          bg: {
+            $type: "color",
+            $value: "#ffffff",
+            $extensions: { mode: { light: "#ffffff", dark: "#0f172a", "high-contrast": "#000000" } },
+          },
+          text: {
+            $type: "color",
+            $value: "#000000",
+            $extensions: { mode: { light: "#000000", dark: "#ffffff", "high-contrast": "#ffffff" } },
+          },
+          muted: {
+            $type: "color",
+            $value: "#475569",
+            $extensions: { mode: { light: "#475569", dark: "#94a3b8" } },
+          },
+        },
+        light: { space: { md: { $type: "dimension", $value: "16px" } } },
+        dark: { space: { md: { $type: "dimension", $value: "16px" } } },
+      });
+      const r79HcScoped = r79ScopedDimRes.parity.customModes.find((m) => m.mode === "high-contrast");
+      assert.deepEqual(r79HcScoped.missing, ["color.muted"], `R79 #5: expected only missing color token color.muted, got ${JSON.stringify(r79HcScoped.missing)}`);
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");
