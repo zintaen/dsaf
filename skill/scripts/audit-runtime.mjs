@@ -4265,10 +4265,19 @@ async function runSelfTest() {
       true,
       "Translucent ancestor opacity above opaque card keeps backdrop complex"
     );
-    assert.equal(
-      readFileSync(fileURLToPath(import.meta.url), "utf8").includes("} else if (args.live || isCdpAttached) {"),
-      true,
-      "CDP mode must enable DOM theme fallback during Light/Dark sweep"
+    const selfSrc = readFileSync(fileURLToPath(import.meta.url), "utf8");
+    const mainStart = selfSrc.indexOf("\nasync function main()");
+    assert.ok(mainStart > 0, "main() must exist in audit-runtime.mjs");
+    const mainSrc = selfSrc.slice(mainStart);
+    assert.match(
+      mainSrc,
+      /if\s*\(\s*!res\.ok\s*\)\s*await\s+applyDomThemeFallback\(m\.theme\)/,
+      "themeToggle path in main() must fall back to DOM theme switching when toggle fails"
+    );
+    assert.match(
+      mainSrc,
+      /cdpShellThemeClicked[\s\S]{0,250}else\s*\{\s*await\s+applyDomThemeFallback\(m\.theme\);/,
+      "CDP/default shell theme path in main() must fall back to DOM theme switching"
     );
 
     // Round 15 regressions (R15-A3-01): backdrop-filter must not be conflated with background-image inside opacity group

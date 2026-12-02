@@ -34,6 +34,7 @@ import {
   isUnmutedAutoplayVideo,
   maskAtApplyDeclsPreservingLines,
   maskCssQuotedStringsPreservingLines,
+  maskTailwindQuotedContentPreservingLines,
   scanUiContent,
   splitTailwindVariants,
   stripCssParens,
@@ -1365,7 +1366,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     if (transLines.size > 0) {
       const seenTrans = new Set();
       for (const span of tailwindSpans) {
-        const maskedContent = maskCssQuotedStringsPreservingLines(span.content, "_");
+        const maskedContent = maskTailwindQuotedContentPreservingLines(span.content, "_", Boolean(span.isJsString));
         for (const m of maskedContent.matchAll(twSpanTransRe)) {
           const absOff = span.contentStart + m.index;
           if (seenTrans.has(absOff)) continue;
@@ -1398,7 +1399,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     if (vwLines.size > 0) {
       const seenVw = new Set();
       for (const span of tailwindSpans) {
-        const maskedContent = maskCssQuotedStringsPreservingLines(span.content, "_");
+        const maskedContent = maskTailwindQuotedContentPreservingLines(span.content, "_", Boolean(span.isJsString));
         for (const m of maskedContent.matchAll(twSpanVwRe)) {
           const absOff = span.contentStart + m.index;
           if (seenVw.has(absOff)) continue;
@@ -1441,8 +1442,8 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
 
     if (outLines.size > 0) {
       for (const attr of extractTailwindClassSpans(nonStyleClean, { ...markupOpts, includeAllCvaArgs: true })) {
-        const maskedContent = maskCssQuotedStringsPreservingLines(attr.content, "_");
-        const maskedSiblings = maskCssQuotedStringsPreservingLines(attr.siblingClasses || "", "_");
+        const maskedContent = maskTailwindQuotedContentPreservingLines(attr.content, "_", Boolean(attr.isJsString));
+        const maskedSiblings = maskTailwindQuotedContentPreservingLines(attr.siblingClasses || "", "_", false);
         const twOut = analyzeTailwindOutline(maskedContent, maskedSiblings);
         const twUncovered = twOut.uncovered || (twOut.firstRemoval ? [twOut.firstRemoval] : []);
         if (!twOut.hasRemoval || !twOut.naked || twUncovered.length === 0) continue;
@@ -3314,6 +3315,52 @@ function runSelfTest() {
       const r66LessContent = readFileSync(r66LessVars, "utf8");
       assert.match(r66LessContent, /@width:\s*100vw;/, "R66 #9: Less @width must remain untouched");
       assert.match(r66LessContent, /@transition:\s*all 0\.2s;/, "R66 #9: Less @transition must remain untouched");
+
+      // Round 67 (#1 escaped quotes in content-[...], #2 url(}/url({)/@{}, #4 Vue comments, #5 non-Svelte { in class)
+      const r67Dir = join(scratch, "r67-fix");
+      mkdirSync(r67Dir, { recursive: true });
+      const r67EscClean = join(r67Dir, "esc-clean.tsx");
+      const escCleanSrc = [
+        'export const A = () => <div className={"before:content-[\\"a transition-all w-screen outline-none bg-[#ff00aa] b\\"]"} />;',
+        'export const B = () => <div className={"before:content-[\\"[1] transition-all bg-[#ff00aa]\\"]"} />;',
+      ].join("\n") + "\n";
+      writeFileSync(r67EscClean, escCleanSrc);
+      const r67EscCleanRes = applyFloorFixes(r67EscClean, { dryRun: false });
+      assert.equal(r67EscCleanRes.beforeFloor, 0, "R67 #1: escaped content-[...] inside JS strings must produce 0 Floor findings");
+      assert.equal(r67EscCleanRes.patchesApplied, 0, "R67 #1: fix-floor must not corrupt escaped content-[...] strings");
+      assert.equal(readFileSync(r67EscClean, "utf8"), escCleanSrc);
+
+      const r67EscReal = join(r67Dir, "esc-real.tsx");
+      writeFileSync(r67EscReal, 'export const C = () => <div className={"before:content-[\\"[1] transition-all\\"] transition-all"} />;\n');
+      const r67EscRealRes = applyFloorFixes(r67EscReal, { dryRun: false });
+      assert.equal(r67EscRealRes.beforeFloor, 1, "R67 #1: real transition-all after escaped content-[...] must be caught");
+      assert.equal(r67EscRealRes.afterFloor, 0, "R67 #1: real transition-all after escaped content-[...] must be remediated");
+      assert.equal(
+        readFileSync(r67EscReal, "utf8"),
+        'export const C = () => <div className={"before:content-[\\"[1] transition-all\\"] transition-colors"} />;\n',
+        "R67 #1: patch must rewrite only real utility without touching escaped content-[...] payload"
+      );
+
+      const r67UrlBraceCss = join(r67Dir, "url-brace.css");
+      writeFileSync(r67UrlBraceCss, ".a { background: url(/api?x=}); transition: all 0.2s; width: 100vw; outline: none; }\n");
+      const r67UrlRes = applyFloorFixes(r67UrlBraceCss, { dryRun: false });
+      assert.equal(r67UrlRes.beforeFloor, 3, "R67 #2: } inside unquoted url() must not truncate CSS rule before Floor decls");
+      assert.equal(r67UrlRes.afterFloor, 0, "R67 #2: all 3 Floor decls after url(/api?x=}) must be remediated");
+
+      const r67VueCmt = join(r67Dir, "vue-comments.vue");
+      writeFileSync(
+        r67VueCmt,
+        '<template><div :class="{\n  /* TODO: fix */\n  \'outline-none\': true\n}" /></template>\n'
+      );
+      const r67VueRes = applyFloorFixes(r67VueCmt, { dryRun: false });
+      assert.equal(r67VueRes.beforeFloor, 1, "R67 #4: Vue :class entry after comment with colon must still be detected");
+      assert.equal(r67VueRes.afterFloor, 0, "R67 #4: Vue :class entry after comment must be remediated");
+
+      const r67NonSvelte = join(r67Dir, "brace-class.html");
+      writeFileSync(r67NonSvelte, '<div class="btn { transition-all }">x</div>\n');
+      const r67NsRes = applyFloorFixes(r67NonSvelte, { dryRun: false });
+      assert.equal(r67NsRes.beforeFloor, 1, "R67 #5: non-Svelte quoted class containing { must not drop utilities");
+      assert.equal(r67NsRes.afterFloor, 0);
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

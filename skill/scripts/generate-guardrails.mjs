@@ -2316,11 +2316,53 @@ function stripTokenBlocks(css, allowLineComments = false, allowBacktickStrings =
       idx++;
       continue;
     }
-    if (allowLineComments && ch === "#" && stripped[idx + 1] === "{") {
+    if (
+      scssInterpDepth === 0 &&
+      (ch === "u" || ch === "U") &&
+      (idx === 0 || !/[A-Za-z0-9_$-]/.test(stripped[idx - 1])) &&
+      /^url\\s*\\(/i.test(stripped.slice(idx, idx + 16))
+    ) {
+      const openP = stripped.indexOf("(", idx + 3);
+      let uj = openP + 1;
+      let ud = 1;
+      let uq = null;
+      while (uj < stripped.length && ud > 0) {
+        const uc = stripped[uj];
+        if (uq) {
+          if (uc === "\\\\" && uj + 1 < stripped.length) {
+            uj += 2;
+            continue;
+          }
+          if (uc === uq || uc === "\\n") uq = null;
+          uj++;
+          continue;
+        }
+        if (uc === "\\\\" && uj + 1 < stripped.length) {
+          uj += 2;
+          continue;
+        }
+        if (uc === '"' || uc === "'") {
+          uq = uc;
+          uj++;
+          continue;
+        }
+        if (uc === "(") ud++;
+        else if (uc === ")") ud--;
+        uj++;
+      }
+      if (ud === 0) {
+        const urlSeg = stripped.slice(idx, uj);
+        for (let uk = 0; uk < urlSeg.length; uk++) pushChar(urlSeg[uk]);
+        curHeader += urlSeg;
+        idx = uj;
+        continue;
+      }
+    }
+    if ((ch === "#" || ch === "@") && stripped[idx + 1] === "{") {
       scssInterpDepth++;
-      pushChar("#");
+      pushChar(ch);
       pushChar("{");
-      curHeader += "#{";
+      curHeader += ch + "{";
       idx += 2;
       continue;
     }
@@ -6549,10 +6591,49 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     for (let li = 0; li < off && li < srcText.length; li++) if (srcText[li] === "\\n") ln++;
     return ln;
   };
-  const stripTwContentVal = (str) =>
-    String(str || "").replace(/(?<=^|[\\s"'\`:])!?content-\\[(?:'[^']*'|"[^"]*"|[^\\]]*)\\]/g, (seg) =>
-      seg.replace(/[^\\n]/g, " ")
-    );
+  const unescapeJsTwChunk = (str) =>
+    String(str || "").replace(/\\\\([\\\\nrtfv"'\`]|[^\\n])/g, (m, c) => (/[nrtfv]/.test(c) ? " " : c));
+  const stripTwContentVal = (str) => {
+    const raw = String(str || "");
+    if (!raw || !raw.includes("content-[")) return raw;
+    const chars = raw.split("");
+    const re = /(?<=^|[\\s"'\`:])!?content-\\[/g;
+    let searchPos = 0;
+    let cm;
+    while ((cm = re.exec(raw)) !== null) {
+      if (cm.index < searchPos) continue;
+      const openB = cm.index + cm[0].length - 1;
+      let br = 1;
+      let q = null;
+      let j = openB + 1;
+      while (j < raw.length && br > 0) {
+        const c = raw[j];
+        if (q) {
+          if (c === "\\\\" && j + 1 < raw.length) {
+            j += 2;
+            continue;
+          }
+          if (c === q || c === "\\n") q = null;
+          j++;
+          continue;
+        }
+        if (c === '"' || c === "'") {
+          q = c;
+          j++;
+          continue;
+        }
+        if (c === "[") br++;
+        else if (c === "]") br--;
+        j++;
+      }
+      if (br === 0) {
+        for (let k = cm.index; k < j; k++) if (chars[k] !== "\\n") chars[k] = " ";
+        searchPos = j;
+        re.lastIndex = j;
+      }
+    }
+    return chars.join("");
+  };
   const twChunksRaw = [];
   const pushTwChunk = (text, baseLine = 1) => {
     if (text) twChunksRaw.push({ text, baseLine });
@@ -6716,10 +6797,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     const clean = stripComments(exprSrc, false, true, true, false, (kd, s0, e0, t0) => cmts.push({ kind: kd, start: s0, end: e0, text: t0 }), 0);
     if (cmts.length > 0) deferredTwWaivers.push({ src: exprSrc, comments: cmts, baseLine: baseLn });
     for (const ch of extractJsStringChunks(maskFalsyClassObjKeys(clean), false)) {
-      pushTwChunk(
-        String(ch.text || "").replace(/\\\\([\\\\nrtfv])/g, (m, c) => (c === "\\\\" ? m : "  ")),
-        baseLn + ch.lineDelta
-      );
+      pushTwChunk(unescapeJsTwChunk(ch.text), baseLn + ch.lineDelta);
     }
   };
   const maskRanges = [];
@@ -6926,10 +7004,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     maskRanges.push([absBase + l, absBase + r]);
     const valBaseLine = baseLn + lineAtOff(str, l) - 1;
     for (const ch of extractJsStringChunks(str.slice(l, r), false)) {
-      pushTwChunk(
-        String(ch.text || "").replace(/\\\\([\\\\nrtfv])/g, (m0, c0) => (c0 === "\\\\" ? m0 : "  ")),
-        valBaseLine + ch.lineDelta
-      );
+      pushTwChunk(unescapeJsTwChunk(ch.text), valBaseLine + ch.lineDelta);
     }
   };
 
@@ -11342,6 +11417,34 @@ export const Logo = () => (
       const r66VueRes = runGate(checker, r66VueFalsy);
       assert.equal(r66VueRes.status, 1);
       assert.match(r66VueRes.stdout, /twArbitrary=1\b/, "R66 #6: Vue :class statically falsy key must not count");
+
+      // Round 67 (#1 escaped quotes/nested brackets in TW content-[...], #3 unquoted url(/api?a={) inside @theme/@property)
+      const r67UrlTheme = join(r48Dir, "urlThemeBrace.css");
+      writeFileSync(r67UrlTheme, "@theme { --x: url(/api?a={); }\n.bad { color: #ff00aa !important; }\n");
+      const r67UrlThemeRes = runGate(checker, r67UrlTheme);
+      assert.equal(r67UrlThemeRes.status, 1, `R67 #3: rule after @theme url({) must still be scanned: ${r67UrlThemeRes.stdout}`);
+      assert.match(r67UrlThemeRes.stdout, /styleColors=1\b/);
+      assert.match(r67UrlThemeRes.stdout, /important=1\b/);
+
+      const r67TwEscClean = join(r48Dir, "twEscContentClean.tsx");
+      writeFileSync(
+        r67TwEscClean,
+        [
+          'export const A = () => <div className={"before:content-[\\"[1] transition-all bg-[#ff00aa]\\"]"} />;',
+          'export const B = () => <div className={"before:content-[\\"say \\\\\\"[1]\\\\\\" bg-[#ff00aa]\\"]"} />;',
+          'export const C = cva("before:content-[\\"[1] bg-[#ff00aa]\\"]");',
+        ].join("\n") + "\n"
+      );
+      assert.equal(runGate(checker, r67TwEscClean).status, 0, "R67 #1: escaped quotes & brackets inside TW content-[...] must stay clean");
+
+      const r67TwEscReal = join(r48Dir, "twEscContentReal.tsx");
+      writeFileSync(
+        r67TwEscReal,
+        'export const D = () => <div className={"before:content-[\\"[1] bg-[#112233]\\"] bg-[#ff00aa]"} />;\n'
+      );
+      const r67TwEscRealRes = runGate(checker, r67TwEscReal);
+      assert.equal(r67TwEscRealRes.status, 1);
+      assert.match(r67TwEscRealRes.stdout, /twArbitrary=1\b/, "R67 #1: real arbitrary color after escaped content-[...] must still fail");
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

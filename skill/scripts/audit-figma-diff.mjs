@@ -15,7 +15,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { assertWritableOutputFile, computeJsOuterStringSpans, isDirectCliEntry, splitTopLevelCommas, stripCommentsPreservingLines } from "./ci-report.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
-import { colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, hwbToSrgb, labToSrgb, parseCssColorToRgba, resolveDtcgExtends, splitCssTopLevel, splitCssTopLevelSpaces, wideColorInSrgbGamutToRgba } from "./audit-tokens.mjs";
+import { colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, hwbToSrgb, labToSrgb, parseCssColorToRgba, parseCssColorToSpaceColor, resolveDtcgExtends, splitCssTopLevel, splitCssTopLevelSpaces, wideColorInSrgbGamutToRgba } from "./audit-tokens.mjs";
 
 function normalizeKey(rawKey) {
   return String(rawKey || "")
@@ -644,6 +644,36 @@ function normalizeValue(val, mode = null) {
       }
       if (normL) return normL;
     }
+    const sp = parseCssColorToSpaceColor(s, mode);
+    if (sp) {
+      const alpha = Number.isNaN(sp.alpha) ? 0 : Math.max(0, Math.min(1, sp.alpha));
+      const c0 = Number.isNaN(sp.comps[0]) ? 0 : sp.comps[0];
+      const c1 = Number.isNaN(sp.comps[1]) ? 0 : sp.comps[1];
+      const c2 = Number.isNaN(sp.comps[2]) ? 0 : sp.comps[2];
+      const rawCs = String(sp.cs || "").toLowerCase();
+      const cs = rawCs === "xyz" ? "xyz-d65" : rawCs;
+      const fmtFull = (n) => {
+        const v = Number.isFinite(n) ? (Object.is(n, -0) ? 0 : n) : 0;
+        return String(v);
+      };
+      const fmtNum = (n) => {
+        const v = Number(n.toFixed(4));
+        return String(Object.is(v, -0) ? 0 : v);
+      };
+      const roundedA = Number(alpha.toFixed(4));
+      const aSuf = Math.abs(roundedA - 1) <= 1e-6 ? "" : ` / ${roundedA}`;
+      if (cs === "oklch" || cs === "oklab") {
+        const normOk = okColorFuncToHex(`${cs}(${fmtFull(c0)} ${fmtFull(c1)} ${fmtFull(c2)}${aSuf})`);
+        if (normOk) return normOk;
+      } else if (cs === "lab" || cs === "lch" || cs === "hwb") {
+        const normLab = labLchHwbFuncToNormalized(`${cs}(${fmtFull(c0)} ${fmtFull(c1)} ${fmtFull(c2)}${aSuf})`);
+        if (normLab) return normLab;
+      } else if (CSS_COLOR_FN_SPACES.has(cs)) {
+        const inGamut = colorSpaceInSrgbGamutToRgba(cs, c0, c1, c2, alpha);
+        if (inGamut) return formatRgbaHexOrStr(inGamut);
+        return normalizeCssNumberString(`color(${cs} ${fmtNum(c0)} ${fmtNum(c1)} ${fmtNum(c2)}${aSuf})`);
+      }
+    }
     const mixRgba = parseCssColorToRgba(s, mode);
     if (mixRgba) return formatRgbaHexOrStr(mixRgba);
   }
@@ -777,7 +807,7 @@ function normalizeEmbeddedCssColors(str, mode) {
       }
     }
     if (/[a-z]/i.test(ch) && (i === 0 || !/[a-zA-Z0-9_-]/.test(s[i - 1]))) {
-      const fm = /^(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color-mix|color)\s*\(/i.exec(s.slice(i));
+      const fm = /^(?:rgba?|hsla?|oklch|oklab|hwb|lab|lch|color-mix|light-dark|color)\s*\(/i.exec(s.slice(i));
       if (fm) {
         const openIdx = i + fm[0].length - 1;
         let depth = 0;
@@ -1383,12 +1413,17 @@ function flattenGenericTokens(
         recordLeafVal(key, v, curType);
       }
       if (extModes) {
+        const extModeOrigin = out.__extModeOrigin instanceof Map ? out.__extModeOrigin : (out.__extModeOrigin = new Map());
         for (const [mKey, mRaw] of Object.entries(extModes)) {
           const cleanMode = normalizeKey(mKey);
           if (!cleanMode) continue;
           modeSet.add(cleanMode);
           const keyBaseForMode = /^(?:light|dark)\./i.test(key) ? key.replace(/^(?:light|dark)\./i, "") : key;
           const modeLeafKey = key.startsWith(`${cleanMode}.`) ? key : `${cleanMode}.${keyBaseForMode}`;
+          const srcFmM = /^(light|dark)\./i.exec(key);
+          if (srcFmM && cleanMode !== "light" && cleanMode !== "dark") {
+            extModeOrigin.set(canonKey(modeLeafKey), srcFmM[1].toLowerCase());
+          }
           const isWrap =
             mRaw &&
             typeof mRaw === "object" &&
@@ -1493,12 +1528,27 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
   if (valuesMap.__modes instanceof Set) {
     for (const m of valuesMap.__modes) knownModes.add(canonKey(m));
   }
+  const extModeOrigin = valuesMap.__extModeOrigin instanceof Map ? valuesMap.__extModeOrigin : null;
+  const knownModeSeqs = [...knownModes]
+    .map((m) => canonKey(String(m || "")).toLowerCase().split(".").filter(Boolean))
+    .filter((seq) => seq.length > 0)
+    .sort((a, b) => b.length - a.length);
   const findModeSeg = (k, allowLeaf = false) => {
-    const segs = canonKey(String(k || "")).split(".");
+    const segs = canonKey(String(k || "")).toLowerCase().split(".").filter(Boolean);
     const lim = allowLeaf ? segs.length : Math.max(0, segs.length - 1);
     for (let idx = 0; idx < lim; idx++) {
-      const seg = segs[idx];
-      if (seg && knownModes.has(seg.toLowerCase())) return seg;
+      for (const mSeq of knownModeSeqs) {
+        const end = idx + mSeq.length;
+        if (allowLeaf ? end > segs.length : end >= segs.length) continue;
+        let match = true;
+        for (let j = 0; j < mSeq.length; j++) {
+          if (segs[idx + j] !== mSeq[j]) {
+            match = false;
+            break;
+          }
+        }
+        if (match) return mSeq.join(".");
+      }
     }
     return "";
   };
@@ -1519,28 +1569,55 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
     const isModeExplicit = Boolean(findModeSeg(rawTarget, false));
     const hintSeg = findModeSeg(modeHintKey, true);
     const keyMode = hintSeg ? hintSeg.toLowerCase() : null;
-    if (!isModeExplicit && keyMode) {
-      let found = resolveOne(`${keyMode}.${rawTarget}`, nextStack);
+    const originFm = extModeOrigin ? extModeOrigin.get(canonKey(modeHintKey)) || null : null;
+    const tryWithMode = (mk) => {
+      let found = resolveOne(`${mk}.${rawTarget}`, nextStack);
       if (found !== null) return found;
       for (let dotIdx = rawTarget.indexOf("."); dotIdx !== -1; dotIdx = rawTarget.indexOf(".", dotIdx + 1)) {
-        found = resolveOne(`${rawTarget.slice(0, dotIdx)}.${keyMode}.${rawTarget.slice(dotIdx + 1)}`, nextStack);
+        found = resolveOne(`${rawTarget.slice(0, dotIdx)}.${mk}.${rawTarget.slice(dotIdx + 1)}`, nextStack);
         if (found !== null) return found;
       }
-      found = resolveOne(`${rawTarget}.${keyMode}`, nextStack);
+      return resolveOne(`${rawTarget}.${mk}`, nextStack);
+    };
+    if (!isModeExplicit && keyMode) {
+      let found = null;
+      if (!originFm) {
+        found = tryWithMode(keyMode);
+      } else {
+        const candKey = `${keyMode}.${rawTarget}`;
+        const targetOrigin = extModeOrigin.get(canonKey(candKey)) || null;
+        if (!targetOrigin || targetOrigin === originFm) {
+          found = resolveOne(candKey, nextStack);
+        }
+        if (found === null) {
+          for (let dotIdx = rawTarget.indexOf("."); dotIdx !== -1; dotIdx = rawTarget.indexOf(".", dotIdx + 1)) {
+            const midCand = `${rawTarget.slice(0, dotIdx)}.${keyMode}.${rawTarget.slice(dotIdx + 1)}`;
+            const midOrigin = extModeOrigin.get(canonKey(midCand)) || null;
+            if (!midOrigin || midOrigin === originFm) {
+              found = resolveOne(midCand, nextStack);
+              if (found !== null) break;
+            }
+          }
+        }
+        if (found === null) {
+          const sufCand = `${rawTarget}.${keyMode}`;
+          const sufOrigin = extModeOrigin.get(canonKey(sufCand)) || null;
+          if (!sufOrigin || sufOrigin === originFm) {
+            found = resolveOne(sufCand, nextStack);
+          }
+        }
+      }
       if (found !== null) return found;
+      if (originFm && originFm !== keyMode) {
+        found = tryWithMode(originFm);
+        if (found !== null) return found;
+      }
     }
     let found = resolveOne(rawTarget, nextStack);
     if (found === null && !isModeExplicit) {
       const modeCandidates = keyMode ? [] : ["light", "dark"];
       for (const mk of modeCandidates) {
-        found = resolveOne(`${mk}.${rawTarget}`, nextStack);
-        if (found !== null) break;
-        for (let dotIdx = rawTarget.indexOf("."); dotIdx !== -1; dotIdx = rawTarget.indexOf(".", dotIdx + 1)) {
-          found = resolveOne(`${rawTarget.slice(0, dotIdx)}.${mk}.${rawTarget.slice(dotIdx + 1)}`, nextStack);
-          if (found !== null) break;
-        }
-        if (found !== null) break;
-        found = resolveOne(`${rawTarget}.${mk}`, nextStack);
+        found = tryWithMode(mk);
         if (found !== null) break;
       }
     }
@@ -2855,10 +2932,30 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
       walk(rawV);
       return refs;
     };
+    const allModeSeqs = allModePrefixes
+      .map((mp) => ({
+        modeStr: mp,
+        seq: canonKey(mp).toLowerCase().split(".").filter(Boolean),
+      }))
+      .filter((entry) => entry.seq.length > 0)
+      .sort((a, b) => b.seq.length - a.seq.length);
     const findModeSegAny = (k) => {
-      const segs = canonKey(k).split(".");
+      const segs = canonKey(k).toLowerCase().split(".").filter(Boolean);
       for (let i = 0; i < segs.length; i++) {
-        if (allModePrefixes.includes(segs[i])) return { mode: segs[i], stripped: [...segs.slice(0, i), ...segs.slice(i + 1)].join(".") };
+        for (const { modeStr, seq: mSeq } of allModeSeqs) {
+          const end = i + mSeq.length;
+          if (end > segs.length) continue;
+          let match = true;
+          for (let j = 0; j < mSeq.length; j++) {
+            if (segs[i + j] !== mSeq[j]) {
+              match = false;
+              break;
+            }
+          }
+          if (match) {
+            return { mode: modeStr, stripped: [...segs.slice(0, i), ...segs.slice(end)].join(".") };
+          }
+        }
       }
       return null;
     };
@@ -2947,6 +3044,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
   if (out.__numericKeys) baseOut.__numericKeys = out.__numericKeys;
   if (out.__rawTree) baseOut.__rawTree = out.__rawTree;
   if (out.__pointerRefs) baseOut.__pointerRefs = out.__pointerRefs;
+  if (out.__extModeOrigin) baseOut.__extModeOrigin = out.__extModeOrigin;
   resolveAliases(out, aliases, fallbacks, composites);
   out.__dtcgKeys = new Set([...rawDtcgKeys].filter((k) => out.has(k)));
 
@@ -2968,6 +3066,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
     if (out.__numericKeys) mergedDarkOut.__numericKeys = out.__numericKeys;
     if (out.__rawTree) mergedDarkOut.__rawTree = out.__rawTree;
     if (out.__pointerRefs) mergedDarkOut.__pointerRefs = out.__pointerRefs;
+    if (out.__extModeOrigin) mergedDarkOut.__extModeOrigin = out.__extModeOrigin;
     const mergedDarkAliases = new Map([...aliases, ...darkAliases]);
     const mergedDarkFallbacks = new Map([...fallbacks, ...darkFallbacks]);
     const mergedDarkComposites = new Map([...composites, ...darkComposites]);
@@ -6469,6 +6568,109 @@ function runSelfTest() {
       assert.equal(r66ShipCustom.summary.triangulationCoveragePct, 100);
       const r66VertCustom = compareVertices({ figmaPath: r66CustomFig, tokensArg: r66CustomTok, runtimePath: r66CustomRt });
       assert.equal(r66VertCustom.shippedSummary.definedNotShippedCount, 0, "R66 #13: compareVertices must skip unshipped custom mode like dark.*");
+
+      // Round 67 (#7 split-mode $extensions custom mode aliases, #8 multi-word custom modes, #9 wide-gamut color-mix, #10 embedded light-dark)
+      const r67SplitModeDir = join(r65Dir, "r67-split-mode");
+      mkdirSync(r67SplitModeDir, { recursive: true });
+      writeFileSync(
+        join(r67SplitModeDir, "light.tokens.json"),
+        JSON.stringify({ palette: { accent: { $type: "color", $value: "#0000ff", $extensions: { modes: { hc: "#112233" } } } } })
+      );
+      writeFileSync(
+        join(r67SplitModeDir, "dark.tokens.json"),
+        JSON.stringify({
+          palette: { accent: { $type: "color", $value: "#ff0000" } },
+          btn: {
+            $type: "color",
+            $value: "{palette.accent}",
+            $extensions: { modes: { hc: "{palette.accent}", highContrast: "{palette.accent}" } },
+          },
+        })
+      );
+      const r67SplitTok = loadDefinedTokens(r67SplitModeDir);
+      assert.equal(r67SplitTok.get("hc.btn"), "#ff0000", "R67 #7: dark split-file custom mode alias must resolve to dark palette without bleeding light's hc override");
+      assert.equal(r67SplitTok.get("high.contrast.btn"), "#ff0000", "R67 #7: dark split-file camelCase custom mode alias must resolve to #ff0000");
+
+      const r67HybridDir = join(r65Dir, "r67-hybrid-mode");
+      mkdirSync(r67HybridDir, { recursive: true });
+      writeFileSync(
+        join(r67HybridDir, "light.tokens.json"),
+        JSON.stringify({ palette: { accent: { $type: "color", $value: "#0000ff" } } })
+      );
+      writeFileSync(
+        join(r67HybridDir, "dark.tokens.json"),
+        JSON.stringify({
+          palette: { accent: { $type: "color", $value: "#ff0000", $extensions: { modes: { hc: "#ffff00" } } } },
+          btn: {
+            $type: "color",
+            $value: "{palette.accent}",
+            $extensions: { modes: { hc: "{palette.accent}", highContrast: "{palette.accent}" } },
+          },
+        })
+      );
+      const r67HybridTok = loadDefinedTokens(r67HybridDir);
+      assert.equal(r67HybridTok.get("hc.btn"), "#ffff00", "R67 #7: same-file custom sibling override must still take precedence");
+      assert.equal(r67HybridTok.get("high.contrast.btn"), "#ff0000", "R67 #7: unoverridden custom mode must fall back to dark split-file token");
+
+      const r67MultiTok = join(r65Dir, "r67-multi-word.tokens.json");
+      const r67MultiFig = join(r65Dir, "r67-multi-word-fig.json");
+      writeFileSync(
+        r67MultiTok,
+        JSON.stringify({
+          palette: { bg: { $type: "color", $value: "#ffffff", $extensions: { modes: { "high-contrast": "#ffff00" } } } },
+          surface: { $type: "color", $value: "{palette.bg}", $extensions: { modes: { "high-contrast": "{palette.bg}" } } },
+          card: { $type: "color", $value: "{palette.bg}" },
+        })
+      );
+      writeFileSync(
+        r67MultiFig,
+        JSON.stringify({
+          "palette.bg": "#ffffff",
+          "high-contrast.palette.bg": "#ffff00",
+          surface: "#ffffff",
+          "high-contrast.surface": "#ffff00",
+          card: "#ffffff",
+          "high-contrast.card": "#ffff00",
+        })
+      );
+      const r67MultiLoaded = loadDefinedTokens(r67MultiTok);
+      assert.equal(r67MultiLoaded.get("high-contrast.surface"), "#ffff00", "R67 #8: multi-word custom mode alias must resolve mode-scoped value");
+      assert.equal(r67MultiLoaded.get("high-contrast.card"), "#ffff00", "R67 #8: multi-word custom mode must synthesize transitive alias");
+      const r67MultiCmp = compareVertices({ figmaPath: r67MultiFig, tokensArg: r67MultiTok });
+      assert.equal(r67MultiCmp.summary.designOnlyCount, 0, "R67 #8: multi-word custom mode Figma keys must not report designOnly");
+      assert.equal(r67MultiCmp.summary.matchedCount, 6);
+
+      assert.equal(
+        valuesMatch("color-mix(in display-p3, color(display-p3 1 0 0) 80%, white)", "color(display-p3 1 0.2 0.2)"),
+        true,
+        "R67 #9: wide-gamut color-mix(in display-p3) must match equivalent out-of-gamut display-p3"
+      );
+      assert.equal(
+        valuesMatch("color-mix(in oklch, oklch(0.6 0.3 250) 50%, oklch(0.8 0.3 250))", "oklch(0.7 0.3 250)"),
+        true,
+        "R67 #9: wide-gamut color-mix(in oklch) must match equivalent out-of-gamut oklch"
+      );
+      assert.equal(
+        valuesMatch("color-mix(in display-p3, color(display-p3 1 0 0) 80%, white)", "color(display-p3 0.9 0.2 0.2)"),
+        false,
+        "R67 #9: distinct out-of-gamut color-mix must still report drift"
+      );
+
+      assert.equal(
+        valuesMatch("linear-gradient(light-dark(red, blue), #111)", "linear-gradient(light-dark(#ff0000, #0000ff), #111111)"),
+        true,
+        "R67 #10: embedded light-dark() in compound CSS must normalize named colors"
+      );
+      assert.equal(
+        valuesMatch("drop-shadow(0 2px 4px light-dark(white, black))", "drop-shadow(0 2px 4px light-dark(#ffffff, #000000))"),
+        true,
+        "R67 #10: embedded light-dark() inside drop-shadow must normalize named colors"
+      );
+      assert.equal(
+        valuesMatch("drop-shadow(0 2px 4px light-dark(white, black))", "drop-shadow(0 2px 4px light-dark(#ffffff, #111111))"),
+        false,
+        "R67 #10: mismatched embedded light-dark() must still report drift"
+      );
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

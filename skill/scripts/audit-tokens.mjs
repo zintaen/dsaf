@@ -1817,7 +1817,7 @@ function interpolateHue(h1, h2, w1, w2, method = "shorter") {
   return (((a * w1 + b * w2) % 360) + 360) % 360;
 }
 
-function parseCssColorToSpaceColor(trimmed, mode = null) {
+export function parseCssColorToSpaceColor(trimmed, mode = null) {
   const s = String(trimmed || "").trim();
   if (!s) return null;
   const low = s.toLowerCase();
@@ -2903,7 +2903,7 @@ function maskCssTemplateStringsPreservingLines(src) {
 }
 
 function maskNonColorHashContextsPreservingLines(src, isStyle, styleRanges = [], embeddedRanges = [], cssInJsRanges = [], markupOpts = null) {
-  const chars = maskCssUrlsPreservingLines(src, { onlyWithHash: true }).split("");
+  const chars = maskCssUrlsPreservingLines(src).split("");
   if (isStyle) {
     maskCssSelectorHeadersInRange(chars, src, 0, src.length);
     return maskCssQuotedStringsPreservingLines(chars.join(""));
@@ -4813,7 +4813,7 @@ export function scanTarget(targetPath, options = {}) {
     );
     const colorScanSurface = isStyle
       ? preColorSurface
-      : extractImportantStyleSurfacePreservingLines(preColorSurface, false, markupOpts || {});
+      : maskCssUrlsPreservingLines(extractImportantStyleSurfacePreservingLines(preColorSurface, false, markupOpts || {}));
     const fileCiFindings = [];
 
     let fileColorDrift = 0;
@@ -8511,6 +8511,25 @@ function runSelfTest() {
       const r66ParityScan = scanTarget(r66ParityDir);
       assert.equal(r66ParityScan.drift.hardcodedColorHits, 0, "R66 parity: url() with nested parens must not leak #ff00aa");
       assert.equal(r66ParityScan.drift.tailwind.arbitraryColors, 1, "R66 parity: [text-shadow:...] flagged while url(rgb()) TW arbitrary skipped");
+    }
+
+    // Round 67 (#6 unquoted url() without # & quoted url() inside inline style, #1 escaped content-[...] parity)
+    {
+      const r67Dir = join(scratch, "r67-url-clean");
+      mkdirSync(r67Dir, { recursive: true });
+      writeFileSync(join(r67Dir, "og.css"), "body { background-image: url(/api/og?c=rgb(1,2,3)); }\n");
+      writeFileSync(join(r67Dir, "inline.html"), '<div style="background: url(#ff00aa); mask-image: url(/api?c=rgb(1,2,3))"></div>\n');
+      writeFileSync(join(r67Dir, "inline.tsx"), 'export const A = () => <div style={{ maskImage: "url(#ff00aa)", backgroundImage: "url(/api?c=rgb(1,2,3))" }} />;\n');
+      writeFileSync(join(r67Dir, "escTw.tsx"), 'export const B = () => <div className={"before:content-[\\"[1] bg-[#ff00aa]\\"]"} />;\n');
+      const r67CleanScan = scanTarget(r67Dir);
+      assert.equal(r67CleanScan.drift.hardcodedColorHits, 0, "R67 #6: url() without # and quoted url() inside inline style must stay clean");
+      assert.equal(r67CleanScan.drift.tailwind.arbitraryColors, 0, "R67 #1 parity: escaped quotes inside TW content-[...] must stay clean");
+
+      const r67RealDir = join(scratch, "r67-url-real");
+      mkdirSync(r67RealDir, { recursive: true });
+      writeFileSync(join(r67RealDir, "real.tsx"), 'export const R = () => <div style={{ color: "#ff00aa" }} />;\n');
+      const r67RealScan = scanTarget(r67RealDir);
+      assert.equal(r67RealScan.drift.hardcodedColorHits, 1, "R67 #6: real inline style hardcoded color must still report");
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

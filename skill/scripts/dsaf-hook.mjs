@@ -185,13 +185,51 @@ export function extractCssRuleBlocks(cleanedCss) {
       idx++;
       continue;
     }
+    if (interpDepth === 0 && (ch === "u" || ch === "U") && (idx === 0 || !/[A-Za-z0-9_$-]/.test(cleanedCss[idx - 1])) && /^url\s*\(/i.test(cleanedCss.slice(idx, idx + 16))) {
+      const openP = cleanedCss.indexOf("(", idx + 3);
+      let uj = openP + 1;
+      let ud = 1;
+      let uq = null;
+      while (uj < cleanedCss.length && ud > 0) {
+        const uc = cleanedCss[uj];
+        if (uq) {
+          if (uc === "\\" && uj + 1 < cleanedCss.length) {
+            uj += 2;
+            continue;
+          }
+          if (uc === uq || uc === "\n") uq = null;
+          uj++;
+          continue;
+        }
+        if (uc === "\\" && uj + 1 < cleanedCss.length) {
+          uj += 2;
+          continue;
+        }
+        if (uc === '"' || uc === "'") {
+          uq = uc;
+          uj++;
+          continue;
+        }
+        if (uc === "(") ud++;
+        else if (uc === ")") ud--;
+        uj++;
+      }
+      if (ud === 0) {
+        idx = uj;
+        continue;
+      }
+    }
     if (ch === "(" && interpDepth === 0) {
       parenDepth++;
     } else if (ch === ")" && interpDepth === 0) {
       parenDepth = Math.max(0, parenDepth - 1);
     } else if (ch === "{") {
-      if (interpDepth > 0 || (idx > 0 && cleanedCss[idx - 1] === "#")) {
+      if (interpDepth > 0 || (idx > 0 && (cleanedCss[idx - 1] === "#" || cleanedCss[idx - 1] === "@"))) {
         interpDepth++;
+        idx++;
+        continue;
+      }
+      if (parenDepth > 0) {
         idx++;
         continue;
       }
@@ -237,6 +275,10 @@ export function extractCssRuleBlocks(cleanedCss) {
     } else if (ch === "}") {
       if (interpDepth > 0) {
         interpDepth--;
+        idx++;
+        continue;
+      }
+      if (parenDepth > 0) {
         idx++;
         continue;
       }
@@ -2661,7 +2703,16 @@ export function extractSvelteClassDirectives(src, markupCtx = null) {
 }
 
 export function extractClassAttributes(src, options = {}) {
-  const s = String(src || "");
+  let s = String(src || "");
+  const maskJsCommentsInSpan = (a, b) => {
+    if (b <= a) return;
+    const rawSub = s.slice(a, b);
+    if (!rawSub.includes("//") && !rawSub.includes("/*")) return;
+    const cleanSub = stripCommentsPreservingLines(rawSub, { allowJsx: false });
+    if (cleanSub.length === rawSub.length && cleanSub !== rawSub) {
+      s = s.slice(0, a) + cleanSub + s.slice(b);
+    }
+  };
   const out = [];
   const attrRanges = [];
   let cursor = 0;
@@ -2799,6 +2850,17 @@ export function extractClassAttributes(src, options = {}) {
         i++;
         continue;
       }
+      if (ch === "/" && s[i + 1] === "/") {
+        const nl = s.indexOf("\n", i + 2);
+        i = nl === -1 ? s.length : nl + 1;
+        continue;
+      }
+      if (ch === "/" && s[i + 1] === "*") {
+        const endC = s.indexOf("*/", i + 2);
+        if (endC === -1) return -1;
+        i = endC + 2;
+        continue;
+      }
       const reEnd = skipJsRegexInExpr(s, i, lastSig, openIdx + 1);
       if (reEnd !== -1) {
         lastSig = "/";
@@ -2911,9 +2973,10 @@ export function extractClassAttributes(src, options = {}) {
           results.push({
             contentStart: i + 1,
             contentEnd: endQ,
-            content: s.slice(i + 1, endQ),
+            content: normalizeJsEscapedWsPreservingLen(s.slice(i + 1, endQ)),
             quote: ch,
             unconditional: false,
+            isJsString: true,
           });
         }
         lastSig = ch;
@@ -3192,6 +3255,7 @@ export function extractClassAttributes(src, options = {}) {
         content: normalizeJsEscapedWsPreservingLen(s.slice(l + 1, r - 1)),
         quote: s[l],
         unconditional: !isCond,
+        isJsString: true,
       });
       return;
     }
@@ -3204,6 +3268,7 @@ export function extractClassAttributes(src, options = {}) {
           content: normalizeJsEscapedWsPreservingLen(tpl.quasi),
           quote: "`",
           unconditional: !isCond,
+          isJsString: true,
         });
         for (const [es, ee] of tpl.exprSpans) {
           scanExpr(es, ee, isCond, results);
@@ -3379,7 +3444,10 @@ export function extractClassAttributes(src, options = {}) {
             const brUncond = brLits.filter((x) => x.unconditional);
             for (const lit of brLits) {
               const peers = lit.unconditional ? brUncond.filter((u) => u !== lit) : brUncond;
-              const peerStr = peers.map((x) => x.content).filter(Boolean).join(" ");
+              const peerStr = peers
+                .map((x) => (x.isJsString ? maskTailwindQuotedContentPreservingLines(x.content, "_", true) : x.content))
+                .filter(Boolean)
+                .join(" ");
               lit.localSiblingClasses = [lit.localSiblingClasses, peerStr].filter(Boolean).join(" ");
               lit.unconditional = false;
               results.push(lit);
@@ -3544,9 +3612,11 @@ export function extractClassAttributes(src, options = {}) {
   const emitExprLits = (exprLits, extraUncond = "") => {
     const dirSib = activeTagForEmit ? (svelteSiblingsByTag.get(activeTagForEmit) || []).join(" ") : "";
     const combinedExtra = joinSibs(extraUncond, dirSib);
+    const maskedLitText = (x) =>
+      x && x.isJsString ? maskTailwindQuotedContentPreservingLines(x.content, "_", true) : x?.content || "";
     const uncond = exprLits.filter((x) => x.unconditional);
     const uncondJoined = [
-      ...uncond.map((x) => x.content),
+      ...uncond.map((x) => maskedLitText(x)),
       ...(combinedExtra ? [combinedExtra] : []),
     ]
       .filter(Boolean)
@@ -3554,7 +3624,7 @@ export function extractClassAttributes(src, options = {}) {
     for (const lit of exprLits) {
       const siblingClasses = lit.unconditional
         ? [
-            ...uncond.filter((u) => u !== lit).map((u) => u.content),
+            ...uncond.filter((u) => u !== lit).map((u) => maskedLitText(u)),
             lit.localSiblingClasses || "",
             ...(combinedExtra ? [combinedExtra] : []),
           ]
@@ -3567,6 +3637,7 @@ export function extractClassAttributes(src, options = {}) {
         content: lit.content,
         quote: lit.quote,
         unconditional: lit.unconditional,
+        isJsString: Boolean(lit.isJsString),
         siblingClasses,
       });
     }
@@ -3602,6 +3673,9 @@ export function extractClassAttributes(src, options = {}) {
   const isHtmlOnly =
     /\.html?$/i.test(String(options.filePath || "")) ||
     Boolean(options.isMarkupSfc && !options.braceExprs && !options.mustacheExprs);
+  const isSvelteQuotedBraceAttr =
+    /\.svelte$/i.test(String(options.filePath || "")) ||
+    (!options.filePath && Boolean(options.isMarkupSfc && options.braceExprs));
   const classAttrRe = isHtmlOnly
     ? /(?<![a-zA-Z0-9_-])class(?:Name|:list)?\s*=\s*/gi
     : /(?<![a-zA-Z0-9_-])class(?:Name|:list)?\s*=\s*/g;
@@ -3624,9 +3698,10 @@ export function extractClassAttributes(src, options = {}) {
       const attrContent = s.slice(i + 1, endQ);
       if (isBoundAttr) {
         activeTagForEmit = tag;
+        maskJsCommentsInSpan(i + 1, endQ);
         pushExprRange(i + 1, endQ);
         activeTagForEmit = null;
-      } else if (attrContent.includes("{")) {
+      } else if (isSvelteQuotedBraceAttr && attrContent.includes("{")) {
         const segs = [];
         let segStart = i + 1;
         let k = i + 1;
@@ -3687,9 +3762,13 @@ export function extractClassAttributes(src, options = {}) {
           const allStatic = staticSegs.map((seg) => seg.content).join(" ").trim();
           const exprGroups = segs
             .filter((seg) => seg.kind === "expr")
-            .map((seg) => ({ ...seg, lits: collectExprLits(seg.start, seg.end) }));
+            .map((seg) => {
+              maskJsCommentsInSpan(seg.start, seg.end);
+              return { ...seg, lits: collectExprLits(seg.start, seg.end) };
+            });
+          const litText = (x) => (x && x.isJsString ? maskTailwindQuotedContentPreservingLines(x.content, "_", true) : x?.content || "");
           const allUncondExpr = exprGroups
-            .flatMap((g) => g.lits.filter((x) => x.unconditional).map((x) => x.content))
+            .flatMap((g) => g.lits.filter((x) => x.unconditional).map((x) => litText(x)))
             .join(" ")
             .trim();
           for (const st of staticSegs) {
@@ -3711,7 +3790,7 @@ export function extractClassAttributes(src, options = {}) {
           for (const eg of exprGroups) {
             const otherExprUncond = exprGroups
               .filter((g) => g !== eg)
-              .flatMap((g) => g.lits.filter((x) => x.unconditional).map((x) => x.content))
+              .flatMap((g) => g.lits.filter((x) => x.unconditional).map((x) => litText(x)))
               .join(" ")
               .trim();
             const combinedExtra = joinSibs(allStatic, otherExprUncond);
@@ -4193,6 +4272,104 @@ export function isStaticallyFalsySvelteExpr(rawExpr) {
   return false;
 }
 
+export function maskTailwindQuotedContentPreservingLines(src, fillChar = "_", isJsString = false) {
+  const raw = String(src || "");
+  if (!raw) return raw;
+  const qFill = String(fillChar || "_")[0] || "_";
+  const chars = raw.split("");
+  const dec = [];
+  let idx = 0;
+  while (idx < raw.length) {
+    const ch = raw[idx];
+    if (isJsString && ch === "\\" && idx + 1 < raw.length) {
+      const nxt = raw[idx + 1];
+      const decodedCh =
+        nxt === "\\" || nxt === '"' || nxt === "'" || nxt === "`"
+          ? nxt
+          : /[nrtfv]/.test(nxt)
+          ? " "
+          : nxt;
+      dec.push({ ch: decodedCh, rawStart: idx, rawEnd: idx + 2 });
+      idx += 2;
+      continue;
+    }
+    dec.push({ ch, rawStart: idx, rawEnd: idx + 1 });
+    idx++;
+  }
+  const maskDecSpan = (ds, de, chFill) => {
+    if (de <= ds) return;
+    const r0 = dec[ds].rawStart;
+    const r1 = dec[de - 1].rawEnd;
+    for (let p = r0; p < r1 && p < chars.length; p++) {
+      if (chars[p] !== "\n") chars[p] = chFill;
+    }
+  };
+  let cssQ = null;
+  let qStart = -1;
+  for (let di = 0; di < dec.length; di++) {
+    const ch = dec[di].ch;
+    if (cssQ) {
+      if (ch === "\\" && di + 1 < dec.length) {
+        di++;
+        continue;
+      }
+      if (ch === cssQ) {
+        maskDecSpan(qStart, di + 1, qFill);
+        cssQ = null;
+        qStart = -1;
+      } else if (ch === "\n") {
+        maskDecSpan(qStart, di, qFill);
+        cssQ = null;
+        qStart = -1;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      cssQ = ch;
+      qStart = di;
+    }
+  }
+  if (cssQ && qStart !== -1) maskDecSpan(qStart, dec.length, qFill);
+
+  const decStr = dec.map((d) => d.ch).join("");
+  const contentRe = /(?<![a-zA-Z0-9_-])!?content-\[/g;
+  let searchPos = 0;
+  let cm;
+  while ((cm = contentRe.exec(decStr)) !== null) {
+    if (cm.index < searchPos) continue;
+    const openB = cm.index + cm[0].length - 1;
+    let brDepth = 1;
+    let cq = null;
+    let dj = openB + 1;
+    while (dj < dec.length && brDepth > 0) {
+      const dch = dec[dj].ch;
+      if (cq) {
+        if (dch === "\\" && dj + 1 < dec.length) {
+          dj += 2;
+          continue;
+        }
+        if (dch === cq || dch === "\n") cq = null;
+        dj++;
+        continue;
+      }
+      if (dch === '"' || dch === "'") {
+        cq = dch;
+        dj++;
+        continue;
+      }
+      if (dch === "[") brDepth++;
+      else if (dch === "]") brDepth--;
+      dj++;
+    }
+    if (brDepth === 0) {
+      maskDecSpan(cm.index, dj, " ");
+      searchPos = dj;
+      contentRe.lastIndex = dj;
+    }
+  }
+  return chars.join("");
+}
+
 export function buildTailwindScanSurfacePreservingLines(surface, isStyle = false, markupOpts = null, styleTagRanges = []) {
   const s = String(surface || "");
   const extractApplyOnlyPreservingLines = (cssStr) => {
@@ -4223,9 +4400,12 @@ export function buildTailwindScanSurfacePreservingLines(surface, isStyle = false
     }
     for (const sp of extractTailwindClassSpans(s, { ...opts, markupCtx: ctx, includeAllCvaArgs: true })) {
       if (sp.contentStart >= 0 && sp.contentEnd > sp.contentStart) {
-        const override =
-          typeof sp.content === "string" && sp.content.length === sp.contentEnd - sp.contentStart ? sp.content : null;
-        copySlice(sp.contentStart, sp.contentEnd, override);
+        const baseTxt =
+          typeof sp.content === "string" && sp.content.length === sp.contentEnd - sp.contentStart
+            ? sp.content
+            : s.slice(sp.contentStart, sp.contentEnd);
+        const maskedTxt = maskTailwindQuotedContentPreservingLines(baseTxt, "_", Boolean(sp.isJsString));
+        copySlice(sp.contentStart, sp.contentEnd, maskedTxt);
       }
     }
     if (opts.isMarkupSfc && opts.braceExprs) {
@@ -4238,10 +4418,7 @@ export function buildTailwindScanSurfacePreservingLines(surface, isStyle = false
     }
     twSurface = chars.join("");
   }
-  return twSurface.replace(
-    /(?<![a-zA-Z0-9_-])content-\[(?:"(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*')\]/g,
-    (seg) => seg.replace(/[^\n]/g, " ")
-  );
+  return maskTailwindQuotedContentPreservingLines(twSurface, "_", false);
 }
 
 function isBoxShadowLayerVisible(layer) {
@@ -7640,7 +7817,7 @@ export function scanUiContent(raw, filePath, options = {}) {
     const twSpanTransRe = new RegExp(`(?<=^|\\s)(!?(?:${TW_VARIANT_SEG})*!?${TW_TRANS_ALL_CORE})(!?)(?=$|[\\s;])`, "gi");
     const seenTransOffsets = new Set();
     for (const span of tailwindSpans) {
-      const maskedSpan = maskCssQuotedStringsPreservingLines(span.content, "_");
+      const maskedSpan = maskTailwindQuotedContentPreservingLines(span.content, "_", Boolean(span.isJsString));
       for (const m of maskedSpan.matchAll(twSpanTransRe)) {
         const absOff = span.contentStart + m.index;
         if (seenTransOffsets.has(absOff)) continue;
@@ -7659,7 +7836,7 @@ export function scanUiContent(raw, filePath, options = {}) {
     const twSpanVwRe = new RegExp(`(?<=^|\\s)(!?(?:${TW_VARIANT_SEG})*!?${TW_VW_CORE})(!?)(?=$|[\\s;])`, "gi");
     const seenVwOffsets = new Set();
     for (const span of tailwindSpans) {
-      const maskedSpan = maskCssQuotedStringsPreservingLines(span.content, "_");
+      const maskedSpan = maskTailwindQuotedContentPreservingLines(span.content, "_", Boolean(span.isJsString));
       for (const m of maskedSpan.matchAll(twSpanVwRe)) {
         const absOff = span.contentStart + m.index;
         if (seenVwOffsets.has(absOff)) continue;
@@ -7677,8 +7854,8 @@ export function scanUiContent(raw, filePath, options = {}) {
     // 4b. Tailwind outline-none / outline-0 / outline-hidden / [outline:none] without visible replacement
     const extractedAttrs = extractTailwindClassSpans(nonStyleClean, { ...markupOpts, markupCtx, includeAllCvaArgs: true });
     for (const attr of extractedAttrs) {
-      const maskedContent = maskCssQuotedStringsPreservingLines(attr.content, "_");
-      const maskedSiblings = maskCssQuotedStringsPreservingLines(attr.siblingClasses || "", "_");
+      const maskedContent = maskTailwindQuotedContentPreservingLines(attr.content, "_", Boolean(attr.isJsString));
+      const maskedSiblings = maskTailwindQuotedContentPreservingLines(attr.siblingClasses || "", "_", false);
       const twOut = analyzeTailwindOutline(maskedContent, maskedSiblings);
       if (twOut.hasRemoval && twOut.naked) {
         findings.push({
@@ -7709,7 +7886,7 @@ export function scanUiContent(raw, filePath, options = {}) {
           if (isTwOutlineRemoval(dir.cls)) {
             const sibAttrClasses = extractedAttrs
               .filter((a) => a.unconditional !== false && a.contentStart > enc.start && a.contentStart < enc.end)
-              .map((a) => maskCssQuotedStringsPreservingLines(a.content, "_"));
+              .map((a) => maskTailwindQuotedContentPreservingLines(a.content, "_", Boolean(a.isJsString)));
             const sibDirectiveClasses = dirs
               .filter(
                 (other) =>
@@ -10079,13 +10256,23 @@ export function scanUiContent(raw, filePath, options = {}) {
         const closeBrace = findBal(nonStyleClean, openBrace, "{", "}");
         if (closeBrace !== -1) scanCssInJsCallArgs(openBrace + 1, closeBrace);
       }
+      const vueStyleAttrSpans = [];
       for (const vm of nonStyleClean.matchAll(/(?:^|\s)(?::|v-bind:)style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
         const attrOff = vm.index + vm[0].search(/[:v]/i);
         if (!isRealOpenTagAttrPos(attrOff)) continue;
         const vVal = vm[1] !== undefined ? vm[1] : vm[2];
         const qChar = vm[1] !== undefined ? '"' : "'";
         const vStart = vm.index + vm[0].indexOf(qChar) + 1;
-        scanJsStyleObjectSpan(vStart, vStart + vVal.length);
+        if (vVal.includes("//") || vVal.includes("/*")) {
+          const cleanVal = stripCommentsPreservingLines(vVal, { allowJsx: false });
+          if (cleanVal.length === vVal.length && cleanVal !== vVal) {
+            nonStyleClean = nonStyleClean.slice(0, vStart) + cleanVal + nonStyleClean.slice(vStart + vVal.length);
+          }
+        }
+        vueStyleAttrSpans.push([vStart, vStart + vVal.length]);
+      }
+      for (const [vs0, vs1] of vueStyleAttrSpans) {
+        scanJsStyleObjectSpan(vs0, vs1);
       }
       for (const dm of nonStyleClean.matchAll(/(?<![a-zA-Z0-9_-])style:(transition(?:-property)?|(?:min-|max-)?(?:width|inline-size)|outline(?:-(?:style|width|color))?)(?:\|important)?\s*=\s*(?:"([^"]*)"|'([^']*)'|\{)/gi)) {
         if (!isRealOpenTagAttrPos(dm.index)) continue;
@@ -11399,9 +11586,17 @@ function runSelfTest() {
       "Must flag @apply focus-visible/focus outline-none beating resting outline, !important @apply outline-none, *: variants, and ancestor :not(:focus-visible)"
     );
 
-    const r10Markup = [
+    const r10Svelte = [
       '<button class="px-4 outline-none {active ? \'focus-visible:ring-2\' : \'\'}">SvelteMix</button>',
       '<button class="{ok ? \'outline-none\' : \'focus-visible:ring-2\'}">SvelteTernary</button>',
+    ].join("\n");
+    assert.equal(
+      scanUiContent(r10Svelte, "R10.svelte", { tier: "all" }).counts.floor,
+      2,
+      "Must catch Svelte dynamic class= mixes and ternaries"
+    );
+
+    const r10Markup = [
       '<div className="*:outline-none" />',
       '<div className="**:outline-none" />',
       '<button className="!outline-none focus-visible:outline-2">Imp1</button>',
@@ -11411,8 +11606,8 @@ function runSelfTest() {
     ].join("\n");
     assert.equal(
       scanUiContent(r10Markup, "R10.tsx", { tier: "all" }).counts.floor,
-      7,
-      "Must catch Svelte dynamic class= mixes, */** variants, !outline-none/outline-none!, and multiline template fragment recovery while ignoring data-class="
+      5,
+      "Must catch */** variants, !outline-none/outline-none!, and multiline template fragment recovery while ignoring data-class="
     );
     assert.equal(
       scanUiContent('<div data-class="outline-none">Meta</div>', "DataClass.tsx", { tier: "all" }).counts.floor,
@@ -14659,6 +14854,103 @@ function runSelfTest() {
         collectUiFiles(r66ExclDir).map((f) => f.rel),
         ["src/ok.css"],
         "R66 #10: collectUiFiles must exclude docs/status, vendor, public/assets, static/chunks"
+      );
+
+      // Round 67 (#1 escaped quotes in content-[...], #2 url(}/url({)/Less @{}, #4 Vue :class/:style comments, #5 non-Svelte { in class)
+      assert.equal(
+        scanUiContent(
+          [
+            'export const A = () => <div className={"before:content-[\\"a transition-all w-screen outline-none bg-[#ff00aa] b\\"]"} />;',
+            'export const B = () => <div className={"before:content-[\\"[1] transition-all bg-[#ff00aa]\\"]"} />;',
+          ].join("\n") + "\n",
+          "r67EscContentClean.tsx",
+          { tier: "all" }
+        ).active.length,
+        0,
+        "R67 #1: escaped quotes and nested brackets inside JS content-[...] must stay clean"
+      );
+      assert.equal(
+        scanUiContent(
+          'export const C = () => <div className={"before:content-[\\"[1] transition-all\\"] transition-all bg-[#ff00aa]"} />;\n',
+          "r67EscContentReal.tsx",
+          { tier: "all" }
+        ).active.length,
+        2,
+        "R67 #1: real Floor/Reflex utilities after escaped content-[...] must still be flagged"
+      );
+
+      assert.equal(
+        scanUiContent(".a { background: url(/api?x=}); transition: all 0.2s; width: 100vw; outline: none; }\n", "r67UrlClose.css", { tier: "floor" })
+          .active.length,
+        3,
+        "R67 #2: } inside unquoted url() must not end block prematurely"
+      );
+      const r67UrlOpenCss =
+        ".btn:focus-visible { outline: 2px solid var(--focus); }\n.a { background: url(/api?x={); }\n.btn { outline: none; }\n";
+      assert.deepEqual(
+        extractCssRuleBlocks(r67UrlOpenCss).map((b) => b.resolvedSelector),
+        [".btn:focus-visible", ".a", ".btn"],
+        "R67 #2: { inside unquoted url() must not open phantom nesting level"
+      );
+      assert.equal(
+        scanUiContent(r67UrlOpenCss, "r67UrlOpen.css", { tier: "floor" }).active.length,
+        0,
+        "R67 #2: .btn after url(/api?x={) must stay uncovered-free when covered by .btn:focus-visible"
+      );
+      assert.equal(
+        scanUiContent(
+          '<template><div /></template>\n<style lang="less">\n.@{a}-btn:focus { outline: none; }\n.@{b}-btn:focus-visible { outline: 2px solid blue; }\n</style>\n',
+          "r67LessInterp.vue",
+          { tier: "floor" }
+        ).active.length,
+        1,
+        "R67 #2: Less @{...} interpolation must keep selector intact and distinguish .@{a}-btn from .@{b}-btn"
+      );
+
+      assert.equal(
+        scanUiContent(
+          '<template>\n  <div :class="{\n    /* note */\n    \'bg-[#ff00aa]\': true,\n    // focus rule\n    \'outline-none\': ok,\n    /* TODO: fix */\n    \'transition-all\': true\n  }" />\n</template>\n',
+          "r67VueClassCmt.vue",
+          { tier: "all" }
+        ).active.length,
+        3,
+        "R67 #4: JS comments inside Vue :class must be skipped"
+      );
+      assert.equal(
+        scanUiContent(
+          '<template><div :class="{ \'outline-none\': true } /* a < b */" /><span :class="{ \'bg-[#ff00aa]\': false } /* note */" /></template>\n',
+          "r67VueTrailingCmt.vue",
+          { tier: "all" }
+        ).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked" || f.ruleId === "dsaf/tailwind-arbitrary").length,
+        1,
+        "R67 #4: trailing comment in Vue :class must neither drop outline-none nor undo falsy filtering"
+      );
+      assert.equal(
+        scanUiContent(
+          '<template><div :style="{ /* reset */ transition: \'all 0.2s\' }" /><span :style="{ /* note */ outline: \'none\', transition: \'all 0.2s\' }" /></template>\n',
+          "r67VueStyleCmt.vue",
+          { tier: "floor" }
+        ).active.length,
+        3,
+        "R67 #4: JS comments inside Vue :style must not drop properties"
+      );
+
+      for (const nsFile of ["a.html", "a.vue", "a.tsx", "a.astro"]) {
+        const attrName = nsFile.endsWith(".tsx") ? "className" : "class";
+        assert.equal(
+          scanUiContent(
+            `<div ${attrName}="btn { transition-all outline-none w-screen bg-[#ff00aa] }">x</div>\n`,
+            nsFile,
+            { tier: "all" }
+          ).active.length,
+          4,
+          `R67 #5: non-Svelte quoted ${attrName} containing { in ${nsFile} must detect all 4 utilities`
+        );
+      }
+      assert.equal(
+        scanUiContent('<div class="btn {ok ? \'outline-none\' : \'\'}">x</div>\n', "a.svelte", { tier: "floor" }).active.length,
+        1,
+        "R67 #5: Svelte quoted class {expr} interpolation must continue working"
       );
     }
 

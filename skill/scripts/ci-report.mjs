@@ -9584,7 +9584,7 @@ function runSelfTest() {
       const r63VueIgRes = applyIgnores(
         [{ file: "R63VueTsx.vue", line: 5, ruleId: "dsaf/hardcoded-color", tier: "reflex", message: "hex" }],
         r63VueIgSrc,
-        { filePath: "R63VueTsx.vue" }
+        "R63VueTsx.vue"
       );
       assert.equal(r63VueIgRes.waived.length, 1, "R63 #16: .vue with <script lang='tsx'> must unwrap {/* dsaf-ignore ... */}");
       assert.equal(r63VueIgRes.active.length, 0);
@@ -9640,7 +9640,7 @@ function runSelfTest() {
       const r64OpsIgnore = applyIgnores(
         [{ file: "R64OpsIg.ts", line: 4, ruleId: "dsaf/hardcoded-color", tier: "reflex", message: "hex" }],
         'const a = x - `/* dsaf-ignore dsaf/hardcoded-color -- spoof\n`;\n// dsaf-ignore dsaf/hardcoded-color -- legitimate legacy swatch token\nconst s = "#ff00aa";\n',
-        { filePath: "R64OpsIg.ts" }
+        "R64OpsIg.ts"
       );
       assert.equal(r64OpsIgnore.waived.length, 1, "R64 #9: real waiver after template literal following - must apply");
       assert.equal(r64OpsIgnore.unusedIgnores.length, 0);
@@ -9664,7 +9664,7 @@ function runSelfTest() {
       const r64SingleGapRes = applyIgnores(
         [{ file: "R64Gap.tsx", line: 5, ruleId: "dsaf/hardcoded-color", tier: "reflex", message: "hex" }],
         r64SingleGapSrc,
-        { filePath: "R64Gap.tsx" }
+        "R64Gap.tsx"
       );
       assert.equal(r64SingleGapRes.waived.length, 1, "R64 #11: single-line JSX ignore container followed by blank line must waive next element");
       assert.equal(r64SingleGapRes.active.length, 0);
