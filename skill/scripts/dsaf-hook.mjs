@@ -51,6 +51,7 @@ import {
   offsetToLine,
   scanMarkupContexts,
   skipJsRegexInExpr,
+  skipJsxElementIfAllowed,
   splitTopLevelCommas,
   stripCommentsPreservingLines,
   stripCssCommentsInTemplatePreservingLines,
@@ -9453,8 +9454,12 @@ export function scanUiContent(raw, filePath, options = {}) {
             let endedWithComma = false;
             while (cur < len) {
               const c = nonStyleClean[cur];
-              const reEnd = skipJsRegexInExpr(nonStyleClean, cur, lastSigSp, spanStart);
+              const reEnd = skipJsRegexInExpr(nonStyleClean, cur, lastSigSp, spanStart, true, allowJsxForFile);
               if (reEnd !== -1 && reEnd <= len) { lastSigSp = "/"; cur = reEnd; continue; }
+              if (allowJsxForFile) {
+                const je = skipJsxElementIfAllowed(nonStyleClean, cur, len, lastSigSp, spanStart);
+                if (je !== -1) { lastSigSp = ">"; cur = je; continue; }
+              }
               if (c === '"' || c === "'" || c === "`") {
                 const q = c; cur++;
                 while (cur < len) {
@@ -9556,8 +9561,12 @@ export function scanUiContent(raw, filePath, options = {}) {
             const skParenStack = [];
             while (cur < len) {
               const c = nonStyleClean[cur];
-              const reEnd = skipJsRegexInExpr(nonStyleClean, cur, lastSigSk, spanStart);
+              const reEnd = skipJsRegexInExpr(nonStyleClean, cur, lastSigSk, spanStart, true, allowJsxForFile);
               if (reEnd !== -1 && reEnd <= len) { lastSigSk = "/"; cur = reEnd; continue; }
+              if (allowJsxForFile) {
+                const je = skipJsxElementIfAllowed(nonStyleClean, cur, len, lastSigSk, spanStart);
+                if (je !== -1) { lastSigSk = ">"; cur = je; continue; }
+              }
               if (c === '"' || c === "'" || c === "`") {
                 let q = c; cur++;
                 while (cur < len) {
@@ -9598,11 +9607,19 @@ export function scanUiContent(raw, filePath, options = {}) {
               cur++;
               continue;
             }
-            const reEnd = skipJsRegexInExpr(nonStyleClean, cur, lastSigRhs, rhsStart);
+            const reEnd = skipJsRegexInExpr(nonStyleClean, cur, lastSigRhs, rhsStart, true, allowJsxForFile);
             if (reEnd !== -1 && reEnd <= len) {
               lastSigRhs = "/";
               cur = reEnd;
               continue;
+            }
+            if (allowJsxForFile) {
+              const je = skipJsxElementIfAllowed(nonStyleClean, cur, len, lastSigRhs, rhsStart);
+              if (je !== -1) {
+                lastSigRhs = ">";
+                cur = je;
+                continue;
+              }
             }
             if (c === '"' || c === "'" || c === "`") { q = c; cur++; continue; }
             if (c === "(") {
@@ -9666,8 +9683,12 @@ export function scanUiContent(raw, filePath, options = {}) {
               k++;
               continue;
             }
-            const reEnd = skipJsRegexInExpr(nonStyleClean, k, lastSigArr, elemStart);
+            const reEnd = skipJsRegexInExpr(nonStyleClean, k, lastSigArr, elemStart, true, allowJsxForFile);
             if (reEnd !== -1 && reEnd <= r - 1) { lastSigArr = "/"; k = reEnd; continue; }
+            if (allowJsxForFile) {
+              const je = skipJsxElementIfAllowed(nonStyleClean, k, r - 1, lastSigArr, elemStart);
+              if (je !== -1) { lastSigArr = ">"; k = je; continue; }
+            }
             if (c === '"' || c === "'" || c === "`") q = c;
             else if (c === "(") {
               arrPStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(nonStyleClean.slice(Math.max(l + 1, k - 16), k)));
@@ -9715,8 +9736,12 @@ export function scanUiContent(raw, filePath, options = {}) {
               if (c === q || (q !== "`" && c === "\n")) { q = null; lastSigL = c; }
               continue;
             }
-            const reEnd = skipJsRegexInExpr(nonStyleClean, k, lastSigL, l);
+            const reEnd = skipJsRegexInExpr(nonStyleClean, k, lastSigL, l, true, allowJsxForFile);
             if (reEnd !== -1 && reEnd <= r) { k = reEnd - 1; lastSigL = "/"; continue; }
+            if (allowJsxForFile) {
+              const je = skipJsxElementIfAllowed(nonStyleClean, k, r, lastSigL, l);
+              if (je !== -1) { k = je - 1; lastSigL = ">"; continue; }
+            }
             if (c === '"' || c === "'" || c === "`") q = c;
             else if (c === "(") {
               lParenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(nonStyleClean.slice(Math.max(l, k - 16), k)));
@@ -9785,11 +9810,19 @@ export function scanUiContent(raw, filePath, options = {}) {
             k++;
             continue;
           }
-          const reEnd = skipJsRegexInExpr(nonStyleClean, k, lastSigObj, l);
+          const reEnd = skipJsRegexInExpr(nonStyleClean, k, lastSigObj, l, true, allowJsxForFile);
           if (reEnd !== -1 && reEnd <= r) {
             lastSigObj = "/";
             k = reEnd;
             continue;
+          }
+          if (allowJsxForFile) {
+            const je = skipJsxElementIfAllowed(nonStyleClean, k, r, lastSigObj, l);
+            if (je !== -1) {
+              lastSigObj = ">";
+              k = je;
+              continue;
+            }
           }
           if (c === '"' || c === "'" || c === "`") q = c;
           else if (c === "{") {
@@ -9882,8 +9915,12 @@ export function scanUiContent(raw, filePath, options = {}) {
               if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
               continue;
             }
-            const reEnd = skipJsRegexInExpr(nonStyleClean, k, lastSig, l);
+            const reEnd = skipJsRegexInExpr(nonStyleClean, k, lastSig, l, true, allowJsxForFile);
             if (reEnd !== -1 && reEnd <= r) { k = reEnd - 1; lastSig = "/"; continue; }
+            if (allowJsxForFile) {
+              const je = skipJsxElementIfAllowed(nonStyleClean, k, r, lastSig, l);
+              if (je !== -1) { k = je - 1; lastSig = ">"; continue; }
+            }
             if (c === '"' || c === "'" || c === "`") { q = c; continue; }
             if (c === "(") {
               parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(nonStyleClean.slice(Math.max(l, k - 16), k)));
@@ -16755,6 +16792,46 @@ function runSelfTest() {
       assert.equal(r85UntaggedRes.active.length, 0);
       assert.equal(r85UntaggedRes.waived.length, 1);
       assert.equal(r85UntaggedRes.unusedIgnores.length, 0);
+
+      // Round 86 A3 HIGH-1: JSX apostrophe inside .attrs(...) & nested object spans must not swallow style entries
+      const r86HookJsxApos = [
+        'import styled from "styled-components";',
+        "export const Card = styled.div.attrs(() => ({",
+        "  badge: <span>Don't</span>,",
+        "  // dsaf-ignore dsaf/important-override -- approved override for chart overlay",
+        '  style: { color: "#ff00aa !important" },',
+        "}))`display: block;`;",
+        "export const NonStyle = styled.div.attrs(() => ({",
+        "  badge: <span>Don't</span>,",
+        '  title: "#445566 !important",',
+        "}))`display: block;`;",
+        "export function Panel() {",
+        '  return <div style={{ "--tok": <span>Don\'t</span>, variants: { nested: { badge: <span>Don\'t</span>, color: "#112233" } } }} />;',
+        "}",
+        "",
+      ].join("\n");
+      const r86HookAposRes = scanUiContent(r86HookJsxApos, "r86-hook-apos.tsx", { tier: "all", reportUnusedIgnores: true });
+      assert.equal(r86HookAposRes.waived.filter((f) => f.ruleId === "dsaf/important-override").length, 1);
+      assert.equal(r86HookAposRes.unusedIgnores.length, 0);
+      assert.ok(r86HookAposRes.active.some((f) => f.ruleId === "dsaf/hardcoded-color" && f.message.includes("#ff00aa")));
+      assert.ok(r86HookAposRes.active.some((f) => f.ruleId === "dsaf/hardcoded-color" && f.message.includes("#112233")));
+      assert.ok(!r86HookAposRes.active.some((f) => f.message.includes("#445566")));
+
+      // Round 86 A4 MEDIUM-1: parenthesized CSS-in-JS calls custom props & @apply parity
+      const r86HookParen = [
+        'import styled, { css, createGlobalStyle, keyframes } from "styled-components";',
+        'const A = styled("div")(`--tok: #123456 !important; color: #ff00aa;`);',
+        'const B = css(`--tok: #123456 !important; @apply bg-[#aa00bb];`);',
+        'const C = css("--tok: #123456 !important; color: #bb00cc;");',
+        'const D = createGlobalStyle(`--tok: #123456 !important;`);',
+        'const E = keyframes(`from { --tok: #123456 !important; }`);',
+        "",
+      ].join("\n");
+      const r86HookParenRes = scanUiContent(r86HookParen, "r86-hook-paren.tsx", { tier: "all" });
+      assert.ok(!r86HookParenRes.active.some((f) => f.message.includes("#123456")));
+      assert.ok(r86HookParenRes.active.some((f) => f.ruleId === "dsaf/hardcoded-color" && f.message.includes("#ff00aa")));
+      assert.ok(r86HookParenRes.active.some((f) => f.ruleId === "dsaf/tailwind-arbitrary" && f.message.includes("bg-[#aa00bb]")));
+      assert.ok(r86HookParenRes.active.some((f) => f.ruleId === "dsaf/hardcoded-color" && f.message.includes("#bb00cc")));
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

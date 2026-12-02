@@ -3186,6 +3186,8 @@ export function blankStyledTemplateCustomPropsPreservingLines(src, markupCtx = n
     ) {
       continue;
     }
+    const isBareHelper = !/^styled(?:\s|$)/.test(m[0]);
+    if (isBareHelper && /\bfunction\s*\*?\s*$/.test(sForCtx.slice(Math.max(0, m.index - 24), m.index))) continue;
     let cur = m.index + m[0].length;
     if (/^styled(?:\s|$)/.test(m[0])) {
       const gPre = skipTsGen(cur);
@@ -3232,6 +3234,20 @@ export function blankStyledTemplateCustomPropsPreservingLines(src, markupCtx = n
     const gT = skipTsGen(cur);
     if (!gT.ok) continue;
     cur = gT.cur;
+    if (sForCtx[cur] === "(") {
+      const endCall = findBalancedDelimEndSimple(sForCtx, cur, "(", ")", allowJsx);
+      if (endCall !== -1 && !(isBareHelper && isNonCallHelperDecl(sForCtx, m.index, cur, endCall))) {
+        blankCssCustomPropsInTemplateExprPreservingLines(
+          (a, b) => maskRangePreservingLines(chars, a, b),
+          sForCtx,
+          cur + 1,
+          endCall,
+          allowJsx,
+          0
+        );
+      }
+      continue;
+    }
     if (sForCtx[cur] !== "`") continue;
     let tEnd = -1;
     let ti = cur + 1;
@@ -6094,6 +6110,10 @@ export function extractStyledAttrsStyleValueSpans(src, argsStart, argsEnd, allow
       }
       const reEnd = skipJsRegexInExpr(s, k, ls, s0, false, allowJsx);
       if (reEnd !== -1 && reEnd <= e0) { ls = "/"; k = reEnd - 1; continue; }
+      if (allowJsx) {
+        const je = skipJsxElementIfAllowed(s, k, e0, ls, s0);
+        if (je !== -1) { ls = ">"; k = je - 1; continue; }
+      }
       if (kc === '"' || kc === "'" || kc === "`") q = kc;
       else if (kc === "(") {
         pStack.push(isCtrlParenBefore(s.slice(Math.max(s0, k - 32), k)));
@@ -6136,6 +6156,10 @@ export function extractStyledAttrsStyleValueSpans(src, argsStart, argsEnd, allow
       }
       const reEnd = skipJsRegexInExpr(s, k, ls, s0, false, allowJsx);
       if (reEnd !== -1 && reEnd <= e0) { ls = "/"; k = reEnd - 1; continue; }
+      if (allowJsx) {
+        const je = skipJsxElementIfAllowed(s, k, e0, ls, s0);
+        if (je !== -1) { ls = ">"; k = je - 1; continue; }
+      }
       if (kc === '"' || kc === "'" || kc === "`") q = kc;
       else if (kc === "(") { p++; ls = "("; }
       else if (kc === ")") { p = Math.max(0, p - 1); ls = ")"; }
@@ -6168,6 +6192,10 @@ export function extractStyledAttrsStyleValueSpans(src, argsStart, argsEnd, allow
       }
       const reEnd = skipJsRegexInExpr(s, k, ls, bs0, false, allowJsx);
       if (reEnd !== -1 && reEnd <= be0) { ls = "/"; k = reEnd - 1; continue; }
+      if (allowJsx) {
+        const je = skipJsxElementIfAllowed(s, k, be0, ls, bs0);
+        if (je !== -1) { ls = ">"; k = je - 1; continue; }
+      }
       if (kc === '"' || kc === "'" || kc === "`") q = kc;
       else if (kc === "(") { p++; ls = "("; }
       else if (kc === ")") { p = Math.max(0, p - 1); ls = ")"; }
@@ -6202,6 +6230,10 @@ export function extractStyledAttrsStyleValueSpans(src, argsStart, argsEnd, allow
           }
           const rre = skipJsRegexInExpr(s, ek, rls, rs, false, allowJsx);
           if (rre !== -1 && rre <= be0) { rls = "/"; ek = rre; continue; }
+          if (allowJsx) {
+            const je = skipJsxElementIfAllowed(s, ek, be0, rls, rs);
+            if (je !== -1) { rls = ">"; ek = je; continue; }
+          }
           if (rc === '"' || rc === "'" || rc === "`") rq = rc;
           else if (rc === "(") { rp++; rls = "("; }
           else if (rc === ")") { if (rp === 0 && rb === 0 && rbr === 0) break; rp--; rls = ")"; }
@@ -6291,6 +6323,10 @@ export function extractStyledAttrsStyleValueSpans(src, argsStart, argsEnd, allow
       }
       const reEnd = skipJsRegexInExpr(s, k, ls, l, false, allowJsx);
       if (reEnd !== -1 && reEnd <= r) { ls = "/"; k = reEnd - 1; continue; }
+      if (allowJsx) {
+        const je = skipJsxElementIfAllowed(s, k, r, ls, l);
+        if (je !== -1) { ls = ">"; k = je - 1; continue; }
+      }
       if (kc === '"' || kc === "'" || kc === "`") q = kc;
       else if (kc === "(") { p++; ls = "("; }
       else if (kc === ")") { p = Math.max(0, p - 1); ls = ")"; }
@@ -6732,6 +6768,110 @@ export function findCssInJsTemplateRanges(src, markupCtx = null, scanOptions = {
   const rawStyleSpans = findRawNonJsxStyleSpans(s, ctx, scanOptions);
   const skipTsGen = (startCur) => skipTsGenericArgsInSrc(s, startCur);
   const ranges = [];
+  const seenStarts = new Set();
+  const pushTpl = (cs, ce) => {
+    if (ce > cs && !seenStarts.has(cs)) {
+      seenStarts.add(cs);
+      ranges.push({ contentStart: cs, contentEnd: ce });
+    }
+  };
+  const collectCallTpls = (cStart, cEnd) => {
+    let k = cStart;
+    let lastSig = "";
+    const parenStack = [];
+    const hasTrailingComp = (posAfter) => /^[ \t\r\n]*(?:===?|!==?)/.test(s.slice(posAfter, Math.min(cEnd, posAfter + 16)));
+    const hasLeadingComp = (posBefore) => /(?:===?|!==?)\s*$/.test(s.slice(Math.max(cStart, posBefore - 12), posBefore));
+    while (k < cEnd) {
+      const ch = s[k];
+      if (ch === "/" && s[k + 1] === "*") {
+        const ce = s.indexOf("*/", k + 2);
+        k = ce === -1 || ce + 2 > cEnd ? cEnd : ce + 2;
+        continue;
+      }
+      if (ch === "/" && s[k + 1] === "/") {
+        const nl = s.indexOf("\n", k + 2);
+        k = nl === -1 || nl + 1 > cEnd ? cEnd : nl + 1;
+        continue;
+      }
+      const reEnd = skipJsRegexInExpr(s, k, lastSig, cStart, false, allowJsx);
+      if (reEnd !== -1 && reEnd <= cEnd) {
+        k = reEnd;
+        lastSig = "/";
+        continue;
+      }
+      if (allowJsx) {
+        const je = skipJsxElementIfAllowed(s, k, cEnd, lastSig, cStart);
+        if (je !== -1) {
+          k = je;
+          lastSig = ">";
+          continue;
+        }
+      }
+      if (ch === '"' || ch === "'") {
+        let ek = k + 1;
+        while (ek < cEnd) {
+          if (s[ek] === "\\" && ek + 1 < cEnd) { ek += 2; continue; }
+          if (s[ek] === ch || s[ek] === "\n") { if (s[ek] === ch) ek++; break; }
+          ek++;
+        }
+        k = ek;
+        lastSig = ch;
+        continue;
+      }
+      if (ch === "`") {
+        let ti = k + 1;
+        let tEnd = -1;
+        const exprSpans = [];
+        while (ti < cEnd) {
+          const tc = s[ti];
+          if (tc === "\\" && ti + 1 < cEnd) { ti += 2; continue; }
+          if (tc === "$" && ti + 1 < cEnd && s[ti + 1] === "{") {
+            const eEnd = findBalancedDelimEndSimple(s, ti + 1, "{", "}", allowJsx);
+            if (eEnd === -1 || eEnd >= cEnd) break;
+            exprSpans.push([ti + 2, eEnd]);
+            ti = eEnd + 1;
+            continue;
+          }
+          if (tc === "`") { tEnd = ti; break; }
+          ti++;
+        }
+        if (tEnd !== -1) {
+          if (!hasLeadingComp(k) && !hasTrailingComp(tEnd + 1)) {
+            pushTpl(k + 1, tEnd);
+          }
+          for (const [es, ee] of exprSpans) collectCallTpls(es, ee);
+          k = tEnd + 1;
+          lastSig = "`";
+          continue;
+        }
+      } else if (ch === "{") {
+        const endB = findBalancedDelimEndSimple(s, k, "{", "}", allowJsx);
+        if (endB !== -1 && endB < cEnd) {
+          const isBlock =
+            lastSig === "=>" ||
+            lastSig === ")" ||
+            lastSig === "control)" ||
+            /(?:^|[^\w$])(?:else|try|finally|do)\s*$/.test(s.slice(Math.max(cStart, k - 16), k));
+          if (isBlock) collectCallTpls(k + 1, endB);
+          k = endB + 1;
+          lastSig = "}";
+          continue;
+        }
+      } else if (ch === "(") {
+        parenStack.push(isCtrlParenBefore(s.slice(Math.max(cStart, k - 32), k)));
+        lastSig = "(";
+      } else if (ch === ")") {
+        lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+      } else if (ch === "=" && s[k + 1] === ">") {
+        lastSig = "=>";
+        k += 2;
+        continue;
+      } else if (!/\s/.test(ch)) {
+        lastSig = ch;
+      }
+      k++;
+    }
+  };
   for (const m of s.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled\b|\bcss\b|\bcreateGlobalStyle\b|\bkeyframes\b)\s*/g)) {
     if (
       inSpans(m.index, ctx.proseSpans) ||
@@ -6741,6 +6881,8 @@ export function findCssInJsTemplateRanges(src, markupCtx = null, scanOptions = {
     ) {
       continue;
     }
+    const isBareHelper = !/^styled(?:\s|$)/.test(m[0]);
+    if (isBareHelper && /\bfunction\s*\*?\s*$/.test(s.slice(Math.max(0, m.index - 24), m.index))) continue;
     let cur = m.index + m[0].length;
     if (/^styled(?:\s|$)/.test(m[0])) {
       const gPre = skipTsGen(cur);
@@ -6784,6 +6926,13 @@ export function findCssInJsTemplateRanges(src, markupCtx = null, scanOptions = {
     const gT = skipTsGen(cur);
     if (!gT.ok) continue;
     cur = gT.cur;
+    if (s[cur] === "(") {
+      const endCall = findBalancedDelimEndSimple(s, cur, "(", ")", allowJsx);
+      if (endCall !== -1 && !(isBareHelper && isNonCallHelperDecl(s, m.index, cur, endCall))) {
+        collectCallTpls(cur + 1, endCall);
+      }
+      continue;
+    }
     if (s[cur] !== "`") continue;
     let tEnd = -1;
     let ti = cur + 1;
@@ -6799,7 +6948,7 @@ export function findCssInJsTemplateRanges(src, markupCtx = null, scanOptions = {
       if (ch === "`") { tEnd = ti; break; }
       ti++;
     }
-    if (tEnd !== -1) ranges.push({ contentStart: cur + 1, contentEnd: tEnd });
+    if (tEnd !== -1) pushTpl(cur + 1, tEnd);
   }
   return ranges;
 }
@@ -12863,6 +13012,43 @@ function runSelfTest() {
         "",
       ].join("\n");
       assert.equal(parseInlineIgnores(r85UntaggedTplW, { filePath: "r85-tpl-w.tsx" }).length, 1);
+
+      // Round 86 A3 HIGH-1: JSX apostrophe inside .attrs(...) must not swallow following style entry
+      const r86AttrsJsxApos = [
+        'import styled from "styled-components";',
+        "export const Card = styled.div.attrs(() => ({",
+        "  badge: <span>Don't</span>,",
+        "  // dsaf-ignore dsaf/important-override -- apostrophe in JSX before style entry",
+        '  style: { color: "#ff00aa !important" },',
+        "}))`display: block;`;",
+        "export const NonStyle = styled.div.attrs(() => ({",
+        "  badge: <span>Don't</span>,",
+        '  title: "#445566 !important",',
+        "}))`display: block;`;",
+        "",
+      ].join("\n");
+      const r86AttrsImp = extractImportantStyleSurfacePreservingLines(r86AttrsJsxApos, false, { filePath: "r86-attrs-apos.tsx" });
+      assert.ok(r86AttrsImp.includes("#ff00aa !important") && !r86AttrsImp.includes("#445566"));
+      assert.equal(parseInlineIgnores(r86AttrsJsxApos, { filePath: "r86-attrs-apos.tsx" }).length, 1);
+
+      // Round 86 A4 MEDIUM-1: parenthesized styled("div")(`...`), css(`...`), css("..."), createGlobalStyle(`...`), keyframes(`...`)
+      const r86ParenCssInJs = [
+        'import styled, { css, createGlobalStyle, keyframes } from "styled-components";',
+        'const A = styled("div")(`--tok: #123456 !important; color: #ff00aa !important;`);',
+        'const B = css(`--tok: #123456 !important; color: #aa00bb !important;`);',
+        'const C = css("--tok: #123456 !important; color: #bb00cc !important;");',
+        'const D = createGlobalStyle(`--tok: #123456 !important; color: #cc00dd !important;`);',
+        'const E = keyframes(`from { --tok: #123456 !important; color: #dd00ee !important; }`);',
+        'function css(x) { return `--tok: #778899 !important;`; }',
+        'const helperObj = { css(x) { return `--tok: #8899aa !important;`; } };',
+        "",
+      ].join("\n");
+      const r86ParenBlanked = blankStyledTemplateCustomPropsPreservingLines(r86ParenCssInJs, null, { filePath: "r86-paren.tsx" });
+      assert.ok(!r86ParenBlanked.includes("#123456"), "parenthesized CSS-in-JS custom props must be blanked");
+      assert.ok(r86ParenBlanked.includes("#ff00aa !important") && r86ParenBlanked.includes("#aa00bb !important") && r86ParenBlanked.includes("#bb00cc !important"));
+      assert.ok(r86ParenBlanked.includes("#778899") && r86ParenBlanked.includes("#8899aa"), "non-call helper declarations named css must not be blanked");
+      const r86ParenTpls = findCssInJsTemplateRanges(r86ParenCssInJs, null, { filePath: "r86-paren.tsx" });
+      assert.equal(r86ParenTpls.length, 4);
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

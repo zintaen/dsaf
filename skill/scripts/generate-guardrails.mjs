@@ -1417,7 +1417,78 @@ function isTsNonNullBang(str, idx, minStart = 0) {
   return true;
 }
 
-function skipJsRegexLiteral(str, i, lastSig, minStart = 0) {
+const GUARDRAIL_VOID_HTML_TAGS = new Set([
+  "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+]);
+
+function skipJsxElementInExpr(str, ltIdx, endLimit = str.length, lastSig = "", minStart = 0) {
+  if (str[ltIdx] !== "<" || !isJsxStartAllowedAt(str, ltIdx, lastSig, minStart)) return -1;
+  const jsxStack = [];
+  let i = ltIdx;
+  if (str.startsWith("<>", ltIdx)) {
+    jsxStack.push("");
+    i = ltIdx + 2;
+  } else {
+    const firstTag = parseJsxOpenTagAt(str, ltIdx);
+    if (!firstTag || firstTag.end > endLimit) return -1;
+    const tagLower = String(firstTag.tag || "").toLowerCase();
+    const isVoidHtml = /^[a-z]/.test(str[ltIdx + 1] || "") && GUARDRAIL_VOID_HTML_TAGS.has(tagLower);
+    if (firstTag.selfClosing || isVoidHtml) return firstTag.end;
+    jsxStack.push(tagLower);
+    i = firstTag.end;
+  }
+  while (i < endLimit && jsxStack.length > 0) {
+    const ch = str[i];
+    if (ch === "{") {
+      const sub = findBalancedDelimEnd(str, i, "{", "}", true);
+      if (sub === -1 || sub >= endLimit) return -1;
+      i = sub + 1;
+      continue;
+    }
+    if (ch === "<" && str[i + 1] === "/") {
+      const closeM = /^<\\/([A-Za-z][A-Za-z0-9_.:-]*)?\\s*>/.exec(str.slice(i, Math.min(endLimit, i + 80)));
+      if (closeM) {
+        const cTag = (closeM[1] || "").toLowerCase();
+        if (!cTag) jsxStack.pop();
+        else {
+          for (let k = jsxStack.length - 1; k >= 0; k--) {
+            if (jsxStack[k] === cTag) {
+              jsxStack.length = k;
+              break;
+            }
+          }
+        }
+        i += closeM[0].length;
+        continue;
+      }
+    }
+    if (ch === "<" && str.startsWith("<!--", i)) {
+      const ce = str.indexOf("-->", i + 4);
+      if (ce === -1 || ce + 3 > endLimit) return -1;
+      i = ce + 3;
+      continue;
+    }
+    if (ch === "<") {
+      if (str.startsWith("<>", i)) {
+        jsxStack.push("");
+        i += 2;
+        continue;
+      }
+      const tagObj = parseJsxOpenTagAt(str, i);
+      if (tagObj && tagObj.end <= endLimit) {
+        const tagLower = String(tagObj.tag || "").toLowerCase();
+        const isVoidHtml = /^[a-z]/.test(str[i + 1] || "") && GUARDRAIL_VOID_HTML_TAGS.has(tagLower);
+        if (!tagObj.selfClosing && !isVoidHtml) jsxStack.push(tagLower);
+        i = tagObj.end;
+        continue;
+      }
+    }
+    i++;
+  }
+  return jsxStack.length === 0 ? i : -1;
+}
+
+function skipJsRegexLiteral(str, i, lastSig, minStart = 0, allowJsx = false) {
   const ch = str[i];
   const next = str[i + 1] || "";
   if (ch !== "/" || next === "/" || next === "*" || next === ">") return -1;
@@ -1444,7 +1515,10 @@ function skipJsRegexLiteral(str, i, lastSig, minStart = 0) {
     }
     if (rc === "[") inClass = true;
     else if (rc === "]" && inClass) inClass = false;
-    else if (rc === "/" && !inClass) {
+    else if (allowJsx && !inClass && (/^<\\/[A-Za-z][A-Za-z0-9_.:-]*\\s*>/.test(str.slice(j, j + 64)) || str.startsWith("</>", j))) {
+      closed = false;
+      break;
+    } else if (rc === "/" && !inClass) {
       closed = true;
       j++;
       const seenFlags = new Set();
@@ -1457,7 +1531,7 @@ function skipJsRegexLiteral(str, i, lastSig, minStart = 0) {
         seenFlags.add(str[j]);
         j++;
       }
-      if (badFlags) closed = false;
+      if (badFlags || (allowJsx && j < str.length && (/["'\\x60>]/.test(str[j]) || str.startsWith("/>", j)))) closed = false;
       break;
     }
     j++;
@@ -2446,7 +2520,7 @@ function stripTokenBlocks(css, allowLineComments = false, allowBacktickStrings =
   return out.join("");
 }
 
-function stripCssCustomPropDefs(text, isJsx = false, allowBackticks = isJsx) {
+function stripCssCustomPropDefs(text, isJsx = false, allowBackticks = isJsx, allowJsx = isJsx) {
   const BT = String.fromCharCode(96);
   const out = [];
   let i = 0;
@@ -2462,7 +2536,7 @@ function stripCssCustomPropDefs(text, isJsx = false, allowBackticks = isJsx) {
     const top = modeStack.length > 0 ? modeStack[modeStack.length - 1] : null;
     if (inS || inD) {
       if (!esc && !isJsx && allowBackticks && (!top || top.kind === "css-tpl") && ch === "$" && text[i + 1] === "{") {
-        const endE = findBalancedDelimEnd(text, i + 1, "{", "}");
+        const endE = findBalancedDelimEnd(text, i + 1, "{", "}", allowJsx);
         if (endE !== -1) {
           out.push(text.slice(i, endE + 1));
           i = endE + 1;
@@ -2515,13 +2589,23 @@ function stripCssCustomPropDefs(text, isJsx = false, allowBackticks = isJsx) {
     }
     if ((top && top.kind === "expr") || (!top && isJsx)) {
       const lastSigCur = top ? top.lastSig || "" : rootLastSig;
-      const reEnd = skipJsRegexLiteral(text, i, lastSigCur, 0);
+      const reEnd = skipJsRegexLiteral(text, i, lastSigCur, 0, allowJsx);
       if (reEnd !== -1) {
         out.push(text.slice(i, reEnd));
         if (top) top.lastSig = "/";
         else rootLastSig = "/";
         i = reEnd;
         continue;
+      }
+      if (allowJsx) {
+        const je = skipJsxElementInExpr(text, i, text.length, lastSigCur, 0);
+        if (je !== -1) {
+          out.push(text.slice(i, je));
+          if (top) top.lastSig = ">";
+          else rootLastSig = ">";
+          i = je;
+          continue;
+        }
       }
     }
     if (top && top.kind === "expr") {
@@ -2647,7 +2731,7 @@ function stripCssCustomPropDefs(text, isJsx = false, allowBackticks = isJsx) {
         const vc = text[j];
         if (vInS || vInD || vInT) {
           if (!vEsc && (vInS || vInD) && !isJsx && allowBackticks && vTpl.length === 0 && vc === "$" && text[j + 1] === "{") {
-            const endE = findBalancedDelimEnd(text, j + 1, "{", "}");
+            const endE = findBalancedDelimEnd(text, j + 1, "{", "}", allowJsx);
             if (endE !== -1) {
               for (let k = j; k <= endE; k++) {
                 if (text[k] === "\\n") out.push("\\n");
@@ -2690,7 +2774,7 @@ function stripCssCustomPropDefs(text, isJsx = false, allowBackticks = isJsx) {
         }
         if (vTpl.length > 0) {
           const vf = vTpl[vTpl.length - 1];
-          const reVEnd = skipJsRegexLiteral(text, j, vf.lastSig, 0);
+          const reVEnd = skipJsRegexLiteral(text, j, vf.lastSig, 0, allowJsx);
           if (reVEnd !== -1) {
             for (let rk = j; rk < reVEnd; rk++) {
               if (text[rk] === "\\n") out.push("\\n");
@@ -2698,6 +2782,17 @@ function stripCssCustomPropDefs(text, isJsx = false, allowBackticks = isJsx) {
             vf.lastSig = "/";
             j = reVEnd;
             continue;
+          }
+          if (allowJsx) {
+            const jeV = skipJsxElementInExpr(text, j, text.length, vf.lastSig, 0);
+            if (jeV !== -1) {
+              for (let rk = j; rk < jeV; rk++) {
+                if (text[rk] === "\\n") out.push("\\n");
+              }
+              vf.lastSig = ">";
+              j = jeV;
+              continue;
+            }
           }
           if (!isJsx && vc === "\\\\" && j + 1 < text.length) {
           if (text[j + 1] === "\\n") out.push("\\n");
@@ -2759,7 +2854,7 @@ function stripCssCustomPropDefs(text, isJsx = false, allowBackticks = isJsx) {
           continue;
         }
         if (isJsx) {
-          const reTopEnd = skipJsRegexLiteral(text, j, vRootLastSig, 0);
+          const reTopEnd = skipJsRegexLiteral(text, j, vRootLastSig, 0, allowJsx);
           if (reTopEnd !== -1) {
             for (let rk = j; rk < reTopEnd; rk++) {
               if (text[rk] === "\\n") out.push("\\n");
@@ -2767,6 +2862,17 @@ function stripCssCustomPropDefs(text, isJsx = false, allowBackticks = isJsx) {
             vRootLastSig = "/";
             j = reTopEnd;
             continue;
+          }
+          if (allowJsx) {
+            const jeTop = skipJsxElementInExpr(text, j, text.length, vRootLastSig, 0);
+            if (jeTop !== -1) {
+              for (let rk = j; rk < jeTop; rk++) {
+                if (text[rk] === "\\n") out.push("\\n");
+              }
+              vRootLastSig = ">";
+              j = jeTop;
+              continue;
+            }
           }
         }
         if (!isJsx && allowBackticks && vc === "$" && text[j + 1] === "{") {
@@ -3427,7 +3533,7 @@ function skipOptionalTsGeneric(str, idx) {
   return i;
 }
 
-function findTemplateLiteralEnd(str, openBtIdx) {
+function findTemplateLiteralEnd(str, openBtIdx, allowJsx = false) {
   const BT = String.fromCharCode(96);
   let i = openBtIdx + 1;
   while (i < str.length) {
@@ -3437,7 +3543,7 @@ function findTemplateLiteralEnd(str, openBtIdx) {
       continue;
     }
     if (ch === "$" && str[i + 1] === "{") {
-      const exprEnd = findBalancedBraceEnd(str, i + 1);
+      const exprEnd = findBalancedBraceEnd(str, i + 1, allowJsx);
       if (exprEnd !== -1) {
         i = exprEnd + 1;
         continue;
@@ -3451,8 +3557,8 @@ function findTemplateLiteralEnd(str, openBtIdx) {
   return -1;
 }
 
-function findBalancedParenEnd(str, openParenIdx) {
-  return findBalancedDelimEnd(str, openParenIdx, "(", ")");
+function findBalancedParenEnd(str, openParenIdx, allowJsx = false) {
+  return findBalancedDelimEnd(str, openParenIdx, "(", ")", allowJsx);
 }
 
 function isNonCallHelperDecl(src, matchIndex, openParen, closeParen) {
@@ -4018,6 +4124,7 @@ function extractJsStringChunks(jsSrc, decodeJsEscapes = false, onCssChunk = null
   const preserveRawTemplates = Boolean(opts?.preserveRawTemplates);
   const allowRawLitWaivers = opts?.allowRawLitWaivers !== undefined ? Boolean(opts.allowRawLitWaivers) : true;
   const allowObjPropTemplates = Boolean(opts?.allowObjPropTemplates);
+  const allowJsx = Boolean(opts?.allowJsx);
   const out = [];
   let i = 0;
   let lastSig = "";
@@ -4121,7 +4228,7 @@ function extractJsStringChunks(jsSrc, decodeJsEscapes = false, onCssChunk = null
         }
       }
       if (c === "$" && s[k + 1] === "{") {
-        const endE = findBalancedDelimEnd(s, k + 1, "{", "}");
+        const endE = findBalancedDelimEnd(s, k + 1, "{", "}", allowJsx);
         if (endE === -1) break;
         if (!decodeJsEscapes && (brDepth > 0 || parDepth > 0 || cssQ !== null)) {
           const interpSeg = s.slice(k, endE + 1);
@@ -4138,7 +4245,7 @@ function extractJsStringChunks(jsSrc, decodeJsEscapes = false, onCssChunk = null
         buf = "";
         const exprBaseDelta = countNlBefore(k + 2);
         const nestedExprCb = onCssChunk ? (rc, cc, ld) => onCssChunk(rc, cc, exprBaseDelta + ld) : null;
-        for (const nc of extractJsStringChunks(s.slice(k + 2, endE), decodeJsEscapes, nestedExprCb, true, { allowRawLitWaivers: false })) {
+        for (const nc of extractJsStringChunks(s.slice(k + 2, endE), decodeJsEscapes, nestedExprCb, true, { allowRawLitWaivers: false, allowJsx })) {
           tplChunks.push({ text: nc.text, lineDelta: exprBaseDelta + nc.lineDelta });
         }
         bufStart = endE + 1;
@@ -4189,11 +4296,19 @@ function extractJsStringChunks(jsSrc, decodeJsEscapes = false, onCssChunk = null
       while (i < s.length && s[i] !== "\\n") i++;
       continue;
     }
-    const reEnd = skipJsRegexLiteral(s, i, lastSig, 0);
+    const reEnd = skipJsRegexLiteral(s, i, lastSig, 0, allowJsx);
     if (reEnd !== -1) {
       lastSig = "/";
       i = reEnd;
       continue;
+    }
+    if (allowJsx) {
+      const jsxEnd = skipJsxElementInExpr(s, i, s.length, lastSig, 0);
+      if (jsxEnd !== -1) {
+        lastSig = ">";
+        i = jsxEnd;
+        continue;
+      }
     }
     if (ch === "'" || ch === '"') {
       const q = ch;
@@ -4231,7 +4346,7 @@ function extractJsStringChunks(jsSrc, decodeJsEscapes = false, onCssChunk = null
     }
     if (ch === BT) {
       if (preserveRawTemplates) {
-        const btEnd = findTemplateLiteralEnd(s, i);
+        const btEnd = findTemplateLiteralEnd(s, i, allowJsx);
         const tplEnd = btEnd === -1 ? s.length : btEnd + 1;
         const rawTplBody = s.slice(i + 1, btEnd === -1 ? s.length : btEnd);
         const preBt = s.slice(Math.max(0, i - 64), i);
@@ -4501,7 +4616,7 @@ function extractAtApplyStatements(cssStr) {
   return out;
 }
 
-function projectExprChunksPreservingLines(rawSpan, exprSlice, transformChunk, fallbackToken = " ", onCssChunk = null, transformRawTpl = null) {
+function projectExprChunksPreservingLines(rawSpan, exprSlice, transformChunk, fallbackToken = " ", onCssChunk = null, transformRawTpl = null, allowJsx = false) {
   const countNl = (str) => {
     let n = 0;
     for (let ni = 0; ni < str.length; ni++) if (str[ni] === "\\n") n++;
@@ -4512,6 +4627,7 @@ function projectExprChunksPreservingLines(rawSpan, exprSlice, transformChunk, fa
     allowRawLitWaivers: false,
     preserveRawTemplates: Boolean(transformRawTpl),
     allowObjPropTemplates: Boolean(transformRawTpl),
+    allowJsx,
   });
   if (chunks.length === 0) return fallbackToken + "\\n".repeat(totalNl);
   const parts = [];
@@ -4543,7 +4659,7 @@ const maskHexSelectorKeys = (str) =>
     }
   );
 
-function extractImportantFromTplCss(innerCss, onNestedCss = null, depth = 0) {
+function extractImportantFromTplCss(innerCss, onNestedCss = null, depth = 0, allowJsx = false) {
   const s = String(innerCss || "");
   const out = [];
   let i = 0;
@@ -4565,7 +4681,7 @@ function extractImportantFromTplCss(innerCss, onNestedCss = null, depth = 0) {
         }
       }
       if (ch === "$" && s[i + 1] === "{") {
-        const endE = findBalancedDelimEnd(s, i + 1, "{", "}");
+        const endE = findBalancedDelimEnd(s, i + 1, "{", "}", allowJsx);
         if (endE !== -1) {
           for (let k = i; k <= endE; k++) {
             if (s[k] === "\\n") { srcNl++; out.push("\\n"); }
@@ -4601,7 +4717,7 @@ function extractImportantFromTplCss(innerCss, onNestedCss = null, depth = 0) {
       continue;
     }
     if (ch === "$" && s[i + 1] === "{") {
-      const endE = findBalancedDelimEnd(s, i + 1, "{", "}");
+      const endE = findBalancedDelimEnd(s, i + 1, "{", "}", allowJsx);
       if (endE === -1) {
         out.push("$" + "{");
         i += 2;
@@ -4614,7 +4730,7 @@ function extractImportantFromTplCss(innerCss, onNestedCss = null, depth = 0) {
       out.push(
         projectExprChunksPreservingLines(
           spanSlice,
-          stripCssCustomPropDefs(s.slice(i + 2, endE), true, true),
+          stripCssCustomPropDefs(s.slice(i + 2, endE), true, true, allowJsx),
           (rawLit) => maskCssQuotedStrings(stripCssCustomPropDefs(stripTokenBlocks(rawLit, true, false), false, false)),
           " var(--_) ",
           nestedCb,
@@ -4624,10 +4740,11 @@ function extractImportantFromTplCss(innerCss, onNestedCss = null, depth = 0) {
             const onTplCmt = onNestedCss && allowW ? (k, s0, e0, t0) => tplCmts.push({ kind: k, start: s0, end: e0, text: t0 }) : null;
             const stripped = stripTokenBlocks(rawTplBody, true, true, onTplCmt);
             if (onNestedCss && allowW && tplCmts.length > 0) onNestedCss(rawTplBody, tplCmts, tplBaseDelta);
-            const nonVar = stripCssCustomPropDefs(stripped, false, true);
+            const nonVar = stripCssCustomPropDefs(stripped, false, true, allowJsx);
             const nextCb = onNestedCss && allowW ? (rc, cc, ld) => onNestedCss(rc, cc, tplBaseDelta + ld) : null;
-            return depth < 6 ? extractImportantFromTplCss(nonVar, nextCb, depth + 1) : maskCssQuotedStrings(nonVar);
-          }
+            return depth < 6 ? extractImportantFromTplCss(nonVar, nextCb, depth + 1, allowJsx) : maskCssQuotedStrings(nonVar);
+          },
+          allowJsx
         )
       );
       i = endE + 1;
@@ -4640,7 +4757,7 @@ function extractImportantFromTplCss(innerCss, onNestedCss = null, depth = 0) {
   return out.join("");
 }
 
-function extractColorsFromTplCss(innerCss, onNestedCss = null, depth = 0) {
+function extractColorsFromTplCss(innerCss, onNestedCss = null, depth = 0, allowJsx = false) {
   const s = String(innerCss || "");
   const out = [];
   let i = 0;
@@ -4665,7 +4782,7 @@ function extractColorsFromTplCss(innerCss, onNestedCss = null, depth = 0) {
         }
       }
       if (ch === "$" && s[i + 1] === "{") {
-        const endE = findBalancedDelimEnd(s, i + 1, "{", "}");
+        const endE = findBalancedDelimEnd(s, i + 1, "{", "}", allowJsx);
         if (endE !== -1) {
           for (let k = i; k <= endE; k++) {
             if (s[k] === "\\n") { srcNl++; brDepth = 0; out.push("\\n"); }
@@ -4715,7 +4832,7 @@ function extractColorsFromTplCss(innerCss, onNestedCss = null, depth = 0) {
       continue;
     }
     if (ch === "$" && s[i + 1] === "{") {
-      const endE = findBalancedDelimEnd(s, i + 1, "{", "}");
+      const endE = findBalancedDelimEnd(s, i + 1, "{", "}", allowJsx);
       if (endE === -1) {
         out.push("$" + "{");
         i += 2;
@@ -4728,7 +4845,7 @@ function extractColorsFromTplCss(innerCss, onNestedCss = null, depth = 0) {
       out.push(
         projectExprChunksPreservingLines(
           spanSlice,
-          maskHexSelectorKeys(stripCssCustomPropDefs(s.slice(i + 2, endE), true, true)),
+          maskHexSelectorKeys(stripCssCustomPropDefs(s.slice(i + 2, endE), true, true, allowJsx)),
           (lit) =>
             maskCssNonColorHashes(
               maskCssQuotedStrings(stripCssCustomPropDefs(stripTokenBlocks(lit, true, false), false, false)),
@@ -4742,12 +4859,13 @@ function extractColorsFromTplCss(innerCss, onNestedCss = null, depth = 0) {
             const onTplCmt = onNestedCss && allowW ? (k, s0, e0, t0) => tplCmts.push({ kind: k, start: s0, end: e0, text: t0 }) : null;
             const stripped = stripTokenBlocks(rawTplBody, true, true, onTplCmt);
             if (onNestedCss && allowW && tplCmts.length > 0) onNestedCss(rawTplBody, tplCmts, tplBaseDelta);
-            const nonVar = stripCssCustomPropDefs(stripped, false, true);
+            const nonVar = stripCssCustomPropDefs(stripped, false, true, allowJsx);
             const nextCb = onNestedCss && allowW ? (rc, cc, ld) => onNestedCss(rc, cc, tplBaseDelta + ld) : null;
             return depth < 6
-              ? maskCssUrls(extractColorsFromTplCss(maskCssNonColorHashes(nonVar, true), nextCb, depth + 1))
+              ? maskCssUrls(extractColorsFromTplCss(maskCssNonColorHashes(nonVar, true), nextCb, depth + 1, allowJsx))
               : maskCssNonColorHashes(maskCssUrls(nonVar), true);
-          }
+          },
+          allowJsx
         )
       );
       i = endE + 1;
@@ -5923,19 +6041,20 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
     }
     return null;
   };
+  const allowJsxInFile = !isMarkupSfc && (!lowerExt || lowerExt === ".tsx" || lowerExt === ".jsx" || lowerExt === ".js");
   const pushStyleTagCss = (cssText, isScssTag, fromTpl, baseLine = 1, collectCssWaivers = false) => {
     if (!cssText) return;
     const cssCmts = [];
     const onCssCmt = collectCssWaivers ? (k, s0, e0, t0) => cssCmts.push({ kind: k, start: s0, end: e0, text: t0 }) : null;
     const strippedBlk = stripTokenBlocks(cssText, isScssTag || fromTpl, fromTpl, onCssCmt);
     if (collectCssWaivers && cssCmts.length > 0) mergeWaivedFromCss(cssText, cssCmts, baseLine);
-    const nonVarBlk = stripCssCustomPropDefs(strippedBlk, false, fromTpl);
+    const nonVarBlk = stripCssCustomPropDefs(strippedBlk, false, fromTpl, fromTpl && allowJsxInFile);
     const maskedBlk = fromTpl
-      ? extractColorsFromTplCss(maskCssNonColorHashes(nonVarBlk, true), null)
+      ? extractColorsFromTplCss(maskCssNonColorHashes(nonVarBlk, true), null, 0, allowJsxInFile)
       : maskCssNonColorHashes(maskCssQuotedStrings(nonVarBlk), false);
     pushStyleChunk(maskedBlk, baseLine);
     const onImpNested = collectCssWaivers ? (rc, cc, ld) => mergeWaivedFromCss(rc, cc, baseLine + ld) : null;
-    pushImpChunk(fromTpl ? extractImportantFromTplCss(nonVarBlk, onImpNested) : maskCssQuotedStrings(nonVarBlk), baseLine);
+    pushImpChunk(fromTpl ? extractImportantFromTplCss(nonVarBlk, onImpNested, 0, allowJsxInFile) : maskCssQuotedStrings(nonVarBlk), baseLine);
   };
   const openStyleRe = isHtmlOnly ? /<style(?=[\\s>/])/gi : /<style(?=[\\s>/])/g;
   let osm;
@@ -5997,9 +6116,9 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
             const exprSlice = raw.slice(openBracePos + 1, closeBracePos);
             const exprBaseLine = lineAtSrc(raw, openBracePos + 1);
             const exprCmts = [];
-            const exprClean = stripComments(exprSlice, false, true, true, false, (k, s0, e0, t0) => exprCmts.push({ kind: k, start: s0, end: e0, text: t0 }), 0);
+            const exprClean = stripComments(exprSlice, false, true, true, allowJsxInFile, (k, s0, e0, t0) => exprCmts.push({ kind: k, start: s0, end: e0, text: t0 }), 0);
             if (exprCmts.length > 0) mergeWaivedFromCss(exprSlice, exprCmts, exprBaseLine);
-            for (const ch of extractJsStringChunks(exprClean, true, null, true, { preserveRawTemplates: true, allowRawLitWaivers: false })) {
+            for (const ch of extractJsStringChunks(exprClean, true, null, true, { preserveRawTemplates: true, allowRawLitWaivers: false, allowJsx: allowJsxInFile })) {
               const chLine = exprBaseLine + ch.lineDelta;
               pushStyleTagCss(ch.text, isScssTag, Boolean(ch.isRawTpl), chLine, Boolean(ch.isRawTpl && ch.allowTplWaiver));
             }
@@ -6054,14 +6173,14 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         if (!brkM) continue;
         pos += brkM[0].length;
       } else if (afterStyleTags[pos] === "(") {
-        const pEnd = findBalancedParenEnd(afterStyleTags, pos);
+        const pEnd = findBalancedParenEnd(afterStyleTags, pos, allowJsxInFile);
         if (pEnd === -1) continue;
         pos = pEnd + 1;
       } else {
         continue;
       }
     }
-    const extractAttrsStyleValueSpans = (src, argsStart, argsEnd) => {
+    const extractAttrsStyleValueSpans = (src, argsStart, argsEnd, allowJsx = false) => {
       const spans = [];
       const trimSpan = (s0, e0) => {
         let l = s0;
@@ -6069,7 +6188,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         while (true) {
           while (l < r && /\\s/.test(src[l])) l++;
           while (r > l && /\\s/.test(src[r - 1])) r--;
-          if (l < r && src[l] === "(" && findBalancedDelimEnd(src, l, "(", ")") === r - 1) {
+          if (l < r && src[l] === "(" && findBalancedDelimEnd(src, l, "(", ")", allowJsx) === r - 1) {
             l++;
             r--;
             continue;
@@ -6082,22 +6201,27 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         const parts = [];
         let curS = s0;
         let p = 0, b = 0, br = 0, q = null, ls = "";
+        const pStack = [];
         for (let k = s0; k < e0; k++) {
           const kc = src[k];
           if (q) {
             if (kc === "\\\\" && k + 1 < e0) { k++; continue; }
             if (q === BT && kc === "$" && k + 1 < e0 && src[k + 1] === "{") {
-              const se = findBalancedDelimEnd(src, k + 1, "{", "}");
+              const se = findBalancedDelimEnd(src, k + 1, "{", "}", allowJsx);
               if (se !== -1 && se < e0) { ls = "}"; k = se; continue; }
             }
             if (kc === q || (q !== BT && kc === "\\n")) { q = null; ls = kc; }
             continue;
           }
-          const reEnd = skipJsRegexLiteral(src, k, ls, s0);
+          const reEnd = skipJsRegexLiteral(src, k, ls, s0, allowJsx);
           if (reEnd !== -1 && reEnd <= e0) { ls = "/"; k = reEnd - 1; continue; }
+          if (allowJsx) {
+            const je = skipJsxElementInExpr(src, k, e0, ls, s0);
+            if (je !== -1) { ls = ">"; k = je - 1; continue; }
+          }
           if (kc === '"' || kc === "'" || kc === BT) q = kc;
-          else if (kc === "(") { p++; ls = kc; }
-          else if (kc === ")") { p = Math.max(0, p - 1); ls = kc; }
+          else if (kc === "(") { pStack.push(isCtrlParenBefore(src.slice(Math.max(s0, k - 32), k))); p++; ls = kc; }
+          else if (kc === ")") { p = Math.max(0, p - 1); ls = pStack.length > 0 && pStack.pop() ? "control)" : kc; }
           else if (kc === "[") { b++; ls = kc; }
           else if (kc === "]") { b = Math.max(0, b - 1); ls = kc; }
           else if (kc === "{") { br++; ls = kc; }
@@ -6115,22 +6239,27 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
       };
       const findArrow = (s0, e0) => {
         let p = 0, b = 0, br = 0, q = null, ls = "";
+        const pStack = [];
         for (let k = s0; k < e0 - 1; k++) {
           const kc = src[k];
           if (q) {
             if (kc === "\\\\" && k + 1 < e0) { k++; continue; }
             if (q === BT && kc === "$" && k + 1 < e0 && src[k + 1] === "{") {
-              const se = findBalancedDelimEnd(src, k + 1, "{", "}");
+              const se = findBalancedDelimEnd(src, k + 1, "{", "}", allowJsx);
               if (se !== -1 && se < e0) { ls = "}"; k = se; continue; }
             }
             if (kc === q || (q !== BT && kc === "\\n")) { q = null; ls = kc; }
             continue;
           }
-          const reEnd = skipJsRegexLiteral(src, k, ls, s0);
+          const reEnd = skipJsRegexLiteral(src, k, ls, s0, allowJsx);
           if (reEnd !== -1 && reEnd <= e0) { ls = "/"; k = reEnd - 1; continue; }
+          if (allowJsx) {
+            const je = skipJsxElementInExpr(src, k, e0, ls, s0);
+            if (je !== -1) { ls = ">"; k = je - 1; continue; }
+          }
           if (kc === '"' || kc === "'" || kc === BT) q = kc;
-          else if (kc === "(") { p++; ls = kc; }
-          else if (kc === ")") { p = Math.max(0, p - 1); ls = kc; }
+          else if (kc === "(") { pStack.push(isCtrlParenBefore(src.slice(Math.max(s0, k - 32), k))); p++; ls = kc; }
+          else if (kc === ")") { p = Math.max(0, p - 1); ls = pStack.length > 0 && pStack.pop() ? "control)" : kc; }
           else if (kc === "[") { b++; ls = kc; }
           else if (kc === "]") { b = Math.max(0, b - 1); ls = kc; }
           else if (kc === "{") { br++; ls = kc; }
@@ -6143,22 +6272,27 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
       const collectBlockReturns = (bs0, be0) => {
         const ret = [];
         let p = 0, b = 0, br = 0, q = null, ls = "";
+        const pStack = [];
         for (let k = bs0; k < be0; k++) {
           const kc = src[k];
           if (q) {
             if (kc === "\\\\" && k + 1 < be0) { k++; continue; }
             if (q === BT && kc === "$" && k + 1 < be0 && src[k + 1] === "{") {
-              const se = findBalancedDelimEnd(src, k + 1, "{", "}");
+              const se = findBalancedDelimEnd(src, k + 1, "{", "}", allowJsx);
               if (se !== -1 && se < be0) { ls = "}"; k = se; continue; }
             }
             if (kc === q || (q !== BT && kc === "\\n")) { q = null; ls = kc; }
             continue;
           }
-          const reEnd = skipJsRegexLiteral(src, k, ls, bs0);
+          const reEnd = skipJsRegexLiteral(src, k, ls, bs0, allowJsx);
           if (reEnd !== -1 && reEnd <= be0) { ls = "/"; k = reEnd - 1; continue; }
+          if (allowJsx) {
+            const je = skipJsxElementInExpr(src, k, be0, ls, bs0);
+            if (je !== -1) { ls = ">"; k = je - 1; continue; }
+          }
           if (kc === '"' || kc === "'" || kc === BT) q = kc;
-          else if (kc === "(") { p++; ls = kc; }
-          else if (kc === ")") { p = Math.max(0, p - 1); ls = kc; }
+          else if (kc === "(") { pStack.push(isCtrlParenBefore(src.slice(Math.max(bs0, k - 32), k))); p++; ls = kc; }
+          else if (kc === ")") { p = Math.max(0, p - 1); ls = pStack.length > 0 && pStack.pop() ? "control)" : kc; }
           else if (kc === "[") { b++; ls = kc; }
           else if (kc === "]") { b = Math.max(0, b - 1); ls = kc; }
           else if (kc === "{") { br++; ls = kc; }
@@ -6171,24 +6305,29 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
           ) {
             let rs = k + 6;
             let rp = 0, rb = 0, rbr = 0, rq = null, rls = "return";
+            const rpStack = [];
             let ek = rs;
             while (ek < be0) {
               const rc = src[ek];
               if (rq) {
                 if (rc === "\\\\" && ek + 1 < be0) { ek += 2; continue; }
                 if (rq === BT && rc === "$" && ek + 1 < be0 && src[ek + 1] === "{") {
-                  const se = findBalancedDelimEnd(src, ek + 1, "{", "}");
+                  const se = findBalancedDelimEnd(src, ek + 1, "{", "}", allowJsx);
                   if (se !== -1 && se < be0) { rls = "}"; ek = se + 1; continue; }
                 }
                 if (rc === rq || (rq !== BT && rc === "\\n")) { rq = null; rls = rc; }
                 ek++;
                 continue;
               }
-              const rre = skipJsRegexLiteral(src, ek, rls, rs);
+              const rre = skipJsRegexLiteral(src, ek, rls, rs, allowJsx);
               if (rre !== -1 && rre <= be0) { rls = "/"; ek = rre; continue; }
+              if (allowJsx) {
+                const rje = skipJsxElementInExpr(src, ek, be0, rls, rs);
+                if (rje !== -1) { rls = ">"; ek = rje; continue; }
+              }
               if (rc === '"' || rc === "'" || rc === BT) rq = rc;
-              else if (rc === "(") { rp++; rls = rc; }
-              else if (rc === ")") { if (rp === 0 && rb === 0 && rbr === 0) break; rp--; rls = rc; }
+              else if (rc === "(") { rpStack.push(isCtrlParenBefore(src.slice(Math.max(rs, ek - 32), ek))); rp++; rls = rc; }
+              else if (rc === ")") { if (rp === 0 && rb === 0 && rbr === 0) break; rp--; rls = rpStack.length > 0 && rpStack.pop() ? "control)" : rc; }
               else if (rc === "[") { rb++; rls = rc; }
               else if (rc === "]") { if (rb === 0 && rp === 0 && rbr === 0) break; rb--; rls = rc; }
               else if (rc === "{") { rbr++; rls = rc; }
@@ -6218,7 +6357,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
           while (true) {
             while (bl < br && /\\s/.test(src[bl])) bl++;
             while (br > bl && /\\s/.test(src[br - 1])) br--;
-            if (bl < br && src[bl] === "(" && findBalancedDelimEnd(src, bl, "(", ")") === br - 1) {
+            if (bl < br && src[bl] === "(" && findBalancedDelimEnd(src, bl, "(", ")", allowJsx) === br - 1) {
               bl++;
               br--;
               bodyWrapped = true;
@@ -6226,14 +6365,14 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
             }
             break;
           }
-          if (!bodyWrapped && bl < br && src[bl] === "{" && findBalancedDelimEnd(src, bl, "{", "}") === br - 1) {
+          if (!bodyWrapped && bl < br && src[bl] === "{" && findBalancedDelimEnd(src, bl, "{", "}", allowJsx) === br - 1) {
             for (const [rs, re] of collectBlockReturns(bl + 1, br - 1)) visit(rs, re);
           } else {
             visit(bl, br);
           }
           return;
         }
-        if (src[l] === "{" && findBalancedDelimEnd(src, l, "{", "}") === r - 1) {
+        if (src[l] === "{" && findBalancedDelimEnd(src, l, "{", "}", allowJsx) === r - 1) {
           for (const [ps, pe] of splitTop(l + 1, r - 1, ",")) {
             const colParts = splitTop(ps, pe, ":");
             if (colParts.length < 2) continue;
@@ -6249,23 +6388,28 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
           return;
         }
         let p = 0, b = 0, br = 0, q = null, ls = "", qPos = -1, cPos = -1, qd = 0;
+        const pStack = [];
         const splits = [];
         for (let k = l; k < r; k++) {
           const kc = src[k];
           if (q) {
             if (kc === "\\\\" && k + 1 < r) { k++; continue; }
             if (q === BT && kc === "$" && k + 1 < r && src[k + 1] === "{") {
-              const se = findBalancedDelimEnd(src, k + 1, "{", "}");
+              const se = findBalancedDelimEnd(src, k + 1, "{", "}", allowJsx);
               if (se !== -1 && se < r) { ls = "}"; k = se; continue; }
             }
             if (kc === q || (q !== BT && kc === "\\n")) { q = null; ls = kc; }
             continue;
           }
-          const reEnd = skipJsRegexLiteral(src, k, ls, l);
+          const reEnd = skipJsRegexLiteral(src, k, ls, l, allowJsx);
           if (reEnd !== -1 && reEnd <= r) { ls = "/"; k = reEnd - 1; continue; }
+          if (allowJsx) {
+            const je = skipJsxElementInExpr(src, k, r, ls, l);
+            if (je !== -1) { ls = ">"; k = je - 1; continue; }
+          }
           if (kc === '"' || kc === "'" || kc === BT) q = kc;
-          else if (kc === "(") { p++; ls = kc; }
-          else if (kc === ")") { p = Math.max(0, p - 1); ls = kc; }
+          else if (kc === "(") { pStack.push(isCtrlParenBefore(src.slice(Math.max(l, k - 32), k))); p++; ls = kc; }
+          else if (kc === ")") { p = Math.max(0, p - 1); ls = pStack.length > 0 && pStack.pop() ? "control)" : kc; }
           else if (kc === "[") { b++; ls = kc; }
           else if (kc === "]") { b = Math.max(0, b - 1); ls = kc; }
           else if (kc === "{") { br++; ls = kc; }
@@ -6315,13 +6459,13 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         pos = saved;
         break;
       }
-      const cpEnd = findBalancedParenEnd(afterStyleTags, pos);
+      const cpEnd = findBalancedParenEnd(afterStyleTags, pos, allowJsxInFile);
       if (cpEnd === -1) {
         pos = saved;
         break;
       }
       if (isAttrsChain) {
-        for (const [vs, ve] of extractAttrsStyleValueSpans(afterStyleTags, pos + 1, cpEnd)) {
+        for (const [vs, ve] of extractAttrsStyleValueSpans(afterStyleTags, pos + 1, cpEnd, allowJsxInFile)) {
           chainCallSpans.push([vs, ve]);
         }
       }
@@ -6336,14 +6480,14 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
       if (argEnd <= argStart) return;
       const callInner = afterStyleTags.slice(argStart, argEnd);
       const callBaseLine = lineAtSrc(afterStyleTags, argStart);
-      const cleanedCall = stripComments(callInner, false, true, true, false);
-      const cleanedCallNoId = maskHexSelectorKeys(stripCssCustomPropDefs(cleanedCall, true, true));
+      const cleanedCall = stripComments(callInner, false, true, true, allowJsxInFile);
+      const cleanedCallNoId = maskHexSelectorKeys(stripCssCustomPropDefs(cleanedCall, true, true, allowJsxInFile));
       for (const ch of extractJsStringChunks(
         cleanedCallNoId,
         true,
         null,
         true,
-        { preserveRawTemplates: true, allowRawLitWaivers: false, allowObjPropTemplates: true }
+        { preserveRawTemplates: true, allowRawLitWaivers: false, allowObjPropTemplates: true, allowJsx: allowJsxInFile }
       )) {
         const chLine = callBaseLine + ch.lineDelta;
         if (ch.isRawTpl) {
@@ -6353,10 +6497,10 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
             : null;
           const strippedTpl2 = stripTokenBlocks(ch.text, true, true, onTplCmt2);
           if (ch.allowTplWaiver && tplCmts2.length > 0) mergeWaivedFromCss(ch.text, tplCmts2, chLine);
-          const nonVarTpl2 = stripCssCustomPropDefs(strippedTpl2, false, true);
-          pushStyleChunk(maskCssUrls(extractColorsFromTplCss(maskCssNonColorHashes(nonVarTpl2, true), null)), chLine);
+          const nonVarTpl2 = stripCssCustomPropDefs(strippedTpl2, false, true, allowJsxInFile);
+          pushStyleChunk(maskCssUrls(extractColorsFromTplCss(maskCssNonColorHashes(nonVarTpl2, true), null, 0, allowJsxInFile)), chLine);
           const onImpNested2 = ch.allowTplWaiver ? (rc, cc, ld) => mergeWaivedFromCss(rc, cc, chLine + ld) : null;
-          pushImpChunk(extractImportantFromTplCss(nonVarTpl2, onImpNested2), chLine);
+          pushImpChunk(extractImportantFromTplCss(nonVarTpl2, onImpNested2, 0, allowJsxInFile), chLine);
         } else {
           const extractedCh = stripCssCustomPropDefs(stripTokenBlocks(ch.text, true, false), false, false);
           if (extractedCh) {
@@ -6367,7 +6511,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
       }
     };
     if (afterStyleTags[afterGen] === BT) {
-      const btEnd = findTemplateLiteralEnd(afterStyleTags, afterGen);
+      const btEnd = findTemplateLiteralEnd(afterStyleTags, afterGen, allowJsxInFile);
       if (btEnd === -1) continue;
       for (const [cs, ce] of chainCallSpans) scanStyleCallArg(cs, ce);
       const innerCss = afterStyleTags.slice(afterGen + 1, btEnd);
@@ -6375,13 +6519,13 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
       const strippedTpl = stripTokenBlocks(innerCss, true, true, (k, s0, e0, t0) => tplCmts.push({ kind: k, start: s0, end: e0, text: t0 }));
       const tplBaseLine = lineAtSrc(afterStyleTags, afterGen + 1);
       if (tplCmts.length > 0) mergeWaivedFromCss(innerCss, tplCmts, tplBaseLine);
-      const nonVarTpl = stripCssCustomPropDefs(strippedTpl, false, true);
+      const nonVarTpl = stripCssCustomPropDefs(strippedTpl, false, true, allowJsxInFile);
       pushStyleChunk(
-        extractColorsFromTplCss(maskCssNonColorHashes(nonVarTpl, true), null),
+        extractColorsFromTplCss(maskCssNonColorHashes(nonVarTpl, true), null, 0, allowJsxInFile),
         tplBaseLine
       );
       pushImpChunk(
-        extractImportantFromTplCss(nonVarTpl, (rc, cc, ld) => mergeWaivedFromCss(rc, cc, tplBaseLine + ld)),
+        extractImportantFromTplCss(nonVarTpl, (rc, cc, ld) => mergeWaivedFromCss(rc, cc, tplBaseLine + ld), 0, allowJsxInFile),
         tplBaseLine
       );
       maskRange(chars, m.index, btEnd + 1);
@@ -6389,7 +6533,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
       continue;
     }
     if (afterStyleTags[afterGen] === "(") {
-      const callEnd = findBalancedParenEnd(afterStyleTags, afterGen);
+      const callEnd = findBalancedParenEnd(afterStyleTags, afterGen, allowJsxInFile);
       if (callEnd === -1) continue;
       if (isBareHelper && isNonCallHelperDecl(afterStyleTags, m.index, afterGen, callEnd)) continue;
       for (const [cs, ce] of chainCallSpans) scanStyleCallArg(cs, ce);
@@ -6404,31 +6548,31 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
     if (inJsStr(m.index) || !inRealOpenTagAttrPos(m.index) || inPreSvg(m.index)) continue;
     const attrName = m[1];
     const firstBrace = afterStyled.indexOf("{", m.index);
-    const endBrace = findBalancedBraceEnd(afterStyled, firstBrace);
+    const endBrace = findBalancedBraceEnd(afterStyled, firstBrace, allowJsxInFile);
     if (firstBrace !== -1 && endBrace !== -1) {
       const innerRaw = afterStyled.slice(firstBrace + 1, endBrace);
       const attrBaseLine = lineAtSrc(afterStyled, firstBrace + 1);
       const attrJsCmts = [];
-      const cleanedAttrJs = stripComments(innerRaw, false, true, true, false, (kd, s0, e0, t0) => attrJsCmts.push({ kind: kd, start: s0, end: e0, text: t0 }), 0);
+      const cleanedAttrJs = stripComments(innerRaw, false, true, true, allowJsxInFile, (kd, s0, e0, t0) => attrJsCmts.push({ kind: kd, start: s0, end: e0, text: t0 }), 0);
       if (attrJsCmts.length > 0) mergeWaivedFromCss(innerRaw, attrJsCmts, attrBaseLine);
       const strippedStyle =
         isSvelte && attrName === "style"
           ? stripSvelteCssPropDecls(cleanedAttrJs)
           : lowerExt === ".astro" && attrName === "style"
-          ? stripCssCustomPropDefs(stripSvelteCssPropDecls(cleanedAttrJs), true)
-          : stripCssCustomPropDefs(cleanedAttrJs, true);
+          ? stripCssCustomPropDefs(stripSvelteCssPropDecls(cleanedAttrJs), true, true, allowJsxInFile)
+          : stripCssCustomPropDefs(cleanedAttrJs, true, true, allowJsxInFile);
       const onAttrCssChunk = (rawCss, cssCmts, ld) => mergeWaivedFromCss(rawCss, cssCmts, attrBaseLine + ld);
-      for (const ch of extractJsStringChunks(maskHexSelectorKeys(strippedStyle), true, onAttrCssChunk, true, { preserveRawTemplates: true, allowRawLitWaivers: false, allowObjPropTemplates: true })) {
+      for (const ch of extractJsStringChunks(maskHexSelectorKeys(strippedStyle), true, onAttrCssChunk, true, { preserveRawTemplates: true, allowRawLitWaivers: false, allowObjPropTemplates: true, allowJsx: allowJsxInFile })) {
         const chLine = attrBaseLine + ch.lineDelta;
         if (ch.isRawTpl) {
           const tplCmtsAttr = [];
           const onTplCmtAttr = ch.allowTplWaiver ? (k, s0, e0, t0) => tplCmtsAttr.push({ kind: k, start: s0, end: e0, text: t0 }) : null;
           const strippedTplAttr = stripTokenBlocks(ch.text, true, true, onTplCmtAttr);
           if (ch.allowTplWaiver && tplCmtsAttr.length > 0) mergeWaivedFromCss(ch.text, tplCmtsAttr, chLine);
-          const nonVarTplAttr = stripCssCustomPropDefs(strippedTplAttr, false, true);
-          pushStyleChunk(maskCssUrls(extractColorsFromTplCss(maskCssNonColorHashes(nonVarTplAttr, true), null)), chLine);
+          const nonVarTplAttr = stripCssCustomPropDefs(strippedTplAttr, false, true, allowJsxInFile);
+          pushStyleChunk(maskCssUrls(extractColorsFromTplCss(maskCssNonColorHashes(nonVarTplAttr, true), null, 0, allowJsxInFile)), chLine);
           const onImpNestedAttr = ch.allowTplWaiver ? (rc, cc, ld) => mergeWaivedFromCss(rc, cc, chLine + ld) : null;
-          pushImpChunk(extractImportantFromTplCss(nonVarTplAttr, onImpNestedAttr), chLine);
+          pushImpChunk(extractImportantFromTplCss(nonVarTplAttr, onImpNestedAttr, 0, allowJsxInFile), chLine);
         } else {
           const styleClean = stripCssCustomPropDefs(stripTokenBlocks(ch.text, false), false, false);
           pushStyleChunk(maskCssNonColorHashes(maskCssUrls(maskCssQuotedStrings(styleClean)), false), chLine);
@@ -12615,6 +12759,37 @@ export const Logo = () => (
         writeFileSync(tf, src);
         const res = runGate(checker, tf, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_IMPORTANT: "0" });
         assert.equal(res.status, 0, `R85 #3 (${label}): expected pass, got ${res.stdout}`);
+      }
+
+      // Round 86 A3 HIGH-2 & MEDIUM-3: JSX apostrophes inside sx/style/css props, styled/css/keyframes/.attrs(), and template ${...}
+      for (const [label, fn, src] of [
+        ["sx prop jsx apos", "r86-sx.tsx", 'export const C = () => <div sx={{ badge: <span>Don\'t</span>, color: "#ff00aa !important" }} />;'],
+        ["style prop jsx apos", "r86-style.tsx", 'export const C = () => <div style={{ badge: <span>Don\'t</span>, color: "#ff00aa !important" }} />;'],
+        ["css prop jsx apos", "r86-css.tsx", 'export const C = () => <div css={{ badge: <span>Don\'t</span>, color: "#ff00aa !important" }} />;'],
+        ["styled call jsx apos", "r86-styled-call.tsx", 'export const C = styled.div(() => ({ badge: <span>Don\'t</span>, color: "#ff00aa !important" }));'],
+        ["css call jsx apos", "r86-css-call.tsx", 'export const C = css(() => ({ badge: <span>Don\'t</span>, color: "#ff00aa !important" }));'],
+        ["keyframes call jsx apos", "r86-kf-call.tsx", 'export const C = keyframes(() => ({ from: { badge: <span>Don\'t</span>, color: "#ff00aa !important" } }));'],
+        ["attrs jsx apos", "r86-attrs.tsx", 'export const C = styled.div.attrs(() => ({ badge: <span>Don\'t</span>, style: { color: "#ff00aa !important" } }))`display: block;`;'],
+        ["styled tpl interp jsx apos", "r86-tpl-jsx.tsx", 'export const C = styled.div`${() => <span>Don\'t</span>} color: #ff00aa !important;`;'],
+        ["css tpl var+interp jsx apos", "r86-tpl-var.tsx", 'export const C = css`--tok: ${() => <span>Don\'t</span>}; color: #ff00aa !important;`;'],
+        ["nested tpl interp jsx apos", "r86-nested-tpl.tsx", 'export const C = styled.div`${(p) => p.ok ? `/* x */ color: ${<span>Don\'t</span>} #ff00aa !important;` : ""}`;'],
+      ]) {
+        const tf = join(r72Dir, fn);
+        writeFileSync(tf, src);
+        const colorRes = runGate(checker, tf, { DSAF_MAX_HARDCODED_COLORS: "0" });
+        assert.equal(colorRes.status, 1, `R86 (${label}): expected hardcoded color failure, got ${colorRes.stdout}`);
+        const impRes = runGate(checker, tf, { DSAF_MAX_IMPORTANT: "0" });
+        assert.equal(impRes.status, 1, `R86 (${label}): expected !important failure, got ${impRes.stdout}`);
+      }
+
+      for (const [label, fn, src] of [
+        ["styled tpl --tok after jsx apos", "r86-neg-tok.tsx", 'export const C = styled.div`${() => <span>Don\'t</span>} --tok: #123456 !important;`;'],
+        ["attrs non-style after jsx apos", "r86-neg-attrs.tsx", 'export const C = styled.div.attrs(() => ({ badge: <span>Don\'t</span>, title: "#445566 !important" }))`display: block;`;'],
+      ]) {
+        const tf = join(r72Dir, fn);
+        writeFileSync(tf, src);
+        const res = runGate(checker, tf, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_IMPORTANT: "0" });
+        assert.equal(res.status, 0, `R86 neg (${label}): expected pass, got ${res.stdout}`);
       }
     }
 

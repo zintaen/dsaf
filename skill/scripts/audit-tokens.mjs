@@ -28,6 +28,7 @@ import {
   computeMarkupJsOuterStringSpans,
   extractImportantStyleSurfacePreservingLines,
   extractRealStyleBlocks,
+  extractStyledAttrsStyleValueSpans,
   findBalancedDelimEndSimple,
   findHardcodedColorFunctions,
   findSvelteStyleDirectives,
@@ -35,6 +36,7 @@ import {
   formatGithubAnnotations,
   formatSarif,
   isDirectCliEntry,
+  isNonCallHelperDecl,
   isNonJsxPath,
   isRealOpenTagAttrPos,
   isTokenizedColorFn,
@@ -3326,21 +3328,45 @@ function extractAtThemeVars(cssText) {
 }
 
 function extractStyleQueryVarsAndMaskPreludes(maskedCss, usedVars) {
-  const s = String(maskedCss || "");
+  const s = maskCssUrlsPreservingLines(String(maskedCss || ""));
   const chars = s.split("");
-  for (const m of s.matchAll(/@(container|supports)\b/gi)) {
+  for (const m of s.matchAll(/(?<![a-zA-Z0-9_$-])@(?:import|charset|namespace)\b/gi)) {
+    let j = m.index + m[0].length;
+    let pD = 0;
+    let q = null;
+    while (j < s.length) {
+      const c = s[j];
+      if (q) {
+        if (c === "\\" && j + 1 < s.length) { j += 2; continue; }
+        if (c === q || c === "\n") q = null;
+        j++;
+        continue;
+      }
+      if (c === '"' || c === "'") q = c;
+      else if (c === "(") pD++;
+      else if (c === ")") pD = Math.max(0, pD - 1);
+      else if (pD === 0 && (c === ";" || c === "{")) {
+        if (c === ";") j++;
+        break;
+      }
+      j++;
+    }
+    maskRangePreservingLines(chars, m.index, j);
+  }
+  const sAfterAt = chars.join("");
+  for (const m of sAfterAt.matchAll(/@(container|supports)\b/gi)) {
     const kind = m[1].toLowerCase();
     let j = m.index + m[0].length;
     let pD = 0;
-    while (j < s.length) {
-      const c = s[j];
+    while (j < sAfterAt.length) {
+      const c = sAfterAt[j];
       if (c === "(") pD++;
       else if (c === ")") pD = Math.max(0, pD - 1);
       else if ((c === "{" || c === ";") && pD === 0) break;
       j++;
     }
     if (kind === "container") {
-      const prelude = s.slice(m.index, j);
+      const prelude = sAfterAt.slice(m.index, j);
       for (const sm of prelude.matchAll(/\bstyle\s*\(/gi)) {
         let p = sm.index + sm[0].length;
         let sd = 1;
@@ -5217,7 +5243,7 @@ export function scanTarget(targetPath, options = {}) {
       for (const blk of extractRealStyleBlocks(linePreservingSurface, styleMarkupCtx, markupOpts)) {
         const inner = cleanStyleBlockTextPreservingLines(blk.text, blk.isJsxStyle);
         const isDng = Boolean(blk.isDangerousHtml);
-        embeddedStyleRanges.push({ start: blk.bodyStart, end: blk.bodyEnd, isDangerousHtml: isDng });
+        embeddedStyleRanges.push({ start: blk.bodyStart, end: blk.bodyEnd, isDangerousHtml: isDng, isJsxStyle: Boolean(blk.isJsxStyle) });
         for (const tv of extractAtThemeVars(inner)) themeVars.add(tv);
         const strippedInner = isDng
           ? transformStyleJsxCssSpansPreservingJs(blk.text, stripTokenBlocksPreservingLines)
@@ -5386,14 +5412,176 @@ export function scanTarget(targetPath, options = {}) {
     const twPrimColorRe =
       /(?<=^|[\s"'`:!])(?:bg|text|border|ring)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-(?:50|[1-9]00|950)!?(?![a-zA-Z0-9_-])/g;
 
-    const twInputSurface = isStyle
+    const rawCssAttrAndCallRanges = [];
+    if (!isStyle) {
+      const nvCtxForRanges = scanMarkupContexts(linePreservingNonVar, markupOpts);
+      for (const am of linePreservingNonVar.matchAll(/(?<![a-zA-Z0-9_:-])css\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+        if (!isRealOpenTagAttrPos(nvCtxForRanges, am.index)) continue;
+        const val = am[1] !== undefined ? am[1] : am[2];
+        const qChar = am[1] !== undefined ? '"' : "'";
+        const valStart = am.index + am[0].indexOf(qChar) + 1;
+        if (val.length > 0) {
+          rawCssAttrAndCallRanges.push({ start: valStart, end: valStart + val.length, isTemplate: false, isJsString: false });
+        }
+      }
+      for (const sm of linePreservingNonVar.matchAll(/(?<![a-zA-Z0-9_-])(style|sx|css)\s*=\s*\{/gi)) {
+        const attrName = sm[1];
+        if (/^(?:sx|css)$/i.test(attrName) && attrName !== attrName.toLowerCase()) continue;
+        if (!isRealOpenTagAttrPos(nvCtxForRanges, sm.index)) continue;
+        const openB = linePreservingNonVar.indexOf("{", sm.index);
+        const closeB = findBalIdx(linePreservingNonVar, openB, "{", "}", linePreservingNonVar.length, allowJsxFile);
+        if (closeB === -1) continue;
+        for (const sp of collectTopLevelJsCssStringSpans(linePreservingNonVar, openB + 1, closeB, allowJsxFile)) {
+          if (sp.end <= sp.start) continue;
+          if (cssInJsRanges.some((tr) => sp.start >= tr.start && sp.end <= tr.end)) continue;
+          rawCssAttrAndCallRanges.push({ start: sp.start, end: sp.end, isTemplate: Boolean(sp.isTemplate), isJsString: !sp.isTemplate });
+        }
+      }
+      for (const vm of linePreservingNonVar.matchAll(/(?:^|\s)(?::|v-bind:)style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+        const attrOff = vm.index + vm[0].search(/[:v]/i);
+        if (!isRealOpenTagAttrPos(nvCtxForRanges, attrOff)) continue;
+        const vVal = vm[1] !== undefined ? vm[1] : vm[2];
+        if (!vVal) continue;
+        const qChar = vm[1] !== undefined ? '"' : "'";
+        const vStart = vm.index + vm[0].indexOf(qChar) + 1;
+        for (const sp of collectTopLevelJsCssStringSpans(linePreservingNonVar, vStart, vStart + vVal.length, allowJsxFile)) {
+          if (sp.end <= sp.start) continue;
+          if (cssInJsRanges.some((tr) => sp.start >= tr.start && sp.end <= tr.end)) continue;
+          const afterTok = linePreservingNonVar.slice(sp.fullEnd, Math.min(linePreservingNonVar.length, sp.fullEnd + 8));
+          if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(linePreservingNonVar, sp.fullStart)) continue;
+          rawCssAttrAndCallRanges.push({ start: sp.start, end: sp.end, isTemplate: Boolean(sp.isTemplate), isJsString: !sp.isTemplate });
+        }
+      }
+      const seenCallSpanStarts = new Set();
+      const pushCallSpanIfStyle = (argStart, argEnd) => {
+        for (const sp of collectTopLevelJsCssStringSpans(linePreservingNonVar, argStart, argEnd, allowJsxFile)) {
+          if (sp.end <= sp.start || seenCallSpanStarts.has(sp.start)) continue;
+          if (cssInJsRanges.some((tr) => sp.start >= tr.start && sp.end <= tr.end)) continue;
+          const afterTok = linePreservingNonVar.slice(sp.fullEnd, Math.min(linePreservingNonVar.length, sp.fullEnd + 8));
+          if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(linePreservingNonVar, sp.fullStart)) continue;
+          seenCallSpanStarts.add(sp.start);
+          rawCssAttrAndCallRanges.push({ start: sp.start, end: sp.end, isTemplate: Boolean(sp.isTemplate), isJsString: !sp.isTemplate });
+        }
+      };
+      const isInNvNonCode = (idx) =>
+        nvCtxForRanges.proseSpans.some(([a, b]) => idx >= a && idx < b) ||
+        nvCtxForRanges.jsStringSpans.some(([a, b]) => idx >= a && idx < b) ||
+        nvCtxForRanges.openTags.some((t) => idx > t.start && idx < t.end && t.attrValueSpans.some(([a, b]) => idx >= a && idx < b));
+      const skipNvTsGen = (startCur) => {
+        let cur = startCur;
+        while (cur < linePreservingNonVar.length && /\s/.test(linePreservingNonVar[cur])) cur++;
+        if (linePreservingNonVar[cur] !== "<") return { cur, ok: true };
+        let ang = 1;
+        let brace = 0;
+        let q = null;
+        cur++;
+        const limit = Math.min(linePreservingNonVar.length, cur + 800);
+        while (cur < limit && ang > 0) {
+          const c = linePreservingNonVar[cur];
+          if (q) {
+            if (c === "\\" && cur + 1 < limit) { cur += 2; continue; }
+            if (c === q || (q !== "`" && c === "\n")) q = null;
+          } else if (c === '"' || c === "'" || c === "`") q = c;
+          else if (c === "{") brace++;
+          else if (c === "}") brace = Math.max(0, brace - 1);
+          else if (c === "<" && brace === 0) ang++;
+          else if (c === ">" && linePreservingNonVar[cur - 1] !== "=" && brace === 0) ang--;
+          cur++;
+        }
+        if (ang !== 0) return { cur: startCur, ok: false };
+        while (cur < linePreservingNonVar.length && /\s/.test(linePreservingNonVar[cur])) cur++;
+        return { cur, ok: true };
+      };
+      for (const m of linePreservingNonVar.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled\b|\bcss\b|\bcreateGlobalStyle\b|\bkeyframes\b)\s*/g)) {
+        if (isInNvNonCode(m.index)) continue;
+        const isBareHelper = !/^styled(?:\s|$)/.test(m[0]);
+        if (isBareHelper && /\bfunction\s*\*?\s*$/.test(linePreservingNonVar.slice(Math.max(0, m.index - 24), m.index))) continue;
+        let cur = m.index + m[0].length;
+        if (!isBareHelper) {
+          const gPre = skipNvTsGen(cur);
+          if (!gPre.ok) continue;
+          cur = gPre.cur;
+          if (linePreservingNonVar[cur] === ".") {
+            const memM = /^\.\s*[a-zA-Z0-9_$]+\b\s*/.exec(linePreservingNonVar.slice(cur, cur + 128));
+            if (!memM) continue;
+            cur += memM[0].length;
+          } else if (linePreservingNonVar[cur] === "[") {
+            const brkM = /^\[\s*(?:"[^"\n]*"|'[^'\n]*')\s*\]\s*/.exec(linePreservingNonVar.slice(cur, cur + 128));
+            if (!brkM) continue;
+            cur += brkM[0].length;
+          } else if (linePreservingNonVar[cur] === "(") {
+            const endArg = findBalIdx(linePreservingNonVar, cur, "(", ")", linePreservingNonVar.length, allowJsxFile);
+            if (endArg === -1) continue;
+            cur = endArg + 1;
+            while (cur < linePreservingNonVar.length && /\s/.test(linePreservingNonVar[cur])) cur++;
+          } else {
+            continue;
+          }
+        }
+        const localChainSpans = [];
+        while (cur < linePreservingNonVar.length) {
+          const gInter = skipNvTsGen(cur);
+          if (!gInter.ok) { cur = -1; break; }
+          cur = gInter.cur;
+          const chainM = /^\s*\.(?:attrs|withConfig)\b\s*/.exec(linePreservingNonVar.slice(cur, cur + 64));
+          if (!chainM) break;
+          const isAttrsChain = /^\s*\.attrs\b/.test(chainM[0]);
+          cur += chainM[0].length;
+          const gC = skipNvTsGen(cur);
+          if (!gC.ok) { cur = -1; break; }
+          cur = gC.cur;
+          if (linePreservingNonVar[cur] === "(") {
+            const endP = findBalIdx(linePreservingNonVar, cur, "(", ")", linePreservingNonVar.length, allowJsxFile);
+            if (endP === -1) { cur = -1; break; }
+            if (isAttrsChain) {
+              for (const [vs, ve] of extractStyledAttrsStyleValueSpans(linePreservingNonVar, cur + 1, endP, allowJsxFile)) {
+                localChainSpans.push([vs, ve]);
+              }
+            }
+            cur = endP + 1;
+            while (cur < linePreservingNonVar.length && /\s/.test(linePreservingNonVar[cur])) cur++;
+          }
+        }
+        if (cur === -1) continue;
+        const gRes = skipNvTsGen(cur);
+        if (!gRes.ok) continue;
+        cur = gRes.cur;
+        if (linePreservingNonVar[cur] === "`") {
+          for (const [cs, ce] of localChainSpans) pushCallSpanIfStyle(cs, ce);
+          continue;
+        }
+        if (linePreservingNonVar[cur] !== "(") continue;
+        const endCall = findBalIdx(linePreservingNonVar, cur, "(", ")", linePreservingNonVar.length, allowJsxFile);
+        if (endCall === -1) continue;
+        if (isBareHelper && isNonCallHelperDecl(linePreservingNonVar, m.index, cur, endCall)) continue;
+        for (const [cs, ce] of localChainSpans) pushCallSpanIfStyle(cs, ce);
+        pushCallSpanIfStyle(cur + 1, endCall);
+      }
+    }
+    const styleTagRangesForTw = isStyle
+      ? []
+      : [
+          ...embeddedStyleRanges.map((r) => [r.start, r.end, Boolean(r.isDangerousHtml)]),
+          ...cssInJsRanges.map((r) => [r.start, r.end, false, true, true]),
+          ...rawCssAttrAndCallRanges.map((r) => [r.start, r.end, false, Boolean(r.isJsString || r.isTemplate), Boolean(r.isTemplate)]),
+        ];
+    let twInputSurface = isStyle
       ? linePreservingNonVar
       : stripSwatchTablesPreservingLines(preSvgStyleSurface).masked;
+    if (!isStyle && styleTagRangesForTw.length > 0) {
+      const twInChars = twInputSurface.split("");
+      for (const [s0, e0] of styleTagRangesForTw) {
+        for (let k = s0; k < e0 && k < twInChars.length && k < linePreservingNonVar.length; k++) {
+          twInChars[k] = linePreservingNonVar[k];
+        }
+      }
+      twInputSurface = twInChars.join("");
+    }
     const twScanSurface = buildTailwindScanSurfacePreservingLines(
       twInputSurface,
       isStyle,
       markupOpts,
-      embeddedStyleRanges.map((r) => [r.start, r.end, Boolean(r.isDangerousHtml)])
+      styleTagRangesForTw
     );
     const nonTwChars = linePreservingNonVar.split("");
     for (const m of twScanSurface.matchAll(twArbColorRe)) {
@@ -5401,12 +5589,13 @@ export function scanTarget(targetPath, options = {}) {
       maskRangePreservingLines(nonTwChars, m.index, m.index + m[0].length);
     }
     const linePreservingNonTw = nonTwChars.join("");
+    const rawCssTemplateRanges = rawCssAttrAndCallRanges.filter((r) => r.isTemplate);
     const preColorSurface = maskNonColorHashContextsPreservingLines(
       linePreservingNonTw,
       isStyle,
-      [...embeddedStyleRanges, ...cssInJsRanges],
+      [...embeddedStyleRanges, ...cssInJsRanges, ...rawCssAttrAndCallRanges],
       embeddedStyleRanges,
-      cssInJsRanges,
+      [...cssInJsRanges, ...rawCssTemplateRanges],
       markupOpts
     );
     const colorScanSurface = isStyle
@@ -9914,6 +10103,81 @@ function runSelfTest() {
       const r85VueScan = scanTarget(r85VueFile);
       assert.equal(r85VueScan.ciFindings.active.length, 0);
       assert.equal(r85VueScan.ciFindings.waived.length, 1);
+
+      // Round 86 A2 MEDIUM-1/2/3 + A4 MEDIUM-1 regression checks
+      const r86Dir = mkdtempSync(join(tmpdir(), "dsaf-r86-"));
+      try {
+        const r86Css = join(r86Dir, "r86.css");
+        writeFileSync(
+          r86Css,
+          [
+            '@import url(https://cdn.example.com/a.css?x=--fake-prop&w=13px) supports(--fake-prop: 1);',
+            '@import "theme.css" supports(--also-fake: 1);',
+            ":root {",
+            "  --fake-prop: var(--fg);",
+            "  --real-q: 1;",
+            "}",
+            "@container style(--real-q: 1) { .card { color: var(--fake-prop); } }",
+            "",
+          ].join("\n"),
+          "utf8"
+        );
+        const r86CssScan = scanTarget(r86Css);
+        assert.equal(r86CssScan.drift.offGridSpacingHits, 0, "A2 MEDIUM-1: @import url(...w=13px) prelude must be masked");
+        assert.equal(r86CssScan.drift.semanticOrphanCount, 0, "sanity check before unreferenced orphan");
+
+        const r86OrphanCss = join(r86Dir, "r86-orphan.css");
+        writeFileSync(
+          r86OrphanCss,
+          [
+            '@import url(https://cdn.example.com/a.css?x=--fake-prop) supports(--fake-prop: 1);',
+            '@import "theme.css" supports(--also-fake: 1);',
+            ":root {",
+            "  --fake-prop: 1rem;",
+            "  --also-fake: 1rem;",
+            "}",
+            "",
+          ].join("\n"),
+          "utf8"
+        );
+        const r86OrphanScan = scanTarget(r86OrphanCss);
+        assert.equal(
+          r86OrphanScan.drift.semanticOrphanCount,
+          2,
+          "A2 MEDIUM-1: @import supports(--var) and url(--var) must not count as style query usage"
+        );
+
+        const r86Tsx = join(r86Dir, "r86-cssinjs.tsx");
+        writeFileSync(
+          r86Tsx,
+          [
+            'import styled, { css, createGlobalStyle, keyframes } from "styled-components";',
+            'export const S1 = styled.div`@apply bg-[#ff00aa]; #facade { color: var(--fg); }`;',
+            'export const S2 = styled("div")(`--tok: #123456 !important; @apply bg-[#aa00bb];`);',
+            'export const S3 = css(`--tok: #123456 !important; @apply bg-[#bb00cc]; #facade { color: var(--fg); }`);',
+            'export const S4 = css("--tok: #123456 !important; @apply bg-[#cc00dd]; #facade { color: var(--fg); }");',
+            'export const S5 = createGlobalStyle(`--tok: #123456 !important; #facade { color: var(--fg); }`);',
+            'export const S6 = keyframes(`from { --tok: #123456 !important; color: var(--fg); }`);',
+            'export function Card() {',
+            '  return (<>',
+            '    <div css="#facade { color: var(--fg); }" />',
+            '    <div css={`--tok: #123456 !important; @apply bg-[#dd00ee]; #facade { color: var(--fg); }`} />',
+            '  </>);',
+            '}',
+            "",
+          ].join("\n"),
+          "utf8"
+        );
+        const r86TsxScan = scanTarget(r86Tsx);
+        const r86Colors = r86TsxScan.ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color");
+        const r86Tw = r86TsxScan.ciFindings.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary");
+        const r86Imp = r86TsxScan.ciFindings.active.filter((f) => f.ruleId === "dsaf/important-override");
+        assert.equal(r86Colors.length, 0, `A2 MEDIUM-2/3 + A4: unexpected hardcoded colors: ${JSON.stringify(r86Colors)}`);
+        assert.equal(r86Imp.length, 0, `A4 MEDIUM-1: unexpected !important: ${JSON.stringify(r86Imp)}`);
+        assert.equal(r86Tw.length, 5, `A2 MEDIUM-2: expected 5 @apply arbitrary findings, got ${JSON.stringify(r86Tw)}`);
+      } finally {
+        rmSync(r86Dir, { recursive: true, force: true });
+      }
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");
