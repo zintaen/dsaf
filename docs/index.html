@@ -12,10 +12,10 @@
       }
     } catch (e) {}
   </script>
-  <title>DSAF v0.9.3 — Catch UI, Accessibility, and Token Bugs Before They Ship</title>
+  <title>DSAF v0.9.4 — Catch UI, Accessibility, and Token Bugs Before They Ship</title>
   <meta name="description" content="One command to audit contrast, keyboard focus, mobile layouts, and design tokens — locally, in your AI coding agent, or in GitHub CI." />
   <meta property="og:type" content="website" />
-  <meta property="og:title" content="DSAF v0.9.3 — UI, Accessibility &amp; Design Token Audit CLI" />
+  <meta property="og:title" content="DSAF v0.9.4 — UI, Accessibility &amp; Design Token Audit CLI" />
   <meta property="og:description" content="Run npx @zintaen/dsaf check to inspect accessibility, dark mode, layout bugs, and design system drift in seconds." />
   <meta property="og:image" content="https://zintaen.github.io/dsaf/assets/og-card.png" />
   <meta name="twitter:card" content="summary_large_image" />
@@ -28,14 +28,14 @@
 
   <header class="site-header">
     <div class="container nav-bar">
-      <a class="brand-link" href="#top" aria-label="DSAF v0.9.3 — Home">
+      <a class="brand-link" href="#top" aria-label="DSAF v0.9.4 — Home">
         <span class="logo-badge" aria-hidden="true">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <rect x="3" y="3" width="18" height="18" rx="4"></rect>
             <path d="M8 8h5a4 4 0 0 1 0 8H8z"></path>
           </svg>
         </span>
-        <span class="brand-title">DSAF v0.9.3</span>
+        <span class="brand-title">DSAF v0.9.4</span>
       </a>
 
       <nav class="nav-links" aria-label="Primary navigation">
@@ -256,7 +256,12 @@ npx @zintaen/dsaf update .</code></pre>
             </thead>
             <tbody role="rowgroup">
               <tr role="row">
-                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--gold">v0.9.3</span></th>
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--gold">v0.9.4</span></th>
+                <td role="cell" data-label="Highlights">39-round blind-audit hardening sweep (Rounds 57–95): hardened W3C DTCG <code>$extends</code>/mode resolution, dark-mode CSS override precedence, <code>&lt;style jsx&gt;</code> &amp; CSS-in-JS focus composition, balanced nested-bracket Tailwind rules, Base UI <code>data-[focus-visible]</code> parity, dynamic color expressions, and guardrail/pipeline accuracy.</td>
+                <td role="cell" data-label="Status"><span class="pass-chip">Hardened + Verified</span></td>
+              </tr>
+              <tr role="row">
+                <th role="rowheader" scope="row" data-label="Version"><span class="badge badge--mono">v0.9.3</span></th>
                 <td role="cell" data-label="Highlights">Added universal auto-distribution &amp; freshness checks (<code>dsaf update</code>, cached npm update notices, <code>zintaen/dsaf@v0</code> floating channel, <code>dsaf setup --with-ci --with-auto-update</code>, <code>doctor</code> Check #7, <code>@latest</code> MCP default), removed built-in auto-evolve scaffolding (8-tool MCP), and completed a full-codebase scanner, runtime, Preview Shell, and CLI hardening sweep.</td>
                 <td role="cell" data-label="Status"><span class="pass-chip">Zero-Dep + Auto-Update</span></td>
               </tr>
@@ -285,7 +290,7 @@ npx @zintaen/dsaf update .</code></pre>
 
   <footer class="site-footer">
     <div class="container footer-row">
-      <div><strong>DSAF v0.9.3</strong> — MIT Licensed Design System &amp; UX Audit Toolkit</div>
+      <div><strong>DSAF v0.9.4</strong> — MIT Licensed Design System &amp; UX Audit Toolkit</div>
       <div class="footer-links">
         <a href="https://github.com/zintaen/dsaf">GitHub</a>
         <a href="https://www.npmjs.com/package/@zintaen/dsaf">npm</a>

@@ -1,4 +1,4 @@
-# Sample Mode C Conformance & Drift Report (`v0.9.3`)
+# Sample Mode C Conformance & Drift Report (`v0.9.4`)
 
 Reproducible walkthrough against the synthetic fixture `fixtures/synthetic/mode-c-app` demonstrating **Step 0 Fast Recon**, deterministic token drift scanning, **2-vertex / 3-vertex triangulation status reporting**, weighted scorecard calculation (`dsaf-scores/2`), and executable `+SG` CI guardrails.
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v0.9.3 — Non-Blocking Update Check & Passive CLI Freshness Cache.
+ * DSAF v0.9.4 — Non-Blocking Update Check & Passive CLI Freshness Cache.
  * Checks npm registry `latest` tag once per 24h in `~/.dsaf/update-check.json`,
  * fails open offline/on timeout, and emits at most one concise stderr notice
  * when a newer version is published (never polluting stdout/JSON/SARIF/MCP).
@@ -14,7 +14,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-export const UPDATE_CHECK_VERSION = "0.9.3";
+export const UPDATE_CHECK_VERSION = "0.9.4";
 export const DEFAULT_REGISTRY_URL = "https://registry.npmjs.org/%40zintaen%2Fdsaf/latest";
 export const DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -365,7 +365,7 @@ async function runSelfTest() {
       stderr: { write: (s) => { stderrBuf += s; } },
     });
     assert.equal(notified?.outdated, true);
-    assert.match(stderrBuf, /Update available: v0\.9\.3 -> v0\.9\.9/);
+    assert.match(stderrBuf, new RegExp(`Update available: v${UPDATE_CHECK_VERSION.replace(/\./g, "\\.")} -> v0\\.9\\.9`));
 
     // Fail-open offline/network error never throws
     const missPath = join(scratch, "missing.json");

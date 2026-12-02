@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v0.9.3 — CI & AI-Agent Design Guardrail Generator (+SG).
+ * DSAF v0.9.4 — CI & AI-Agent Design Guardrail Generator (+SG).
  * Emits zero-dependency discipline checker script, GitHub Actions workflow template,
  * and concise AI agent coding rules for downstream repos.
  */
@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { assertWritableOutputDir, assertWritableOutputFile, isDirectCliEntry } from "./ci-report.mjs";
 
-export const GENERATOR_VERSION = "0.9.3";
+export const GENERATOR_VERSION = "0.9.4";
 
 function buildDisciplineChecker(stack) {
   const checkTailwind = stack === "tailwind" || stack === "react";

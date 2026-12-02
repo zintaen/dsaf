@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v0.9.3 — Zero-Dependency Stdio MCP Server & Client Config Installer (`dsaf mcp`).
+ * DSAF v0.9.4 — Zero-Dependency Stdio MCP Server & Client Config Installer (`dsaf mcp`).
  * Exposes 8 audit & dry-run preview tools (read-only for project files unless `dsaf_audit` receives optional `outDir`;
  * `dsaf_doctor` may update `~/.dsaf/update-check.json` unless `offline: true` or `DSAF_NO_UPDATE_CHECK=1`) over JSON-RPC 2.0 stdio (Content-Length & NDJSON),
  * plus `dsaf mcp install` to wire Claude, Cursor, Codex, or Antigravity MCP JSON.
@@ -24,7 +24,7 @@ import { resolveScopedDir, runAuditPipeline } from "./audit-pipeline.mjs";
 import { planFloorFixes } from "./fix-floor.mjs";
 import { generatePersonas } from "./generate-personas.mjs";
 
-export const MCP_SERVER_VERSION = "0.9.3";
+export const MCP_SERVER_VERSION = "0.9.4";
 export const MCP_PROTOCOL_VERSION = "2024-11-05";
 
 export const TOOL_DEFINITIONS = [

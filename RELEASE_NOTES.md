@@ -4,6 +4,13 @@ Concise version highlights for **DSAF (`@zintaen/dsaf`)**. Follows [Semantic Ver
 
 ---
 
+## v0.9.4 (2026-12-03) — Deep Blind-Audit Hardening Sweep (Rounds 57–95)
+
+- **39-Round Blind-Audit Hardening Across Core Scanners, Token Diffing & Guardrails:**
+  - **Token & Figma Triangulation (`audit-tokens.mjs`, `audit-figma-diff.mjs`):** Hardened W3C DTCG `$extends`/`$root` resolution and split structured-group merging, CSS-only comment scanning, dark-mode CSS alias/composite resolution of mode-aware tokens (`light.*`/`dark.*`, `light-dark()`, `$extensions.mode`), explicit CSS `.dark` override precedence in `compareVertices`, pure unitless decimal `valuesMatch` equality, `<style jsx>` CSS `var(--*)` reference & dynamic functional-color parity, and balanced nested-bracket Tailwind arbitrary color matching (`theme(colors.blue[500])`).
+  - **Edit-Time Hooks, Guardrails & Floor Remediator (`dsaf-hook.mjs`, `generate-guardrails.mjs`, `fix-floor.mjs`, `recon.mjs`):** Hardened CSS-in-JS template `${...}` focus-replacement composition (`styled`/`css` templates, calls, and string interpolations), balanced nested-bracket Tailwind arbitrary Floor & Reflex parsing, `splitTailwindVariants` `:not(:focus)` and combined `has-[...]` + self-focus accuracy, Base UI `data-[focus-visible]` / `[data-focus-visible]` parity, dynamic tokenized functional color expressions (with numeric/literal guards and Svelte brace parity), embedded JSX inside `styled`/`css`/`.attrs()`, broken `.css` symlink / `.css`-directory resilience in ancestor DS CSS discovery, and deterministic `fix-floor.mjs` & `recon.mjs` edge cases.
+  - **Runtime, Pipeline, Reporting & CLI Infrastructure (`audit-runtime.mjs`, `audit-pipeline.mjs`, `ci-report.mjs`, `mcp-server.mjs`, `doctor.mjs`, `setup.mjs`, `update.mjs`):** Verified stability across runtime PNG/APCA/CDP/RTL/Storybook probes, scoped pipeline orchestration, SARIF 2.1.0 & waiver engines, HTML report generation, MCP framing, and clean/dirty-`HOME` `dsaf update` self-tests (Areas 1, 4, and 5 frozen cleanly after consecutive `0/0/0` blind-audit passes).
+
 ## v0.9.3 (2026-11-29) — Full-Codebase Reliability Audit Sweep & Universal Auto-Distribution
 
 - **Universal Auto-Distribution & Update Notifications (`dsaf update` / `update-check.mjs`):**

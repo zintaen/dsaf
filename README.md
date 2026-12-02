@@ -1,4 +1,4 @@
-# DSAF — UI, Accessibility & Design Token Audit Toolkit (`v0.9.3`)
+# DSAF — UI, Accessibility & Design Token Audit Toolkit (`v0.9.4`)
 
 [![Website](https://img.shields.io/badge/site-zintaen.github.io%2Fdsaf-14243D)](https://zintaen.github.io/dsaf/)
 [![CI](https://github.com/zintaen/dsaf/actions/workflows/ci.yml/badge.svg)](https://github.com/zintaen/dsaf/actions/workflows/ci.yml)
@@ -74,7 +74,7 @@ Any external project (including independent OSS/company repos) stays current aut
 
 - **Non-blocking CLI update check:** Interactive CLI commands run a 24h-cached npm check (`~/.dsaf/update-check.json`, offline fail-open, silenced with `DSAF_NO_UPDATE_CHECK=1`, omitted in `CI`/`--json`/`--sarif`/`mcp`/`hook`) and `dsaf doctor` Check #7 flags older CLIs.
 - **One-command repo updater (`dsaf update`):** Refreshes installed skills, `.dsaf/personas.json`, `.dsaf-guardrails/`, semver workflow pins, and MCP configs — while preserving `.dsaf/personas.custom.json` and floating `@v0` pins (`dsaf update --check --fail-if-outdated` in CI).
-- **Scheduled Weekly PR Sync:** Pass `--with-ci --with-auto-update` to `dsaf setup` to generate `.github/workflows/dsaf-gate.yml` and `.github/workflows/dsaf-auto-update.yml` (runs `npx -y @zintaen/dsaf@latest update . --all-agents` weekly and opens/updates a PR via `gh`), or let Dependabot/Renovate track `zintaen/dsaf@v0.9.3` & `action.yml`'s `::notice::` / sticky PR reminder.
+- **Scheduled Weekly PR Sync:** Pass `--with-ci --with-auto-update` to `dsaf setup` to generate `.github/workflows/dsaf-gate.yml` and `.github/workflows/dsaf-auto-update.yml` (runs `npx -y @zintaen/dsaf@latest update . --all-agents` weekly and opens/updates a PR via `gh`), or let Dependabot/Renovate track `zintaen/dsaf@v0.9.4` & `action.yml`'s `::notice::` / sticky PR reminder.
 
 ---
 

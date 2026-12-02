@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v0.9.3 — No-Silent-Regression Gate (`audit-diff`).
+ * DSAF v0.9.4 — No-Silent-Regression Gate (`audit-diff`).
  * Compares two `dsaf-scores/2` JSON files across system, usability, or visual audits.
  * Exits 1 on any unapproved per-criterion score regression unless --allow-regressions is set.
  */
@@ -15,7 +15,7 @@ import { parseArgs } from "node:util";
 import { assertWritableOutputFile, escMdCell, exitAfterStdoutFlush, formatMdCodeSpan, isDirectCliEntry } from "./ci-report.mjs";
 import { compute } from "./compute-scorecard.mjs";
 
-export const DIFF_VERSION = "0.9.3";
+export const DIFF_VERSION = "0.9.4";
 
 function isPlainObject(v) {
   return Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -336,14 +336,14 @@ function runSelfTest() {
       {
         schema: "dsaf-scores/2",
         type: "system",
-        engine_version: "0.9.3",
+        engine_version: "0.9.4",
         phases: { before: { total: 80, grade: "L4" } },
         criteria: { before: { DS01: { score: 2, volatility: "FIXED" } } },
       },
       {
         schema: "dsaf-scores/2",
         type: "system",
-        engine_version: "0.9.3",
+        engine_version: "0.9.4",
         phases: { before: { total: 70, grade: "L3" } },
         criteria: { before: { DS01: { score: 1, volatility: "DYNAMIC" } } },
       },
@@ -369,7 +369,7 @@ function runSelfTest() {
       JSON.stringify({
         schema: "dsaf-scores/2",
         type: "system",
-        engine_version: "0.9.3",
+        engine_version: "0.9.4",
         phases: { before: { total: 80, grade: "L3" } },
         criteria: { before: { DS01: { score: 2, volatility: "FIXED" } } },
       })

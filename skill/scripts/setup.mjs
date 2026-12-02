@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v0.9.3 — One-Command Onboarding Setup (`dsaf setup`).
+ * DSAF v0.9.4 — One-Command Onboarding Setup (`dsaf setup`).
  * Installs the Tier 1 agent skill, wires MCP JSON config for AI coding clients,
  * and optionally adds edit-time hooks, CI guardrails, `.github/workflows/dsaf-gate.yml`,
  * and `.github/workflows/dsaf-auto-update.yml`. Zero external dependencies.
@@ -20,7 +20,7 @@ import { installSkills } from "./install-skill.mjs";
 import { installMcpConfig } from "./mcp-server.mjs";
 import { analyzeDirectory } from "./recon.mjs";
 
-export const SETUP_VERSION = "0.9.3";
+export const SETUP_VERSION = "0.9.4";
 
 const VALID_AGENTS = new Set(["claude", "cursor", "codex", "antigravity", "agents", "all"]);
 
