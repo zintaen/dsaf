@@ -1130,7 +1130,7 @@ function hasUntokenizedColorFnExpr(norm) {
     const closeIdx = findColorFnParenEnd(norm, openIdx);
     if (closeIdx === -1) { cur = openIdx + 1; fnRe.lastIndex = cur; continue; }
     const i = closeIdx + 1;
-    cur = i;
+    cur = openIdx + 1;
     fnRe.lastIndex = cur;
     const full = norm.slice(m.index, i);
     const innerFn = norm.slice(openIdx + 1, closeIdx).trim();
@@ -1140,11 +1140,16 @@ function hasUntokenizedColorFnExpr(norm) {
       fnName === "color" &&
       !/^(?:srgb|srgb-linear|display-p3(?:-linear)?|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?|--[a-z0-9_-]+)\\s+(?=[\\d.+-]|none\\b|(?:calc|min|max|clamp|var)\\()/i.test(
         innerFn
+      ) &&
+      !/^from\\s+\\S[\\s\\S]*\\s+(?:srgb|srgb-linear|display-p3(?:-linear)?|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?|--[a-z0-9_-]+)(?:\\s+|$)/i.test(
+        innerFn
       )
     ) {
       continue;
     }
     if (fnName === "color-mix" && (!/^in\\s+[a-z0-9-]+\\b/i.test(innerFn) || !innerFn.includes(","))) continue;
+    cur = i;
+    fnRe.lastIndex = cur;
     if (!isTokenizedColorFnExpr(full)) return true;
   }
   return false;
@@ -8000,6 +8005,22 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
         const gStart = rs + tm.index;
         maskRange(out, gStart, gStart + tm[0].length);
       }
+      const strippedSeg = stripTwContentVal(seg);
+      for (let k = 0; k < strippedSeg.length; k++) {
+        if (strippedSeg[k] !== seg[k]) {
+          if (out[rs + k] !== "\\n") out[rs + k] = " ";
+          if (isJs) {
+            let b = k - 1;
+            while (b >= 0 && rawSeg[b] === "\\\\") {
+              if (out[rs + b] !== "\\n") out[rs + b] = " ";
+              b--;
+            }
+          }
+        }
+      }
+      for (const vm of strippedSeg.matchAll(/(?<=^|[\\s"'\`:!])[a-z0-9_-]*\\[[^\\]\\s]*#[^\\]\\s]*\\]:/gi)) {
+        maskRange(out, rs + vm.index, rs + vm.index + vm[0].length);
+      }
     }
     return out.join("");
   };
@@ -8382,14 +8403,18 @@ function countStyleColorsUnwaived(chunks, waivedByRule) {
         fnHeadRe.lastIndex = cur;
         continue;
       }
-      cur = closeIdx + 1;
+      const endPos = closeIdx + 1;
+      cur = openIdx + 1;
       fnHeadRe.lastIndex = cur;
-      const full = fnText.slice(fm.index, cur);
+      const full = fnText.slice(fm.index, endPos);
       const innerFn = fnText.slice(openIdx + 1, closeIdx).trim();
       if (!innerFn || /^["']/.test(innerFn)) continue;
       if (
         fnName === "color" &&
         !/^(?:srgb|srgb-linear|display-p3(?:-linear)?|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?|--[a-z0-9_-]+)\\s+(?=[\\d.+-]|none\\b|(?:calc|min|max|clamp|var)\\()/i.test(
+          innerFn
+        ) &&
+        !/^from\\s+\\S[\\s\\S]*\\s+(?:srgb|srgb-linear|display-p3(?:-linear)?|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?|--[a-z0-9_-]+)(?:\\s+|$)/i.test(
           innerFn
         )
       ) {
@@ -8412,8 +8437,10 @@ function countStyleColorsUnwaived(chunks, waivedByRule) {
       ) {
         continue;
       }
+      cur = endPos;
+      fnHeadRe.lastIndex = cur;
       if (isTokenizedColorFnExpr(full)) continue;
-      if (hexSpans.some(([hs, he]) => hs >= fm.index && he <= cur)) continue;
+      if (hexSpans.some(([hs, he]) => hs >= fm.index && he <= endPos)) continue;
       const ln = (ch.baseLine || 1) + lineAtOff(fnText, fm.index) - 1;
       if (!waivedSet || !waivedSet.has(ln)) count++;
     }
@@ -12854,6 +12881,42 @@ export const Logo = () => (
         const res = runGate(checker, tf, { DSAF_MAX_HARDCODED_COLORS: "0" });
         assert.equal(res.status, 0, `R87 (${label}): expected pass, got ${res.stdout}`);
       }
+
+      // Round 89 A3-L1 (SVG Tailwind non-color masking) & A4-M1 parity (color(from ...) + nested color calls)
+      const r89SvgSafe = join(r72Dir, "r89-svg-safe.tsx");
+      writeFileSync(
+        r89SvgSafe,
+        'export const I = () => <svg className="before:content-[\'#ff00aa\'] data-[color=\'#ff00aa\']:bg-surface [&>#ff00aa]:fill-current"><path /></svg>;\n'
+      );
+      for (const [label, ch] of [
+        ["tailwind", checker],
+        ["react", reactChecker],
+      ]) {
+        const res = runGate(ch, r89SvgSafe, { DSAF_MAX_SVG_COLORS: "0", DSAF_MAX_TW_ARBITRARY: "0" });
+        assert.equal(res.status, 0, `R89 A3-L1 (${label}): expected svgColors=0 pass, got ${res.stdout}`);
+        assert.match(res.stdout, /svgColors=0\b/);
+      }
+
+      const r89SvgReal = join(r72Dir, "r89-svg-real.tsx");
+      writeFileSync(r89SvgReal, 'export const J = () => <svg className="before:content-[\'#ff00aa\']"><path fill="#00ff00" /></svg>;\n');
+      const r89SvgRealRes = runGate(checker, r89SvgReal, { DSAF_MAX_SVG_COLORS: "0", DSAF_MAX_TW_ARBITRARY: "0" });
+      assert.equal(r89SvgRealRes.status, 1);
+      assert.match(r89SvgRealRes.stdout, /svgColors=1\b/);
+
+      for (const [label, fn, src] of [
+        ["rel color hardcoded", "r89-rel-bad.css", ".btn { background: color(from rgb(255, 0, 128) srgb r g b / 0.5); }\n"],
+        ["mix rel color hardcoded", "r89-rel-mix.css", ".mix { background: color-mix(in oklch, var(--a), color(from rgb(255, 0, 128) srgb r g b)); }\n"],
+        ["nested quoted color helper", "r89-nested-bad.tsx", 'export const s = css`background: color("brand", rgb(255, 0, 128));`;\n'],
+        ["nested unquoted color call", "r89-nested-bad.css", ".nested { background: color(user, rgb(255, 0, 128)); }\n"],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, src);
+        const res = runGate(checker, fp, { DSAF_MAX_HARDCODED_COLORS: "0" });
+        assert.equal(res.status, 1, `R89 A4-M1 parity (${label}): expected hardcoded color failure, got ${res.stdout}`);
+      }
+      const r89RelOk = join(r72Dir, "r89-rel-ok.css");
+      writeFileSync(r89RelOk, ".ok { background: color(from var(--brand) srgb r g b / 0.5); }\n");
+      assert.equal(runGate(checker, r89RelOk, { DSAF_MAX_HARDCODED_COLORS: "0" }).status, 0);
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

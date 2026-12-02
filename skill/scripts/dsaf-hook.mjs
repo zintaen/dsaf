@@ -6547,7 +6547,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     }
     return out;
   };
-  const stripFocusPseudosOutsideBrackets = (sel) => {
+  const stripFocusFromCompound = (compSel) => {
     const isPureFocusStr = (part) => {
       const stripped = stripPureFocusWrappers(String(part || "").trim());
       return stripped.replace(/(?<!\\):focus(?:-visible|-within)?(?![a-zA-Z0-9_-])/gi, "").trim() === "";
@@ -6637,7 +6637,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
       }
       return cur;
     };
-    const withoutWrappers = stripPureFocusWrappers(sel);
+    const withoutWrappers = stripPureFocusWrappers(compSel);
     const masked = maskSelectorBrackets(withoutWrappers);
     const re = /(?<!\\):focus(?:-visible|-within)?(?![a-zA-Z0-9_-])/gi;
     let out = "";
@@ -6650,6 +6650,25 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     out += withoutWrappers.slice(last);
     return out.trim();
   };
+  const joinSelectorChain = (segs, combs) => {
+    if (segs.length === 0) return "";
+    let res = segs[0];
+    for (let i = 0; i < combs.length && i + 1 < segs.length; i++) {
+      const c = combs[i];
+      res += (c === " " ? " " : ` ${c} `) + segs[i + 1];
+    }
+    return res;
+  };
+  const stripFocusPseudosOutsideBrackets = (sel) => {
+    const raw = String(sel || "").trim();
+    if (!raw) return "";
+    const { segs, combs } = splitSelectorChain(raw);
+    if (segs.length === 0) return "";
+    return joinSelectorChain(
+      segs.map((seg) => stripFocusFromCompound(seg) || "*"),
+      combs
+    );
+  };
   const parseFocusMeta = (branchSel) => {
     const rawStr = String(branchSel || "");
     const notClauses = extractNonFocusNotClauses(rawStr);
@@ -6660,7 +6679,14 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     const hasFw = /(?<!\\):focus-within(?![a-z-])/i.test(outerNoNot);
     const hasHover = /(?<!\\):hover(?![a-zA-Z0-9_-])/i.test(outerNoNot);
     const hasActive = /(?<!\\):active(?![a-zA-Z0-9_-])/i.test(outerNoNot);
-    const base = stripFocusPseudosOutsideBrackets(noNot);
+    const { segs: rawSegs, combs: rawCombs } = splitSelectorChain(rawStr);
+    const base =
+      rawSegs.length === 0
+        ? ""
+        : joinSelectorChain(
+            rawSegs.map((seg) => stripFocusFromCompound(collapseFocusFv(stripNotPseudo(seg))) || "*"),
+            rawCombs
+          );
     const spec = computeSelectorSpecificity(branchSel);
     return { noNot, hasFv, hasFocus, hasFw, hasHover, hasActive, base, spec, notClauses };
   };
@@ -16993,6 +17019,66 @@ function runSelfTest() {
       assert.equal(r87HtmlRes.counts.floor, 1, `R87 A4-L3 HTML STYLE attr floor: ${JSON.stringify(r87HtmlRes.active)}`);
       assert.ok(r87HtmlRes.active.some((f) => f.ruleId === "dsaf/hardcoded-color"));
       assert.ok(r87HtmlRes.active.some((f) => f.ruleId === "dsaf/important-override"));
+    }
+
+    // Round 89 regressions: combinator/descendant implicit-* :focus-visible selectors + color(from ...) end-to-end
+    {
+      for (const [label, cssSrc] of [
+        ["descendant", ".btn:focus { outline: none; }\n.btn :focus-visible { outline: 2px solid var(--c); }\n"],
+        ["child", ".btn:focus { outline: none; }\n.btn > :focus-visible { outline: 2px solid var(--c); }\n"],
+        ["adj-sibling", ".btn:focus { outline: none; }\n.btn + :focus-visible { outline: 2px solid var(--c); }\n"],
+        ["gen-sibling", ".btn:focus { outline: none; }\n.btn ~ :focus-visible { outline: 2px solid var(--c); }\n"],
+        ["descendant-is", ".btn:focus { outline: none; }\n.btn :is(:focus-visible) { outline: 2px solid var(--c); }\n"],
+        ["descendant-not", ".btn:focus { outline: none; }\n.btn :not(.x):focus-visible { outline: 2px solid var(--c); }\n"],
+        ["css-nesting", ".btn {\n  &:focus { outline: none; }\n  & :focus-visible { outline: 2px solid var(--c); }\n}\n"],
+      ]) {
+        const res = scanUiContent(cssSrc, `r89-${label}.css`, { tier: "floor" });
+        assert.equal(res.counts.floor, 1, `R89 A3-H1 (${label}): descendant :focus-visible must NOT cover parent :focus`);
+      }
+
+      const r89FpSupp = [
+        ".btn:focus { outline: none; }",
+        ".btn:focus-visible { outline: 2px solid var(--c); }",
+        ".btn :focus-visible { outline: none !important; }",
+        "",
+      ].join("\n");
+      const r89FpSuppRes = scanUiContent(r89FpSupp, "r89-fp-supp.css", { tier: "floor" });
+      assert.equal(r89FpSuppRes.counts.floor, 1, "R89 A3-H1: only naked descendant rule (line 3) may fail, not parent :focus");
+      assert.equal(r89FpSuppRes.active[0].line, 3);
+
+      const r89FpSuppSafe = [
+        ".btn:focus { outline: none; }",
+        ".btn:focus-visible { outline: 2px solid var(--c); }",
+        ".btn :focus-visible { outline: none !important; box-shadow: 0 0 0 2px var(--c); }",
+        "",
+      ].join("\n");
+      assert.equal(
+        scanUiContent(r89FpSuppSafe, "r89-fp-supp-safe.css", { tier: "floor" }).counts.floor,
+        0,
+        "R89 A3-H1: descendant :focus-visible reset must NOT suppress parent :focus-visible"
+      );
+
+      const r89DescPair = [
+        ".btn :focus { outline: none; }",
+        ".btn :focus-visible { outline: 2px solid var(--c); }",
+        "",
+      ].join("\n");
+      assert.equal(
+        scanUiContent(r89DescPair, "r89-desc-pair.css", { tier: "floor" }).counts.floor,
+        0,
+        "R89 A3-H1: matching descendant :focus / :focus-visible pair must remain valid"
+      );
+
+      const r89HookColor = scanUiContent(
+        ".btn { background: color(from rgb(255, 0, 128) srgb r g b / 0.5); color: color(from var(--brand) srgb r g b / 0.5); }\n",
+        "r89-color-from.css",
+        { tier: "all" }
+      );
+      assert.equal(
+        r89HookColor.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length,
+        1,
+        `R89 A4-M1 hook color(from): ${JSON.stringify(r89HookColor.active)}`
+      );
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

@@ -5916,7 +5916,7 @@ export function scanTarget(targetPath, options = {}) {
       }
     };
     const scanHtmlStyleAttr = (attrVal, attrStart) => {
-      for (const d of splitCssStyleDecls(attrVal)) {
+      for (const d of splitCssStyleDecls(stripRawCssCommentsPreservingLines(attrVal))) {
         if (!SPACING_RADIUS_CSS_PROP_RE.test(d.prop)) continue;
         const resolvedVal = extractHtmlStyleValForSpacing(d.val);
         for (const pxm of stripCssVarNames(resolvedVal).matchAll(PX_VALUE_RE)) {
@@ -10596,6 +10596,45 @@ function runSelfTest() {
         assert.equal(r88FnRes.ciFindings.active.length, 0, `R88 F4: expected 0 findings, got ${JSON.stringify(r88FnRes.ciFindings.active)}`);
       } finally {
         rmSync(r88Dir, { recursive: true, force: true });
+      }
+    }
+
+    // Round 89 regressions: CSS /* ... */ comments in HTML style="..." spacing + color(from ...) end-to-end
+    {
+      const r89Dir = mkdtempSync(join(scratch, "r89-"));
+      try {
+        for (const [name, body] of [
+          ["card.html", '<div style="padding: 8px /* 13px */;">hi</div>\n<div style="padding: 8px /* ; margin: 13px; */">hi</div>\n'],
+          ["Card.vue", '<template><div style="padding: 8px /* 13px */;">hi</div><div style="padding: 8px /* ; margin: 13px; */">hi</div></template>\n'],
+        ]) {
+          const p = join(r89Dir, name);
+          writeFileSync(p, body, "utf8");
+          const res = scanTarget(p);
+          assert.equal(
+            res.ciFindings.active.filter((f) => f.ruleId === "dsaf/off-grid-spacing").length,
+            0,
+            `R89 A2-L1 (${name}): expected 0 off-grid findings, got ${JSON.stringify(res.ciFindings.active)}`
+          );
+        }
+
+        const r89RealSp = join(r89Dir, "real-spacing.html");
+        writeFileSync(r89RealSp, '<div style="padding: 13px /* ok */;">hi</div>\n', "utf8");
+        assert.equal(scanTarget(r89RealSp).ciFindings.active.filter((f) => f.ruleId === "dsaf/off-grid-spacing").length, 1);
+
+        const r89RelCss = join(r89Dir, "rel-color.css");
+        writeFileSync(
+          r89RelCss,
+          ".btn { background: color(from rgb(255, 0, 128) srgb r g b / 0.5); color: color(from var(--brand) srgb r g b / 0.5); }\n",
+          "utf8"
+        );
+        const r89RelRes = scanTarget(r89RelCss);
+        assert.equal(
+          r89RelRes.ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length,
+          1,
+          `R89 A4-M1 end-to-end: expected 1 hardcoded-color finding, got ${JSON.stringify(r89RelRes.ciFindings.active)}`
+        );
+      } finally {
+        rmSync(r89Dir, { recursive: true, force: true });
       }
     }
 

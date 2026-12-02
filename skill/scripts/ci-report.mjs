@@ -4173,11 +4173,13 @@ export function findHardcodedColorFunctions(src) {
     }
     const full = s.slice(m.index, i);
     const inner = s.slice(openIdx + 1, i - 1).trim();
-    cursor = i;
+    cursor = openIdx + 1;
     headRe.lastIndex = cursor;
     if (!inner || /^["']/.test(inner)) continue;
     if (fnName === "color") {
-      if (!/^(?:srgb|srgb-linear|display-p3(?:-linear)?|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?|--[a-z0-9_-]+)\s+(?=[\d.+-]|none\b|(?:calc|min|max|clamp|var)\()/i.test(inner)) {
+      const isStdColorSpace = /^(?:srgb|srgb-linear|display-p3(?:-linear)?|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?|--[a-z0-9_-]+)\s+(?=[\d.+-]|none\b|(?:calc|min|max|clamp|var)\()/i;
+      const isRelColorSpace = /^from\s+\S[\s\S]*\s+(?:srgb|srgb-linear|display-p3(?:-linear)?|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?|--[a-z0-9_-]+)(?:\s+|$)/i;
+      if (!isStdColorSpace.test(inner) && !isRelColorSpace.test(inner)) {
         continue;
       }
     } else if (fnName === "color-mix") {
@@ -4195,6 +4197,8 @@ export function findHardcodedColorFunctions(src) {
     } else if (!/(?:\d|from\s+|none\b|calc\(|var\()/i.test(inner)) {
       continue;
     }
+    cursor = i;
+    headRe.lastIndex = cursor;
     out.push({ index: m.index, text: full });
   }
   return out;
@@ -13065,6 +13069,28 @@ function runSelfTest() {
         parseInlineIgnores('<Custom Style="/* dsaf-ignore dsaf/important-override -- fake */ color: red !important" />\n', { filePath: "C.tsx" }).length,
         0
       );
+    }
+
+    // Round 89 regressions: relative color(from ...) and nested color functions inside rejected outer calls
+    {
+      const r89Rel = findHardcodedColorFunctions(".btn { background: color(from rgb(255, 0, 128) srgb r g b / 0.5); }");
+      assert.equal(r89Rel.length, 1);
+      assert.equal(isTokenizedColorFn(r89Rel[0].text), false);
+
+      const r89RelTok = findHardcodedColorFunctions(".btn { background: color(from var(--brand) srgb r g b / 0.5); }");
+      assert.equal(r89RelTok.length, 1);
+      assert.equal(isTokenizedColorFn(r89RelTok[0].text), true);
+
+      assert.equal(isTokenizedColorFn("color-mix(in oklch, var(--a), color(from rgb(255, 0, 128) srgb r g b))"), false);
+      assert.equal(isTokenizedColorFn("color-mix(in oklch, var(--a), color(from var(--b) srgb r g b))"), true);
+      assert.equal(isTokenizedColorFn("light-dark(var(--a), color(from rgb(255, 0, 128) srgb r g b))"), false);
+      assert.equal(isTokenizedColorFn("light-dark(var(--a), color(from var(--b) srgb r g b))"), true);
+
+      const r89Nested = findHardcodedColorFunctions('background: color("brand", rgb(255, 0, 128))');
+      assert.equal(r89Nested.length, 1);
+      assert.equal(r89Nested[0].text, "rgb(255, 0, 128)");
+
+      assert.equal(findHardcodedColorFunctions("color(from user)").length, 0);
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");
