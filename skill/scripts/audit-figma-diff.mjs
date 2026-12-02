@@ -4092,9 +4092,8 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
     : null;
   const definedPrefix =
     explicitPrefix ||
-    detectDominantPrefix(defined, figma.variables) ||
+    detectDominantPrefix(defined, noModeFigma) ||
     detectDominantPrefix(noModeDefined, noModeFigma) ||
-    detectDominantPrefix(noModeDefined, figma.variables) ||
     mixedDefinedPrefix;
   const strippedDefinedForPrefix = new Map();
   for (const [dKey, dVal] of defined.entries()) {
@@ -4111,7 +4110,7 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
   const noModeStrippedDefined = stripLeadingModeMap(strippedDefinedForPrefix);
   const figmaPrefix =
     explicitPrefix ||
-    detectDominantPrefix(figma.variables, strippedDefinedForPrefix) ||
+    detectDominantPrefix(figma.variables, noModeStrippedDefined) ||
     detectDominantPrefix(noModeFigma, noModeStrippedDefined);
   const directLookup = new Map();
   const strippedLookup = new Map();
@@ -4190,6 +4189,16 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
     }
     return null;
   };
+  const figmaNsModePrefixes = collectNamespaceModePrefixes(
+    figma.variables,
+    new Set(["dark"]),
+    figmaPrefix ? [figmaPrefix] : []
+  );
+  const definedNsModePrefixes = collectNamespaceModePrefixes(
+    defined,
+    new Set(["dark"]),
+    definedPrefix ? [definedPrefix] : []
+  );
   const extractFigmaModeInfo = (fKey) => {
     const ck = canonKey(fKey);
     const bareFKey = figmaPrefix && ck.startsWith(`${figmaPrefix}.`) ? ck.slice(figmaPrefix.length + 1) : null;
@@ -4197,7 +4206,20 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
     if (/^light\./i.test(fKey)) return { mode: "light", rest: fKey.slice(6), modeKey: fKey, bareFKey };
     if (bareFKey && /^dark\./i.test(bareFKey)) return { mode: "dark", rest: bareFKey.slice(5), modeKey: bareFKey, bareFKey };
     if (bareFKey && /^light\./i.test(bareFKey)) return { mode: "light", rest: bareFKey.slice(6), modeKey: bareFKey, bareFKey };
-    return { mode: null, rest: fKey, modeKey: fKey, bareFKey };
+    const matchNsMode = (str) => {
+      for (const ns of figmaNsModePrefixes) {
+        if (str.startsWith(`${ns}.dark.`)) {
+          const tail = str.slice(ns.length + 6);
+          return { mode: "dark", rest: `${ns}.${tail}`, modeKey: `dark.${ns}.${tail}`, bareFKey };
+        }
+        if (str.startsWith(`${ns}.light.`)) {
+          const tail = str.slice(ns.length + 7);
+          return { mode: "light", rest: `${ns}.${tail}`, modeKey: `light.${ns}.${tail}`, bareFKey };
+        }
+      }
+      return null;
+    };
+    return matchNsMode(ck) || (bareFKey ? matchNsMode(bareFKey) : null) || { mode: null, rest: fKey, modeKey: fKey, bareFKey };
   };
   const resolveDefinedEntry = (fKey) => {
     const { mode: fMode, rest: fRest, modeKey, bareFKey } = extractFigmaModeInfo(fKey);
@@ -4207,8 +4229,19 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
         (modeKey !== fKey ? lookupInMaps(modeKey, darkDirectLookup, darkStrippedLookup) : null);
       if (darkExactHit) return { ...darkExactHit, fromDarkCss: true };
     }
-    const directHit = lookupInMaps(fKey, directLookup, strippedLookup);
+    const directHit =
+      lookupInMaps(fKey, directLookup, strippedLookup) ||
+      (modeKey !== fKey ? lookupInMaps(modeKey, directLookup, strippedLookup) : null);
     if (directHit) return { ...directHit, fromDarkCss: false };
+    if (fMode && definedNsModePrefixes.length > 0) {
+      const ckRest = canonKey(fRest);
+      for (const ns of definedNsModePrefixes) {
+        if (ckRest.startsWith(`${ns}.`)) {
+          const nsModeHit = lookupInMaps(`${ns}.${fMode}.${ckRest.slice(ns.length + 1)}`, directLookup, strippedLookup);
+          if (nsModeHit) return { ...nsModeHit, fromDarkCss: false };
+        }
+      }
+    }
     if (fMode === "dark" && darkCssMap) {
       const darkHit = lookupInMaps(fRest, darkDirectLookup, darkStrippedLookup);
       if (darkHit) return { ...darkHit, fromDarkCss: true };
@@ -4224,9 +4257,21 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
       if (lightHit) return { ...lightHit, fromDarkCss: false };
     }
     if (!fMode) {
+      const ckF = canonKey(fKey);
+      let nsPrefLightHit = null;
+      for (const ns of definedNsModePrefixes) {
+        if (ckF.startsWith(`${ns}.`)) {
+          nsPrefLightHit = lookupInMaps(`${ns}.light.${ckF.slice(ns.length + 1)}`, directLookup, strippedLookup);
+          if (nsPrefLightHit) break;
+        } else if (bareFKey && bareFKey.startsWith(`${ns}.`)) {
+          nsPrefLightHit = lookupInMaps(`${ns}.light.${bareFKey.slice(ns.length + 1)}`, directLookup, strippedLookup);
+          if (nsPrefLightHit) break;
+        }
+      }
       const prefLightHit =
         lookupInMaps(`light.${fKey}`, directLookup, strippedLookup) ||
-        (bareFKey ? lookupInMaps(`light.${bareFKey}`, directLookup, strippedLookup) : null);
+        (bareFKey ? lookupInMaps(`light.${bareFKey}`, directLookup, strippedLookup) : null) ||
+        nsPrefLightHit;
       if (prefLightHit) return { ...prefLightHit, fromDarkCss: false };
     }
     return null;
@@ -4302,6 +4347,7 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
       definedPrefix,
       definedVsShippedPrefix,
       shippedPrefix,
+      ...figmaNsModePrefixes,
     ]);
     const isNonDefaultModeKey = (k) => hasModeInKey(k, nonDefaultModes, modePrefixes);
     const isDarkModeKey = (k) => hasModeInKey(k, ["dark"], modePrefixes);
@@ -8005,6 +8051,75 @@ function runSelfTest() {
         ["Card"],
         `R88 F6: expected only ['Card'], got ${JSON.stringify(r88CcRes.mappedComponents)}`
       );
+    }
+
+    // Round 90 A2-H2: shared namespace mode prefixes (<ns>.light.* / <ns>.dark.*) across Figma <-> Defined <-> Shipped
+    {
+      const r90Dir = join(scratch, "r90-ns-mode");
+      mkdirSync(r90Dir, { recursive: true });
+      const r90Fig = join(r90Dir, "figma.json");
+      const r90Css = join(r90Dir, "tokens.css");
+      const r90Rt = join(r90Dir, "runtime.json");
+      writeFileSync(
+        r90Fig,
+        JSON.stringify({
+          ds: {
+            light: { bg: { $type: "color", $value: "#ffffff" } },
+            dark: { bg: { $type: "color", $value: "#0f172a" } },
+          },
+        })
+      );
+      writeFileSync(r90Css, ':root { --ds-bg: #ffffff; }\n[data-theme="dark"] { --ds-bg: #0f172a; }\n');
+      writeFileSync(
+        r90Rt,
+        JSON.stringify({
+          schema: "dsaf-runtime/1",
+          allPassed: true,
+          files: [{ computedVars: { "--ds-bg": "rgb(255, 255, 255)" }, checks: [{}] }],
+        })
+      );
+      const r90CssCmp = compareVertices({ figmaPath: r90Fig, tokensArg: r90Css, runtimePath: r90Rt });
+      assert.equal(r90CssCmp.summary.matchedCount, 2, `R90 A2-H2 CSS: expected 2 matched, got ${JSON.stringify(r90CssCmp.summary)}`);
+      assert.equal(r90CssCmp.summary.designOnlyCount, 0);
+      assert.equal(r90CssCmp.summary.valueDriftCount, 0);
+      assert.equal(r90CssCmp.summary.codeOnlyCount, 0);
+      assert.equal(r90CssCmp.shippedSummary.definedNotShippedCount, 0, `R90 A2-H2 3-vertex: ${JSON.stringify(r90CssCmp.shippedSummary)}`);
+
+      const r90Dtcg = join(r90Dir, "tokens.json");
+      writeFileSync(
+        r90Dtcg,
+        JSON.stringify({
+          light: { ds: { bg: { $type: "color", $value: "#ffffff" } } },
+          dark: { ds: { bg: { $type: "color", $value: "#0f172a" } } },
+        })
+      );
+      const r90DtcgCmp = compareVertices({ figmaPath: r90Fig, tokensArg: r90Dtcg });
+      assert.equal(r90DtcgCmp.summary.matchedCount, 2);
+      assert.equal(r90DtcgCmp.summary.designOnlyCount, 0);
+      assert.equal(r90DtcgCmp.summary.valueDriftCount, 0);
+
+      const r90FigFlat = join(r90Dir, "figma-flat.json");
+      const r90DtcgNs = join(r90Dir, "tokens-ns.json");
+      writeFileSync(r90FigFlat, JSON.stringify({ ds: { bg: { $type: "color", $value: "#ffffff" } } }));
+      writeFileSync(
+        r90DtcgNs,
+        JSON.stringify({
+          ds: {
+            light: { bg: { $type: "color", $value: "#ffffff" } },
+            dark: { bg: { $type: "color", $value: "#0f172a" } },
+          },
+        })
+      );
+      const r90RevCmp = compareVertices({ figmaPath: r90FigFlat, tokensArg: r90DtcgNs });
+      assert.equal(r90RevCmp.summary.matchedCount, 1);
+      assert.equal(r90RevCmp.summary.designOnlyCount, 0);
+      assert.equal(r90RevCmp.summary.valueDriftCount, 0);
+
+      const r90RevModeCmp = compareVertices({ figmaPath: r90Dtcg, tokensArg: r90DtcgNs });
+      assert.equal(r90RevModeCmp.summary.matchedCount, 2, `R90 A2-H2 revMode: ${JSON.stringify(r90RevModeCmp.summary)}`);
+      assert.equal(r90RevModeCmp.summary.designOnlyCount, 0);
+      assert.equal(r90RevModeCmp.summary.codeOnlyCount, 0);
+      assert.equal(r90RevModeCmp.summary.valueDriftCount, 0);
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

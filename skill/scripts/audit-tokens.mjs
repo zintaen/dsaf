@@ -1033,8 +1033,25 @@ export function validateDtcgTokens(source) {
 
   const unresolvedSeen = new Set();
   for (const t of tokens) {
+    const tExtModes = getTokenExtModes(t);
+    const hasExtLight = Boolean(tExtModes && getModeKey(tExtModes, "light") !== null);
+    const hasExtDark = Boolean(tExtModes && getModeKey(tExtModes, "dark") !== null);
+    const callerMode = getCallerMode(t.path);
     for (const entry of baseRefsByPath.get(t.path) ?? []) {
-      if (resolveEntryTargets(entry, t.path, entry.modeKey, true).length === 0) {
+      let baseMode = entry.modeKey;
+      let requireFull = true;
+      if (!baseMode && !callerMode) {
+        if (hasExtDark && !hasExtLight) {
+          baseMode = "light";
+          requireFull = false;
+        } else if (hasExtLight && !hasExtDark) {
+          baseMode = "dark";
+          requireFull = false;
+        } else if (hasExtLight && hasExtDark) {
+          requireFull = false;
+        }
+      }
+      if (resolveEntryTargets(entry, t.path, baseMode, requireFull).length === 0) {
         const uk = `${t.path}\0${entry.target}`;
         if (!unresolvedSeen.has(uk)) {
           unresolvedSeen.add(uk);
@@ -2608,6 +2625,23 @@ export function analyzeDtcgModesAndContrast(source) {
     }
   }
   const customExplicitResolved = new Map();
+  const explicitLightKeys = new Set();
+  const explicitDarkKeys = new Set();
+  for (const tok of tokens) {
+    const em = getTokenExtModes(tok);
+    if (em) {
+      if (getModeKey(em, "light")) explicitLightKeys.add(tok.path);
+      if (getModeKey(em, "dark")) explicitDarkKeys.add(tok.path);
+    }
+    const mIdx = findThemeModeSegIndex(tok, byPath);
+    if (mIdx !== -1) {
+      const pSegs = tok.path.split(".");
+      const mName = pSegs[mIdx].toLowerCase();
+      const mKeyPath = [...pSegs.slice(0, mIdx), ...pSegs.slice(mIdx + 1)].join(".");
+      if (mName === "light") explicitLightKeys.add(mKeyPath);
+      else if (mName === "dark") explicitDarkKeys.add(mKeyPath);
+    }
+  }
   for (const tok of tokens) {
     const extModes = getTokenExtModes(tok);
     const lightExtKey = getModeKey(extModes, "light");
@@ -2648,7 +2682,7 @@ export function analyzeDtcgModesAndContrast(source) {
         lightKeys.add(tok.path);
         if (lightRgba) lightColorKeys.add(tok.path);
         pushResolved("light", lightRgba, false);
-      } else if (tok.value != null || tok.ref) {
+      } else if (!explicitLightKeys.has(tok.path) && (tok.value != null || tok.ref)) {
         lightKeys.add(tok.path);
         if (lightRgba) lightColorKeys.add(tok.path);
         pushResolved("light", lightRgba, sameRgba);
@@ -2657,7 +2691,7 @@ export function analyzeDtcgModesAndContrast(source) {
         darkKeys.add(tok.path);
         if (darkRgba) darkColorKeys.add(tok.path);
         pushResolved("dark", darkRgba, false);
-      } else if (tok.value != null || tok.ref) {
+      } else if (!explicitDarkKeys.has(tok.path) && (tok.value != null || tok.ref)) {
         darkKeys.add(tok.path);
         if (darkRgba) darkColorKeys.add(tok.path);
         pushResolved("dark", darkRgba, sameRgba);
@@ -2685,21 +2719,31 @@ export function analyzeDtcgModesAndContrast(source) {
           dRgba &&
           (lRgba[0] !== dRgba[0] || lRgba[1] !== dRgba[1] || lRgba[2] !== dRgba[2] || lRgba[3] !== dRgba[3])
       );
+      const allowLight = !explicitLightKeys.has(tok.path);
+      const allowDark = !explicitDarkKeys.has(tok.path);
       if (differsByMode) {
-        lightKeys.add(tok.path);
-        darkKeys.add(tok.path);
-        lightColorKeys.add(tok.path);
-        darkColorKeys.add(tok.path);
-        pushResolved("light", lRgba, false);
-        pushResolved("dark", dRgba, false);
+        if (allowLight) {
+          lightKeys.add(tok.path);
+          lightColorKeys.add(tok.path);
+          pushResolved("light", lRgba, false);
+        }
+        if (allowDark) {
+          darkKeys.add(tok.path);
+          darkColorKeys.add(tok.path);
+          pushResolved("dark", dRgba, false);
+        }
       } else if (lRgba && !dRgba) {
-        lightKeys.add(tok.path);
-        lightColorKeys.add(tok.path);
-        pushResolved("light", lRgba, false);
+        if (allowLight) {
+          lightKeys.add(tok.path);
+          lightColorKeys.add(tok.path);
+          pushResolved("light", lRgba, false);
+        }
       } else if (dRgba && !lRgba) {
-        darkKeys.add(tok.path);
-        darkColorKeys.add(tok.path);
-        pushResolved("dark", dRgba, false);
+        if (allowDark) {
+          darkKeys.add(tok.path);
+          darkColorKeys.add(tok.path);
+          pushResolved("dark", dRgba, false);
+        }
       } else {
         invariantTokens.push(tok);
       }
@@ -5506,6 +5550,122 @@ export function scanTarget(targetPath, options = {}) {
         }
       }
     }
+    const maskInlineCssAttrsAndCallsForVarScan = !isStyle
+      ? (charsArr, baseSrc, mCtx, alreadyMaskedTplSpans) => {
+          const maskDiff = (startOff, cleanStr, repStr) => {
+            for (let k = 0; k < cleanStr.length && startOff + k < charsArr.length; k++) {
+              if (repStr[k] !== cleanStr[k] && charsArr[startOff + k] !== "\n") {
+                charsArr[startOff + k] = " ";
+              }
+            }
+          };
+          const isHtmlCase = /\.(?:html?|htm|vue)$/i.test(lowerCf);
+          const styleAttrRe = isHtmlCase
+            ? /(?<![a-zA-Z0-9_:-])style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi
+            : /(?<![a-zA-Z0-9_:-])style\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+          for (const am of baseSrc.matchAll(styleAttrRe)) {
+            if (am.index > 0 && baseSrc[am.index - 1] === ":") continue;
+            if (!isRealOpenTagAttrPos(mCtx, am.index)) continue;
+            const val = am[1] !== undefined ? am[1] : am[2];
+            if (!val) continue;
+            const qChar = am[1] !== undefined ? '"' : "'";
+            const valStart = am.index + am[0].indexOf(qChar) + 1;
+            if (lowerCf.endsWith(".svelte") && val.includes("{")) {
+              let si = 0;
+              let cssQ = null;
+              while (si < val.length) {
+                const ch = val[si];
+                if (cssQ) {
+                  if (ch === "\\" && si + 1 < val.length) {
+                    maskRangePreservingLines(charsArr, valStart + si, valStart + si + 2);
+                    si += 2;
+                    continue;
+                  }
+                  if (ch === "{") {
+                    const eb = findBalIdx(val, si, "{", "}", val.length, false);
+                    if (eb !== -1) {
+                      si = eb + 1;
+                      continue;
+                    }
+                  }
+                  if (charsArr[valStart + si] !== "\n") charsArr[valStart + si] = " ";
+                  if (ch === cssQ || ch === "\n") cssQ = null;
+                  si++;
+                  continue;
+                }
+                if (ch === "/" && val[si + 1] === "*") {
+                  const cEnd = val.indexOf("*/", si + 2);
+                  const stop = cEnd === -1 ? val.length : cEnd + 2;
+                  maskRangePreservingLines(charsArr, valStart + si, valStart + stop);
+                  si = stop;
+                  continue;
+                }
+                if (ch === "{") {
+                  const eb = findBalIdx(val, si, "{", "}", val.length, false);
+                  if (eb !== -1) {
+                    si = eb + 1;
+                    continue;
+                  }
+                }
+                if (ch === '"' || ch === "'") {
+                  cssQ = ch;
+                  if (charsArr[valStart + si] !== "\n") charsArr[valStart + si] = " ";
+                  si++;
+                  continue;
+                }
+                si++;
+              }
+            } else {
+              const rep = maskCssQuotedStringsPreservingLines(stripRawCssCommentsPreservingLines(val));
+              maskDiff(valStart, val, rep);
+            }
+          }
+          for (const am of baseSrc.matchAll(/(?<![a-zA-Z0-9_:-])css\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+            if (!isRealOpenTagAttrPos(mCtx, am.index)) continue;
+            const val = am[1] !== undefined ? am[1] : am[2];
+            if (!val) continue;
+            const qChar = am[1] !== undefined ? '"' : "'";
+            const valStart = am.index + am[0].indexOf(qChar) + 1;
+            const rep = maskCssQuotedStringsPreservingLines(stripRawCssCommentsPreservingLines(val));
+            maskDiff(valStart, val, rep);
+          }
+          const maskExprSpans = (spanS, spanE) => {
+            for (const sp of collectTopLevelJsCssStringSpans(baseSrc, spanS, spanE, allowJsxFile)) {
+              if (sp.end <= sp.start) continue;
+              if (alreadyMaskedTplSpans.some(([ts, te]) => sp.start >= ts && sp.end <= te)) continue;
+              const afterTok = baseSrc.slice(sp.fullEnd, Math.min(baseSrc.length, sp.fullEnd + 8));
+              if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(baseSrc, sp.fullStart)) continue;
+              const rawSlice = baseSrc.slice(sp.start, sp.end);
+              const normRaw = sp.isTemplate ? rawSlice : normalizeJsCssQuoteEscapesPreservingOffsets(rawSlice);
+              const rep = sp.isTemplate
+                ? maskCssQuotedStringsInTemplatePreservingLines(
+                    stripCssCommentsInTemplatePreservingLines(normRaw, allowJsxFile),
+                    " ",
+                    allowJsxFile
+                  )
+                : maskCssQuotedStringsPreservingLines(stripRawCssCommentsPreservingLines(normRaw));
+              maskDiff(sp.start, normRaw, rep);
+            }
+          };
+          for (const sm of baseSrc.matchAll(/(?<![a-zA-Z0-9_:-])(?:style|css|sx)\s*=\s*\{/g)) {
+            if (!isRealOpenTagAttrPos(mCtx, sm.index)) continue;
+            const openB = baseSrc.indexOf("{", sm.index);
+            const closeB = findBalIdx(baseSrc, openB, "{", "}", baseSrc.length, allowJsxFile);
+            if (closeB !== -1) maskExprSpans(openB + 1, closeB);
+          }
+          for (const vm of baseSrc.matchAll(/(?:^|\s)((?::|v-bind:)style)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+            const attrOff = vm.index + vm[0].indexOf(vm[1]);
+            if (!isRealOpenTagAttrPos(mCtx, attrOff)) continue;
+            const qC = vm[2] !== undefined ? '"' : "'";
+            const vVal = vm[2] !== undefined ? vm[2] : vm[3];
+            const vStart = vm.index + vm[0].indexOf(qC) + 1;
+            maskExprSpans(vStart, vStart + vVal.length);
+          }
+          for (const [cs, ce] of collectCssInJsCallStyleArgSpans(baseSrc, mCtx, allowJsxFile)) {
+            maskExprSpans(cs, ce);
+          }
+        }
+      : null;
     let varUsageSurface;
     if (isStyle) {
       varUsageSurface = maskCssQuotedStringsPreservingLines(commentFreeRaw);
@@ -5518,9 +5678,10 @@ export function scanTarget(targetPath, options = {}) {
       const usageChars = maskedUsage.split("");
       for (const [s0, e0] of rawStyleRanges) {
         const cleanStyleSeg = cleanStyleBlockTextPreservingLines(commentFreeRaw.slice(s0, e0), rawJsxStyleStarts.has(s0));
-        const rep = maskCssQuotedStringsPreservingLines(cleanStyleSeg);
+        const rep = maskCssQuotedStringsPreservingLines(stripRawCssCommentsPreservingLines(cleanStyleSeg));
         for (let k = 0; k < rep.length && s0 + k < e0; k++) usageChars[s0 + k] = rep[k];
       }
+      const rawTplSpans = rawCssInJsRanges.map((r) => [r.start, r.end]);
       for (const r of rawCssInJsRanges) {
         const rep = maskCssQuotedStringsInTemplatePreservingLines(
           stripCssCommentsInTemplatePreservingLines(commentFreeRaw.slice(r.start, r.end), allowJsxFile),
@@ -5529,6 +5690,7 @@ export function scanTarget(targetPath, options = {}) {
         );
         for (let k = 0; k < rep.length && r.start + k < r.end; k++) usageChars[r.start + k] = rep[k];
       }
+      maskInlineCssAttrsAndCallsForVarScan(usageChars, commentFreeRaw, rawMarkupCtx, rawTplSpans);
       varUsageSurface = usageChars.join("");
     }
     for (const m of varUsageSurface.matchAll(/var\(\s*--([a-zA-Z0-9_-]+)/g)) {
@@ -5665,6 +5827,9 @@ export function scanTarget(targetPath, options = {}) {
         const vStart = vm.index + vm[0].indexOf(qC) + 1;
         blankRawCssPropDeclsFromExpr(vStart, vStart + vVal.length);
       }
+      for (const [cs, ce] of collectCssInJsCallStyleArgSpans(linePreservingSurface, nvMarkupCtx, allowJsxFile)) {
+        blankRawCssPropDeclsFromExpr(cs, ce);
+      }
       if (lowerCf.endsWith(".svelte")) {
         for (const sd of findSvelteStyleDirectives(linePreservingSurface)) {
           if (!sd.isCustomProp || !isRealOpenTagAttrPos(nvMarkupCtx, sd.start)) continue;
@@ -5678,7 +5843,7 @@ export function scanTarget(targetPath, options = {}) {
     }
     let varRefSurface;
     if (isStyle) {
-      varRefSurface = maskCssQuotedStringsPreservingLines(linePreservingNonVar);
+      varRefSurface = maskCssQuotedStringsPreservingLines(stripRawCssCommentsPreservingLines(linePreservingNonVar));
     } else {
       const maskedRefs = maskProseAndDocStringsPreservingLines(linePreservingNonVar, {
         ...markupOpts,
@@ -5687,13 +5852,23 @@ export function scanTarget(targetPath, options = {}) {
       const refChars = maskedRefs.split("");
       for (const r of embeddedStyleRanges) {
         const seg = linePreservingNonVar.slice(r.start, r.end);
-        const rep = r.isDangerousHtml ? cleanStyleBlockTextPreservingLines(seg, true, true) : maskCssQuotedStringsPreservingLines(seg);
+        const rep =
+          r.isDangerousHtml || r.isJsxStyle
+            ? stripRawCssCommentsPreservingLines(cleanStyleBlockTextPreservingLines(seg, true, true))
+            : maskCssQuotedStringsPreservingLines(stripRawCssCommentsPreservingLines(seg));
         for (let k = 0; k < rep.length && r.start + k < r.end; k++) refChars[r.start + k] = rep[k];
       }
       for (const r of cssInJsRanges) {
         const rep = maskCssQuotedStringsInTemplatePreservingLines(linePreservingNonVar.slice(r.start, r.end), " ", allowJsxFile);
         for (let k = 0; k < rep.length && r.start + k < r.end; k++) refChars[r.start + k] = rep[k];
       }
+      const refMarkupCtx = scanMarkupContexts(linePreservingNonVar, markupOpts);
+      maskInlineCssAttrsAndCallsForVarScan(
+        refChars,
+        linePreservingNonVar,
+        refMarkupCtx,
+        cssInJsRanges.map((r) => [r.start, r.end])
+      );
       varRefSurface = refChars.join("");
     }
     const varRefsInFile =
@@ -5714,6 +5889,7 @@ export function scanTarget(targetPath, options = {}) {
     }
 
     const isHardcodedTwArbitraryColor = (tok) => {
+      if (isTokenizedTwArbitraryColor(tok)) return false;
       const bm = /\[([^\]]+)\]/.exec(String(tok || ""));
       if (!bm) return false;
       const rawInner = bm[1]
@@ -5938,13 +6114,6 @@ export function scanTarget(targetPath, options = {}) {
     if (isStyle) {
       scanCssSpacingSlice(maskAtApplyDeclsPreservingLines(linePreservingNonVar), 0);
     } else {
-      const jsChars = linePreservingNonVar.split("");
-      for (const r of embeddedStyleRanges) {
-        const rawStyleSeg = linePreservingNonVar.slice(r.start, r.end);
-        const cssSpacingSeg = r.isDangerousHtml ? cleanStyleBlockTextPreservingLines(rawStyleSeg, true) : rawStyleSeg;
-        scanCssSpacingSlice(maskAtApplyDeclsPreservingLines(cssSpacingSeg), r.start);
-        maskRangePreservingLines(jsChars, r.start, r.end);
-      }
       const scanCssTemplateSpacingSlice = (rawTplText, baseOffset) => {
         const cleanTpl = maskAtApplyDeclsPreservingLines(
           normalizeJsCssQuoteEscapesPreservingOffsets(stripCssCommentsInTemplatePreservingLines(rawTplText, allowJsxFile))
@@ -5996,6 +6165,81 @@ export function scanTarget(targetPath, options = {}) {
           }
         }
       };
+      const jsChars = linePreservingNonVar.split("");
+      for (const r of embeddedStyleRanges) {
+        if (r.isJsxStyle || r.isDangerousHtml) {
+          const rawBlock = commentFreeRaw.slice(r.start, r.end);
+          let innerStart = 0;
+          let innerEnd = rawBlock.length;
+          while (innerStart < innerEnd && /\s/.test(rawBlock[innerStart])) innerStart++;
+          while (innerEnd > innerStart && /\s/.test(rawBlock[innerEnd - 1])) innerEnd--;
+          if (!r.isDangerousHtml && rawBlock[innerStart] === "{") {
+            const closeB = findBalIdx(rawBlock, innerStart, "{", "}", innerEnd, allowJsxFile);
+            if (closeB === innerEnd - 1) {
+              innerStart++;
+              innerEnd--;
+            }
+          }
+          const jsxCssSpans = collectTopLevelJsCssStringSpans(rawBlock, innerStart, innerEnd, allowJsxFile);
+          if (jsxCssSpans.length > 0) {
+            for (const sp of jsxCssSpans) {
+              if (sp.end <= sp.start) continue;
+              const afterTok = rawBlock.slice(sp.fullEnd, Math.min(rawBlock.length, sp.fullEnd + 8));
+              if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(rawBlock, sp.fullStart)) continue;
+              const spRaw = rawBlock.slice(sp.start, sp.end);
+              if (sp.isTemplate) {
+                const noCmt = stripCssCommentsInTemplatePreservingLines(spRaw, allowJsxFile);
+                let workTok = noCmt;
+                if (noCmt.includes("{") && /:\s*(?:root|host)\b|@(?:theme|property)\b|\[data-theme\b|\.(?:dark|light)\b/i.test(noCmt)) {
+                  const workChars = noCmt.split("");
+                  for (const [es, ee] of sp.exprSpans || []) {
+                    const sRel = es - sp.start;
+                    const eRel = ee - sp.start;
+                    for (let k = Math.max(0, sRel); k < Math.min(workChars.length, eRel); k++) {
+                      if (workChars[k] !== "\n") workChars[k] = "_";
+                    }
+                  }
+                  const maskedForTok = workChars.join("");
+                  const strippedTok = stripTokenBlocksPreservingLines(maskedForTok);
+                  const outChars = noCmt.split("");
+                  for (let k = 0; k < maskedForTok.length && k < outChars.length; k++) {
+                    if (strippedTok[k] !== maskedForTok[k] && outChars[k] !== "\n") outChars[k] = " ";
+                  }
+                  for (const [es, ee] of sp.exprSpans || []) {
+                    const sRel = es - sp.start;
+                    const eRel = ee - sp.start;
+                    let pk = sRel - 1;
+                    while (pk >= 0 && /\s/.test(maskedForTok[pk])) pk--;
+                    let nk = eRel;
+                    while (nk < maskedForTok.length && /\s/.test(maskedForTok[nk])) nk++;
+                    if (
+                      (pk >= 0 && strippedTok[pk] !== maskedForTok[pk]) ||
+                      (nk < maskedForTok.length && strippedTok[nk] !== maskedForTok[nk])
+                    ) {
+                      maskRangePreservingLines(outChars, Math.max(0, sRel), Math.min(outChars.length, eRel));
+                    }
+                  }
+                  workTok = outChars.join("");
+                }
+                const cleanTpl = blankCssCustomPropDeclsPreservingLines(workTok, { allowTemplateExpr: true, allowJsx: allowJsxFile });
+                scanCssTemplateSpacingSlice(cleanTpl, r.start + sp.start);
+              } else {
+                const noCmt = stripRawCssCommentsPreservingLines(normalizeJsCssQuoteEscapesPreservingOffsets(spRaw));
+                const cleanStr = blankCssCustomPropDeclsPreservingLines(stripTokenBlocksPreservingLines(noCmt));
+                scanCssSpacingSlice(maskAtApplyDeclsPreservingLines(cleanStr), r.start + sp.start);
+              }
+            }
+          } else {
+            const rawStyleSeg = linePreservingNonVar.slice(r.start, r.end);
+            const cssSpacingSeg = r.isDangerousHtml ? cleanStyleBlockTextPreservingLines(rawStyleSeg, true) : rawStyleSeg;
+            scanCssSpacingSlice(maskAtApplyDeclsPreservingLines(cssSpacingSeg), r.start);
+          }
+        } else {
+          const rawStyleSeg = linePreservingNonVar.slice(r.start, r.end);
+          scanCssSpacingSlice(maskAtApplyDeclsPreservingLines(rawStyleSeg), r.start);
+        }
+        maskRangePreservingLines(jsChars, r.start, r.end);
+      }
       for (const r of cssInJsRanges) {
         scanCssTemplateSpacingSlice(linePreservingNonVar.slice(r.start, r.end), r.start);
         maskRangePreservingLines(jsChars, r.start, r.end);
@@ -6131,28 +6375,39 @@ export function scanTarget(targetPath, options = {}) {
             continue;
           }
         }
+        const localAttrsSpans = [];
         while (cur < jsSpacingSurface.length) {
           cur = skipTsGenLocal(jsSpacingSurface, cur);
           const chainM = /^\s*\.(?:attrs|withConfig)\b\s*/.exec(jsSpacingSurface.slice(cur, cur + 64));
           if (!chainM) break;
+          const isAttrsChain = /^\s*\.attrs\b/.test(chainM[0]);
           cur = skipTsGenLocal(jsSpacingSurface, cur + chainM[0].length);
           if (jsSpacingSurface[cur] === "(") {
             const epC = findBalIdx(jsSpacingSurface, cur, "(", ")", jsSpacingSurface.length, allowJsxFile);
             if (epC === -1) { cur = -1; break; }
+            if (isAttrsChain) {
+              for (const [vs, ve] of extractStyledAttrsStyleValueSpans(jsSpacingSurface, cur + 1, epC, allowJsxFile)) {
+                localAttrsSpans.push([vs, ve]);
+              }
+            }
             cur = epC + 1;
             while (cur < jsSpacingSurface.length && /\s/.test(jsSpacingSurface[cur])) cur++;
           }
         }
         if (cur === -1) continue;
         cur = skipTsGenLocal(jsSpacingSurface, cur);
-        if (jsSpacingSurface[cur] === "(") {
+        if (jsSpacingSurface[cur] === "`") {
+          for (const as0 of localAttrsSpans) styleSpans.push(as0);
+        } else if (jsSpacingSurface[cur] === "(") {
           const ep = findBalIdx(jsSpacingSurface, cur, "(", ")", jsSpacingSurface.length, allowJsxFile);
           if (ep !== -1 && !(isBareHelper && isNonCallHelperDecl(jsSpacingSurface, cm.index, cur, ep))) {
+            for (const as0 of localAttrsSpans) styleSpans.push(as0);
             styleSpans.push([cur + 1, ep]);
           }
         }
       }
       const seenEntryKeys = new Set();
+      const seenCssStrStarts = new Set();
       for (const [spStart, spEnd] of styleSpans) {
         for (const e of extractJsStyleSpacingEntries(jsSpacingSurface.slice(spStart, spEnd), spStart, allowJsxFile)) {
           if (seenEntryKeys.has(e.index)) continue;
@@ -6173,9 +6428,10 @@ export function scanTarget(targetPath, options = {}) {
           }
         }
         for (const sp of collectTopLevelJsCssStringSpans(jsSpacingSurface, spStart, spEnd, allowJsxFile)) {
-          if (sp.end <= sp.start) continue;
+          if (sp.end <= sp.start || seenCssStrStarts.has(sp.start)) continue;
           const afterTok = jsSpacingSurface.slice(sp.fullEnd, Math.min(jsSpacingSurface.length, sp.fullEnd + 8));
           if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(jsSpacingSurface, sp.fullStart)) continue;
+          seenCssStrStarts.add(sp.start);
           const rawStrSlice = jsSpacingSurface.slice(sp.start, sp.end);
           if (sp.isTemplate) {
             scanCssTemplateSpacingSlice(rawStrSlice, sp.start);
@@ -10635,6 +10891,165 @@ function runSelfTest() {
         );
       } finally {
         rmSync(r89Dir, { recursive: true, force: true });
+      }
+    }
+
+    // Round 90 regressions: DTCG shadowed base aliases/ext-mode parity, attrs/call custom-prop & TW tokenized arbitrary, style/css comment & quoted string masking, and <style jsx> template spacing
+    {
+      // R90 A2-H1: shadowed default-mode alias must NOT emit phantom dark contrast failure when dark override exists
+      const r90ShadowTok = {
+        palette: {
+          bright: { $type: "color", $value: "#ffffff", $extensions: { mode: { light: "#ffffff", dark: "#fef08a" } } },
+        },
+        surface: {
+          card: { $type: "color", $value: "{palette.bright}" },
+        },
+        dark: {
+          surface: {
+            card: { $type: "color", $value: "#1e293b" },
+          },
+          text: {
+            primary: { $type: "color", $value: "#f8fafc" },
+          },
+        },
+        light: {
+          text: {
+            primary: { $type: "color", $value: "#0f172a" },
+          },
+        },
+      };
+      const r90ShadowModes = analyzeDtcgModesAndContrast(r90ShadowTok);
+      assert.equal(r90ShadowModes.contrast.wcagFailures, 0, `R90 A2-H1: expected 0 WCAG failures, got ${JSON.stringify(r90ShadowModes.contrast)}`);
+
+      const r90BadDark = {
+        ...r90ShadowTok,
+        dark: {
+          ...r90ShadowTok.dark,
+          surface: { card: { $type: "color", $value: "#e2e8f0" } },
+        },
+      };
+      assert.ok(analyzeDtcgModesAndContrast(r90BadDark).contrast.wcagFailures > 0, "R90 A2-H1: genuine low-contrast dark override must still fail");
+
+      // R90 A2-L7: DTCG $value referencing light-only token when $extensions.mode.dark explicitly overrides
+      const r90ModeRefOk = {
+        light: { accent: { $type: "color", $value: "#2563eb" } },
+        dark: { accentDark: { $type: "color", $value: "#60a5fa" } },
+        btn: {
+          bg: {
+            $type: "color",
+            $value: "{accent}",
+            $extensions: { mode: { dark: "{accentDark}" } },
+          },
+        },
+      };
+      assert.deepEqual(validateDtcgTokens(r90ModeRefOk).blockingIssues, [], "R90 A2-L7: light fallback with explicit dark ext override must pass");
+
+      const r90ModeRefBad = {
+        light: { accent: { $type: "color", $value: "#2563eb" } },
+        dark: { accentDark: { $type: "color", $value: "#60a5fa" } },
+        btn: {
+          missing: { $type: "color", $value: "{missing}", $extensions: { mode: { dark: "{accentDark}" } } },
+          wrongMode: { $type: "color", $value: "{accentDark}", $extensions: { mode: { dark: "{accentDark}" } } },
+        },
+      };
+      assert.equal(
+        validateDtcgTokens(r90ModeRefBad).blockingIssues.filter((i) => i.type === "unresolved_reference").length,
+        2,
+        "R90 A2-L7: missing or dark-only fallback target must still report unresolved_reference"
+      );
+
+      const r90Dir = mkdtempSync(join(scratch, "r90-"));
+      try {
+        // R90 A2-M3: styled.div.attrs(...) custom-prop blanking & spacing
+        const r90AttrsOk = join(r90Dir, "attrs-ok.tsx");
+        writeFileSync(
+          r90AttrsOk,
+          [
+            'import styled from "styled-components";',
+            'export const A = styled.div.attrs({ style: "--tok: #112233; color: var(--tok); padding: 13px;" })`color: var(--tok);`;',
+            'export const B = styled.div.attrs({ style: { padding: "13px" } })`color: var(--tok);`;',
+            "",
+          ].join("\n"),
+          "utf8"
+        );
+        const r90AttrsOkRes = scanTarget(r90AttrsOk);
+        assert.equal(r90AttrsOkRes.drift.hardcodedColorHits, 0, `R90 A2-M3: expected 0 hardcoded colors, got ${r90AttrsOkRes.drift.hardcodedColorHits}`);
+        assert.equal(r90AttrsOkRes.drift.offGridSpacingHits, 2, `R90 A2-M3: expected 2 off-grid hits, got ${r90AttrsOkRes.drift.offGridSpacingHits}`);
+
+        const r90AttrsBad = join(r90Dir, "attrs-bad.tsx");
+        writeFileSync(
+          r90AttrsBad,
+          'import styled from "styled-components";\nexport const C = styled.div.attrs({ style: "color: #112233;" })`display: block;`;\n',
+          "utf8"
+        );
+        assert.equal(scanTarget(r90AttrsBad).drift.hardcodedColorHits, 1, "R90 A2-M3: real hex in attrs string must still fail");
+
+        // R90 A2-M4: varUsageSurface & varRefSurface ignore CSS comments & CSS quoted strings inside style="", css(), and Svelte style=""
+        const r90VarDir = join(r90Dir, "var-mask-proj");
+        mkdirSync(r90VarDir, { recursive: true });
+        writeFileSync(
+          join(r90VarDir, "vars.css"),
+          ":root { --ghost1: red; --ghost2: blue; --ghost3: green; --ghost4: gold; --real: #111; }\n",
+          "utf8"
+        );
+        writeFileSync(
+          join(r90VarDir, "var-mask.tsx"),
+          [
+            'import { css } from "@emotion/react";',
+            'export const X = css("/* color: var(--ghost1); */ content: \'var(--ghost2)\'; color: var(--real);");',
+            'export const Y = () => <div style="/* color: var(--ghost3); */ content: \'var(--ghost4)\'; color: var(--real);" />;',
+            "",
+          ].join("\n"),
+          "utf8"
+        );
+        const r90VarMaskRes = scanTarget(r90VarDir);
+        assert.equal(r90VarMaskRes.drift.colorTokenRefs, 2, `R90 A2-M4: expected 2 real var refs, got ${r90VarMaskRes.drift.colorTokenRefs}`);
+        assert.equal(r90VarMaskRes.drift.orphanCssVariableCount, 4, `R90 A2-M4: --ghost1..4 must be orphans, got ${JSON.stringify(r90VarMaskRes.drift)}`);
+
+        const r90SvelteMask = join(r90Dir, "var-mask.svelte");
+        writeFileSync(
+          r90SvelteMask,
+          [
+            "<style>:root { --ghost5: red; --real: #111; --real2: #222; }</style>",
+            '<div style="/* var(--ghost5) */ content: \'var(--ghost5)\'; color: {ok ? \'var(--real)\' : \'var(--real2)\'};">x</div>',
+            "",
+          ].join("\n"),
+          "utf8"
+        );
+        const r90SvelteRes = scanTarget(r90SvelteMask);
+        assert.equal(r90SvelteRes.drift.colorTokenRefs, 2, `R90 A2-M4 Svelte: expected 2 real var refs, got ${r90SvelteRes.drift.colorTokenRefs}`);
+        assert.equal(r90SvelteRes.drift.orphanCssVariableCount, 1);
+
+        // R90 A2-M5: tokenized TW arbitrary color classes with #fallback inside var(...)
+        const r90TwTok = join(r90Dir, "tw-tok.tsx");
+        writeFileSync(
+          r90TwTok,
+          'export const Ok = () => <div className="bg-[var(--a,#ff00aa)] text-[hsl(var(--primary,#ff00aa))]" />;\n',
+          "utf8"
+        );
+        const r90TwTokRes = scanTarget(r90TwTok);
+        assert.equal(r90TwTokRes.drift.tailwind.arbitraryColors, 0, "R90 A2-M5: tokenized arbitrary color must not fail");
+        assert.equal(r90TwTokRes.drift.hardcodedColorHits, 0);
+
+        const r90TwBad = join(r90Dir, "tw-bad.tsx");
+        writeFileSync(r90TwBad, 'export const Bad = () => <div className="bg-[linear-gradient(var(--a),#ff00aa)]" />;\n', "utf8");
+        assert.equal(scanTarget(r90TwBad).drift.tailwind.arbitraryColors, 1);
+
+        // R90 A2-L6: <style jsx> and dangerouslySetInnerHTML template ${...}px spacing
+        const r90JsxSp = join(r90Dir, "jsx-spacing.tsx");
+        writeFileSync(
+          r90JsxSp,
+          [
+            "export const A = ({ big }: any) => (<style jsx>{`:root { --s: ${13}px; } .btn { padding: ${big ? 13 : 8}px; }`}</style>);",
+            "export const B = ({ big }: any) => (<style dangerouslySetInnerHTML={{ __html: `.btn { gap: ${big ? 13 : 8}px; }` }} />);",
+            "",
+          ].join("\n"),
+          "utf8"
+        );
+        const r90JsxSpRes = scanTarget(r90JsxSp);
+        assert.equal(r90JsxSpRes.drift.offGridSpacingHits, 2, `R90 A2-L6: expected 2 off-grid hits (jsx + dangerouslySetInnerHTML), got ${r90JsxSpRes.drift.offGridSpacingHits}`);
+      } finally {
+        rmSync(r90Dir, { recursive: true, force: true });
       }
     }
 

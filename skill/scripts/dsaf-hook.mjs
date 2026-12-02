@@ -5131,13 +5131,17 @@ function isBoxShadowLayerVisible(layer) {
     }
   }
   if (cur) rawTokens.push(cur);
+  const isExplicitColorTok = (t) =>
+    /^#[0-9a-f]{3,8}$/i.test(t) ||
+    /^currentcolor$/i.test(t) ||
+    /^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)\s*\(/i.test(t);
+  const layerHasExplicitColor = rawTokens.some(isExplicitColorTok);
   const nonColorTokens = rawTokens.filter((t) => {
     if (/^inset$/i.test(t)) return false;
-    if (/^#[0-9a-f]{3,8}$/i.test(t)) return false;
-    if (/^currentcolor$/i.test(t)) return false;
-    if (/^(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)\s*\(/i.test(t)) return false;
+    if (isExplicitColorTok(t)) return false;
     return true;
   });
+  const otherVarCount = nonColorTokens.filter((t) => /^var\s*\(/i.test(t) && t !== "var(--_)").length;
   const isStaticZeroLen = (t) => /^[-+]?(?:0(?:\.0+)?|\.0+)(?:px|rem|em|vw|vh|vmin|vmax|pt|pc|in|cm|mm|ch|ex|%)?$/i.test(t);
   const isStaticNumLen = (t) => /^[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem|em|vw|vh|vmin|vmax|pt|pc|in|cm|mm|ch|ex|%)?$/i.test(t);
   let maxZeroRun = 0;
@@ -5163,6 +5167,14 @@ function isBoxShadowLayerVisible(layer) {
         curZeroRun = 0;
         sawDynamicLen = true;
       }
+    } else if (t === "$_l") {
+      if (curZeroRun < 4) sawDynamicLen = true;
+      curZeroRun = 0;
+    } else if (t === "var(--_)" || t === "$_") {
+      if (curZeroRun < 4 && (layerHasExplicitColor || otherVarCount > 0)) {
+        sawDynamicLen = true;
+      }
+      curZeroRun = 0;
     } else if (/^var\s*\(/i.test(t)) {
       if (curZeroRun < 4 && /--[a-z0-9_-]*(?:width|size|spread|blur|radius|offset)\b/i.test(t)) {
         sawDynamicLen = true;
@@ -9914,6 +9926,7 @@ export function scanUiContent(raw, filePath, options = {}) {
       };
       const extractCssInJsObjectGroup = (spanStart, spanEnd, rootInKeyframes = false) => {
         const nodes = [];
+        const nestedStyledCalls = [];
         const collectNestedObjSpans = (spanS, spanE, inCondBranch = false) => {
           let l = spanS;
           let r = spanE;
@@ -10029,9 +10042,24 @@ export function scanUiContent(raw, filePath, options = {}) {
           const decls = [];
           for (const ent of entries) {
             const nestedSpans = collectNestedObjSpans(ent.rhsStart, ent.rhsEnd, false);
+            const rawSel = ent.key.trim();
+            const isKf = inKeyframes || /^@(?:-webkit-|-moz-)?keyframes\b/i.test(rawSel);
+            const callsInEnt = pendingStyledCalls.filter(
+              (pcItem) =>
+                pcItem.callStart >= ent.rhsStart &&
+                pcItem.callEnd <= ent.rhsEnd &&
+                !nestedSpans.some((sp) => pcItem.callStart >= sp.start && pcItem.callEnd <= sp.end)
+            );
+            for (const pcItem of callsInEnt) {
+              if (
+                !callsInEnt.some(
+                  (other) => other !== pcItem && pcItem.callStart >= other.callStart && pcItem.callEnd <= other.callEnd
+                )
+              ) {
+                nestedStyledCalls.push({ pc: pcItem, inKeyframes: isKf || pcItem.isKeyframesCall });
+              }
+            }
             if (nestedSpans.length > 0) {
-              const rawSel = ent.key.trim();
-              const isKf = inKeyframes || /^@(?:-webkit-|-moz-)?keyframes\b/i.test(rawSel);
               const isCond = /^@(?:media|supports|container|document|scope)\b/i.test(rawSel) && !/^@media\s+(?:all|screen)\s*$/i.test(rawSel);
               const baseConds = isCond ? [...conds, rawSel.replace(/\s+/g, " ").toLowerCase()] : conds;
               const nextSel = rawSel.startsWith("@") ? selectorPath : resolveNestedSelector(selectorPath || ".dsaf-styled-root", rawSel);
@@ -10101,7 +10129,7 @@ export function scanUiContent(raw, filePath, options = {}) {
           inKeyframes: node.inKeyframes,
           inStartingStyle: false,
         }));
-        return { nodes, objBlocks };
+        return { nodes, objBlocks, nestedStyledCalls };
       };
       const emitCssInJsObjectGroupFindings = (group, safetyBlocks) => {
         const safeFromTree = createFocusSafetyChecker(
@@ -10194,7 +10222,35 @@ export function scanUiContent(raw, filePath, options = {}) {
           const segEnd = nlRel === -1 || nlRel > eRel ? eRel : nlRel;
           maskRangePreservingLines(innerChars, sRel, eRel);
           if (inDeclVal) {
-            const tok = segEnd - sRel >= 8 ? "var(--_)" : segEnd - sRel >= 2 ? "$_" : "";
+            const isBoxShadowDecl = /^\s*box-shadow\s*:/i.test(segBefore);
+            const slotLen = segEnd - sRel;
+            let tok = slotLen >= 8 ? "var(--_)" : slotLen >= 2 ? "$_" : "";
+            if (isBoxShadowDecl) {
+              const rawBsExpr = nonStyleClean.slice(es + 2, ee - 1);
+              const isBsZeroLen = (v) => /^[-+]?(?:0(?:\.0+)?|\.0+)(?:px|rem|em|vw|vh|vmin|vmax|pt|pc|in|cm|mm|ch|ex|%)?$/i.test(v);
+              const isBsNumLen = (v) => /^[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem|em|vw|vh|vmin|vmax|pt|pc|in|cm|mm|ch|ex|%)?$/i.test(v);
+              const stVals = [];
+              let hasCondFalsyBs = false;
+              for (const { expr, offset } of unwrapStyledInterpolationExpr(rawBsExpr, es + 2)) {
+                const { values, hasConditionalFalsy } = extractJsStyleExprValues(expr, offset, null, { forCssBody: true });
+                if (hasConditionalFalsy) hasCondFalsyBs = true;
+                for (const it of values) {
+                  const tv = String(it.val || "").trim();
+                  if (tv) stVals.push(tv);
+                }
+              }
+              if (stVals.length > 0 && stVals.every(isBsNumLen)) {
+                if (hasCondFalsyBs || stVals.some(isBsZeroLen)) {
+                  tok = slotLen >= 3 ? "0px" : slotLen >= 1 ? "0" : "";
+                } else {
+                  tok = slotLen >= 3 ? "2px" : slotLen >= 1 ? "2" : "";
+                }
+              } else if (stVals.some(isBsZeroLen)) {
+                tok = slotLen >= 3 ? "0px" : slotLen >= 1 ? "0" : "";
+              } else if (/(?:width|size|spread|blur|radius|offset)\b/i.test(rawBsExpr) && slotLen >= 3) {
+                tok = "$_l";
+              }
+            }
             for (let k = 0; k < tok.length; k++) innerChars[sRel + k] = tok[k];
           }
           tplExprMeta.push({ es, ee, sRel, eRel, inDeclVal });
@@ -10321,7 +10377,7 @@ export function scanUiContent(raw, filePath, options = {}) {
                 }
               }
             }
-          } else if (!/(?<![a-zA-Z0-9_$.])(?:styled(?:\.[a-zA-Z0-9_$]+|\s*\()|css\s*(?:\(|`)|createGlobalStyle\s*(?:\(|`))/.test(rawExpr)) {
+          } else if (!/(?<![a-zA-Z0-9_$.])(?:styled(?:\.[a-zA-Z0-9_$]+|\s*\()|css\s*(?:\(|`)|createGlobalStyle\s*(?:\(|`)|keyframes\s*(?:\(|`))/.test(rawExpr)) {
             for (const { expr, offset } of unwrapStyledInterpolationExpr(rawExpr, meta.es + 2)) {
               const { values } = extractJsStyleExprValues(expr, offset, null);
               for (const item of values) {
@@ -10429,7 +10485,10 @@ export function scanUiContent(raw, filePath, options = {}) {
           } else if (c === "{") {
             const closeB = findBal(str, k, "{", "}");
             if (closeB !== -1 && closeB < lEnd) {
-              if (!isAlreadyScannedStyledSpan(k, closeB + 1)) {
+              if (
+                !isAlreadyScannedStyledSpan(k, closeB + 1) &&
+                !pendingStyledCalls.some((pcItem) => k >= pcItem.callStart && closeB + 1 <= pcItem.callEnd)
+              ) {
                 scanCssInJsObjectSpan(k + 1, closeB);
                 foundObj = true;
               }
@@ -10547,9 +10606,10 @@ export function scanUiContent(raw, filePath, options = {}) {
         }
         return -1;
       };
-      const scanCssInJsCallArgs = (argsStart, argsEnd, inKeyframes = false, inheritedSafeBlocks = [], allowExternalFocus = true) => {
+      const scanCssInJsCallArgs = (argsStart, argsEnd, inKeyframes = false, inheritedSafeBlocks = [], allowExternalFocus = true, scanOpts = {}) => {
         const items = [];
         const subScopes = [];
+        const fallbackStyledCalls = [];
         const collectComposedItems = (aStart, aEnd, isUnconditional) => {
           const [l, r] = trimAttrExprSpan(nonStyleClean, aStart, aEnd);
           if (l >= r) return;
@@ -10585,6 +10645,15 @@ export function scanUiContent(raw, filePath, options = {}) {
           );
           if (matchedStyledTpl) {
             items.push({ kind: "styledTpl", tr: matchedStyledTpl, unconditional: isUnconditional });
+            return;
+          }
+          const matchedStyledCall = pendingStyledCalls.find(
+            (pcItem) => pcItem.callStart >= l && pcItem.callEnd === r && /^\s*$/.test(nonStyleClean.slice(l, pcItem.callStart))
+          );
+          if (matchedStyledCall) {
+            if (!scannedStyledCalls.has(matchedStyledCall) && !isInsideTemplateStaticCss(matchedStyledCall.callStart, matchedStyledCall.callEnd)) {
+              items.push({ kind: "styledCall", pc: matchedStyledCall, unconditional: isUnconditional });
+            }
             return;
           }
           if (nonStyleClean[l] === "{" && findBal(nonStyleClean, l, "{", "}") === r - 1) {
@@ -10644,6 +10713,20 @@ export function scanUiContent(raw, filePath, options = {}) {
           }
           if (!styledObjCallRanges.some(([os, oe]) => l >= os && r <= oe)) {
             scanTopObjectLiterals(nonStyleClean, l, r);
+            if (scanOpts.emitFindings !== false) {
+              const callsInRange = pendingStyledCalls.filter(
+                (pcItem) =>
+                  pcItem.callStart >= l &&
+                  pcItem.callEnd <= r &&
+                  !scannedStyledCalls.has(pcItem) &&
+                  !isInsideTemplateStaticCss(pcItem.callStart, pcItem.callEnd)
+              );
+              for (const pcItem of callsInRange) {
+                if (!callsInRange.some((other) => other !== pcItem && pcItem.callStart >= other.callStart && pcItem.callEnd <= other.callEnd)) {
+                  fallbackStyledCalls.push(pcItem);
+                }
+              }
+            }
           }
         };
 
@@ -10661,6 +10744,15 @@ export function scanUiContent(raw, filePath, options = {}) {
               : scanCssStringLiteralFloor(item.start, item.end, { emitFindings: false, inKeyframes, isJsString: true });
           } else if (item.kind === "styledTpl") {
             item.blocks = scanCssTemplateSpanFloor(item.tr, { emitFindings: false });
+          } else if (item.kind === "styledCall") {
+            item.blocks = scanCssInJsCallArgs(
+              item.pc.argsStart,
+              item.pc.argsEnd,
+              inKeyframes || item.pc.isKeyframesCall,
+              [],
+              allowExternalFocus,
+              { emitFindings: false }
+            );
           }
         }
 
@@ -10668,11 +10760,21 @@ export function scanUiContent(raw, filePath, options = {}) {
           ...inheritedSafeBlocks,
           ...items.filter((it) => it.unconditional).flatMap((it) => it.blocks || []),
         ];
+        if (scanOpts.emitFindings === false) {
+          return sharedSafeBlocks;
+        }
 
         for (const item of items) {
           const itemSafeBlocks = item.unconditional ? sharedSafeBlocks : [...sharedSafeBlocks, ...(item.blocks || [])];
           if (item.kind === "obj") {
             emitCssInJsObjectGroupFindings(item.grp, itemSafeBlocks);
+            for (const { pc: npc, inKeyframes: nKf } of item.grp.nestedStyledCalls || []) {
+              if (!scannedStyledCalls.has(npc) && !isInsideTemplateStaticCss(npc.callStart, npc.callEnd)) {
+                scannedStyledCalls.add(npc);
+                scanCssInJsCallArgs(npc.argsStart, npc.argsEnd, nKf, itemSafeBlocks, allowExternalFocus);
+                styledObjCallRanges.push([npc.argsStart - 1, npc.callEnd]);
+              }
+            }
           } else if (item.kind === "cssStr") {
             if (item.isTemplate) {
               scanCssTemplateSpanFloor(item, { allowExternalFocus, extraSafetyBlocks: itemSafeBlocks });
@@ -10682,11 +10784,25 @@ export function scanUiContent(raw, filePath, options = {}) {
           } else if (item.kind === "styledTpl") {
             if (!Array.isArray(item.tr.extraSafetyBlocks)) item.tr.extraSafetyBlocks = [];
             item.tr.extraSafetyBlocks.push(...sharedSafeBlocks);
+          } else if (item.kind === "styledCall") {
+            if (!scannedStyledCalls.has(item.pc) && !isInsideTemplateStaticCss(item.pc.callStart, item.pc.callEnd)) {
+              scannedStyledCalls.add(item.pc);
+              scanCssInJsCallArgs(item.pc.argsStart, item.pc.argsEnd, inKeyframes || item.pc.isKeyframesCall, itemSafeBlocks, allowExternalFocus);
+              styledObjCallRanges.push([item.pc.argsStart - 1, item.pc.callEnd]);
+            }
+          }
+        }
+
+        for (const fpc of fallbackStyledCalls) {
+          if (!scannedStyledCalls.has(fpc) && !isInsideTemplateStaticCss(fpc.callStart, fpc.callEnd)) {
+            scannedStyledCalls.add(fpc);
+            scanCssInJsCallArgs(fpc.argsStart, fpc.argsEnd, inKeyframes || fpc.isKeyframesCall, sharedSafeBlocks, allowExternalFocus);
+            styledObjCallRanges.push([fpc.argsStart - 1, fpc.callEnd]);
           }
         }
 
         for (const [ss, se] of subScopes) {
-          scanCssInJsCallArgs(ss, se, inKeyframes, sharedSafeBlocks, allowExternalFocus);
+          scanCssInJsCallArgs(ss, se, inKeyframes, sharedSafeBlocks, allowExternalFocus, scanOpts);
         }
       };
 
@@ -10699,10 +10815,29 @@ export function scanUiContent(raw, filePath, options = {}) {
       const styledTemplateRanges = [];
       const styledObjCallRanges = [];
       const pendingStyledCalls = [];
+      const scannedStyledCalls = new Set();
       const pendingAttrsCalls = [];
+      const isInsideTemplateStaticCss = (sOff, eOff) =>
+        styledTemplateRanges.some(
+          (r) =>
+            sOff >= r.start &&
+            eOff <= r.end &&
+            !(Array.isArray(r.exprSpans) && r.exprSpans.some(([es, ee]) => sOff >= es && eOff <= ee))
+        );
       const isAlreadyScannedStyledSpan = (sOff, eOff) =>
-        styledObjCallRanges.some(([os, oe]) => sOff >= os && eOff <= oe) ||
-        styledTemplateRanges.some((r) => sOff >= r.start && eOff <= r.end);
+        styledObjCallRanges.some(
+          ([os, oe]) =>
+            sOff >= os &&
+            eOff <= oe &&
+            !styledTemplateRanges.some(
+              (r) =>
+                r.start >= os &&
+                r.end <= oe &&
+                Array.isArray(r.exprSpans) &&
+                r.exprSpans.some(([es, ee]) => sOff >= es && eOff <= ee && os < es)
+            )
+        ) ||
+        isInsideTemplateStaticCss(sOff, eOff);
       const scanStyledAttrsArg = (argsStart, argsEnd) => {
         const visit = (aStart, aEnd) => {
           const [l, r] = trimAttrExprSpan(nonStyleClean, aStart, aEnd);
@@ -10846,12 +10981,21 @@ export function scanUiContent(raw, filePath, options = {}) {
       }
 
       for (const pc of pendingStyledCalls) {
-        if (isAlreadyScannedStyledSpan(pc.callStart, pc.callEnd)) continue;
-        scanCssInJsCallArgs(pc.argsStart, pc.argsEnd, pc.isKeyframesCall);
-        styledObjCallRanges.push([pc.callStart, pc.callEnd]);
+        if (scannedStyledCalls.has(pc) || isInsideTemplateStaticCss(pc.callStart, pc.callEnd)) continue;
+        const enclosingTpl = styledTemplateRanges.find(
+          (r) => Array.isArray(r.exprSpans) && r.exprSpans.some(([es, ee]) => pc.callStart >= es && pc.callEnd <= ee)
+        );
+        const tplSafety = enclosingTpl
+          ? [...(enclosingTpl.extraSafetyBlocks || []), ...scanCssTemplateSpanFloor(enclosingTpl, { emitFindings: false })]
+          : [];
+        scannedStyledCalls.add(pc);
+        scanCssInJsCallArgs(pc.argsStart, pc.argsEnd, pc.isKeyframesCall || Boolean(enclosingTpl?.inKeyframes), tplSafety);
+        styledObjCallRanges.push([pc.argsStart - 1, pc.callEnd]);
       }
+      const seenAttrsStarts = new Set();
       for (const ac of pendingAttrsCalls) {
-        if (isAlreadyScannedStyledSpan(ac.callStart, ac.callEnd)) continue;
+        if (seenAttrsStarts.has(ac.callStart) || isInsideTemplateStaticCss(ac.callStart, ac.callEnd)) continue;
+        seenAttrsStarts.add(ac.callStart);
         scanStyledAttrsArg(ac.argsStart, ac.argsEnd);
         styledObjCallRanges.push([ac.callStart, ac.callEnd]);
       }
@@ -11295,7 +11439,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             const afterTok = baseSrc.slice(sp.fullEnd, Math.min(baseSrc.length, sp.fullEnd + 8));
             if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(baseSrc, sp.fullStart)) continue;
             seenStarts.add(sp.start);
-            outCallRanges.push({ start: sp.start, end: sp.end, isTemplate: Boolean(sp.isTemplate) });
+            outCallRanges.push({ start: sp.start, end: sp.end, isTemplate: Boolean(sp.isTemplate), isJsString: !sp.isTemplate, exprSpans: sp.exprSpans || [] });
           }
         };
         if (baseSrc[cur] === "`") {
@@ -11390,6 +11534,9 @@ export function scanUiContent(raw, filePath, options = {}) {
       for (const ar of collectReflexRawCssAttrRanges(surface, reflexSurfCtx)) {
         maskRawCssAttrCustomPropsAndTokens(nvChars, surface, ar);
       }
+      for (const cr of collectReflexCssInJsCallRanges(surface, reflexSurfCtx)) {
+        maskRawCssAttrCustomPropsAndTokens(nvChars, surface, cr);
+      }
       if (ext === ".svelte") {
         for (const sd of findSvelteStyleDirectives(surface)) {
           if (sd.isCustomProp && ciIsRealOpenTagAttrPos(reflexSurfCtx, sd.start)) {
@@ -11479,6 +11626,7 @@ export function scanUiContent(raw, filePath, options = {}) {
     }
     const twSurface = buildTailwindScanSurfacePreservingLines(twInput, isStyle, markupOpts, styleTagRanges);
     const isHardcodedTwArbitraryColor = (tok) => {
+      if (isTokenizedTwArbitraryColor(tok)) return false;
       const bm = /\[([^\]]+)\]/.exec(String(tok || ""));
       if (!bm) return false;
       const rawInner = bm[1]
@@ -17079,6 +17227,105 @@ function runSelfTest() {
         1,
         `R89 A4-M1 hook color(from): ${JSON.stringify(r89HookColor.active)}`
       );
+    }
+
+    // Round 90 regressions: nested CSS-in-JS calls, attrs custom-prop blanking, dynamic box-shadow focus layers, and tokenized TW arbitrary colors
+    {
+      // R90 A3-H2: nested css()/keyframes() inside styled templates and outer styled/css calls + .attrs with object call
+      const r90NestA = scanUiContent(
+        'export const A = styled.button`${({ active }) => active && css({ outline: "none", transition: "all 200ms" })}`;\n',
+        "r90-nest-a.tsx",
+        { tier: "floor" }
+      );
+      assert.equal(r90NestA.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 1, `R90 A3-H2 A outline: ${JSON.stringify(r90NestA.active)}`);
+      assert.equal(r90NestA.active.filter((f) => f.ruleId === "dsaf/no-transition-all").length, 1, `R90 A3-H2 A trans: ${JSON.stringify(r90NestA.active)}`);
+
+      const r90SafeA = scanUiContent(
+        'export const SafeA = styled.button`&:focus-visible { box-shadow: 0 0 0 2px var(--focus); } ${({ active }) => active && css({ outline: "none" })}`;\n',
+        "r90-safe-a.tsx",
+        { tier: "floor" }
+      );
+      assert.equal(r90SafeA.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 0, `R90 A3-H2 SafeA: ${JSON.stringify(r90SafeA.active)}`);
+
+      const r90NestB = scanUiContent(
+        'export const B = styled.button({ "&:hover": css({ outline: "none", transition: "all 200ms" }) });\n',
+        "r90-nest-b.tsx",
+        { tier: "floor" }
+      );
+      assert.equal(r90NestB.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 1, `R90 A3-H2 B outline: ${JSON.stringify(r90NestB.active)}`);
+      assert.equal(r90NestB.active.filter((f) => f.ruleId === "dsaf/no-transition-all").length, 1, `R90 A3-H2 B trans: ${JSON.stringify(r90NestB.active)}`);
+
+      const r90NestC = scanUiContent(
+        'export const C = styled.button(css("outline: none; transition: all 200ms;"));\n',
+        "r90-nest-c.tsx",
+        { tier: "floor" }
+      );
+      assert.equal(r90NestC.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 1, `R90 A3-H2 C outline: ${JSON.stringify(r90NestC.active)}`);
+      assert.equal(r90NestC.active.filter((f) => f.ruleId === "dsaf/no-transition-all").length, 1, `R90 A3-H2 C trans: ${JSON.stringify(r90NestC.active)}`);
+
+      const r90NestD = scanUiContent(
+        'export const D = styled.button(css`${({ active }) => active && css({ outline: "none" })}`);\n',
+        "r90-nest-d.tsx",
+        { tier: "floor" }
+      );
+      assert.equal(r90NestD.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 1, `R90 A3-H2 D: ${JSON.stringify(r90NestD.active)}`);
+
+      const r90NestE = scanUiContent(
+        'export const E = styled.div.attrs({ style: "outline: none;" })({ color: "var(--c)" });\n',
+        "r90-nest-e.tsx",
+        { tier: "floor" }
+      );
+      assert.equal(r90NestE.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 1, `R90 A3-H2 E: ${JSON.stringify(r90NestE.active)}`);
+
+      const r90JsxCss = scanUiContent('<div css={css({ outline: "none" })} />\n', "r90-jsx-css.tsx", { tier: "floor" });
+      assert.equal(r90JsxCss.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 1, `R90 A3-H2 JSX css dedupe: ${JSON.stringify(r90JsxCss.active)}`);
+
+      // R90 A3-M3: styled.div.attrs custom-prop blanking in dsaf-hook
+      const r90AttrsOk = scanUiContent(
+        [
+          'export const A = styled.div.attrs({ style: "--tok: #112233; color: var(--tok);" })`color: var(--tok);`;',
+          'export const B = styled.div.attrs({ css: "--tok: #112233; color: var(--tok);" })`color: var(--tok);`;',
+          "",
+        ].join("\n"),
+        "r90-attrs-ok.tsx",
+        { tier: "all" }
+      );
+      assert.equal(r90AttrsOk.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 0, `R90 A3-M3 ok: ${JSON.stringify(r90AttrsOk.active)}`);
+
+      const r90AttrsBad = scanUiContent(
+        'export const C = styled.div.attrs({ style: "color: #112233;" })`color: var(--tok);`;\n',
+        "r90-attrs-bad.tsx",
+        { tier: "all" }
+      );
+      assert.equal(r90AttrsBad.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 1);
+
+      // R90 A3-M4: dynamic width/color box-shadow focus layers in styled templates
+      for (const [label, src, expectFloor] of [
+        ["dyn-width-hex", "styled.button`&:focus { outline: none; box-shadow: 0 0 0 ${p => p.ringWidth} #2563eb; }`;\n", 0],
+        ["static-str-2px", 'styled.button`&:focus { outline: none; box-shadow: 0 0 0 ${"2px"} var(--accent); }`;\n', 0],
+        ["static-str-0px", 'styled.button`&:focus { outline: none; box-shadow: 0 0 0 ${"0px"} #2563eb; }`;\n', 1],
+        ["four-zeros-color", "styled.button`&:focus { outline: none; box-shadow: 0 0 0 0 ${p => p.color}; }`;\n", 1],
+        ["two-zeros-color", "styled.button`&:focus { outline: none; box-shadow: 0 0 ${p => p.color}; }`;\n", 1],
+      ]) {
+        const bsRes = scanUiContent(src, `r90-bs-${label}.tsx`, { tier: "floor" });
+        assert.equal(bsRes.counts.floor, expectFloor, `R90 A3-M4 (${label}): expected floor=${expectFloor}, got ${JSON.stringify(bsRes.active)}`);
+      }
+
+      // R90 A2-M5: tokenized TW arbitrary color in dsaf-hook
+      const r90TwTok = scanUiContent(
+        'export const Ok = () => <div className="bg-[var(--a,#ff00aa)] text-[hsl(var(--primary,#ff00aa))]" />;\n',
+        "r90-tw-tok.tsx",
+        { tier: "all" }
+      );
+      assert.equal(r90TwTok.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 0);
+      assert.equal(r90TwTok.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 0);
+
+      const r90TwBad = scanUiContent(
+        'export const Bad = () => <div className="bg-[linear-gradient(var(--a),#ff00aa)]" />;\n',
+        "r90-tw-bad.tsx",
+        { tier: "all" }
+      );
+      assert.equal(r90TwBad.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 1);
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

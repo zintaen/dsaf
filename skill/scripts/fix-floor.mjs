@@ -1123,10 +1123,8 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           const nextNonWs = /^\s*(\S?)/.exec(restInBody)?.[1] || "";
           const terminatedHere = nextNonWs === ";" || nextNonWs === "";
           const prop = m[1].toLowerCase();
-          const valStartAbs = bodyOffset + m.index + m[0].indexOf(m[2]);
-          const valEndAbs = bodyOffset + m.index + m[0].length;
-          const rawValSlice = raw.slice(valStartAbs, valEndAbs);
-          const hasDynamicInterp = Boolean(slice.isJsxStyle) && /\$\{/.test(rawValSlice);
+          const rawMatchSlice = raw.slice(bodyOffset + m.index, bodyOffset + m.index + m[0].length);
+          const hasDynamicInterp = Boolean(slice.isJsxStyle) && /\$\{/.test(rawMatchSlice);
           const val = blk.body.slice(m.index + m[0].indexOf(m[2]), m.index + m[0].length).trim();
           let replacement = null;
           if (!hasDynamicInterp && terminatedHere) {
@@ -4081,6 +4079,23 @@ function runSelfTest() {
       const r87RealVwPlan = planFloorFixes(r87RealVwFile);
       assert.equal(r87RealVwPlan.beforeFloor, 1);
       assert.equal(r87RealVwPlan.manualSkipped.length, 1);
+
+      // Round 90 A3-H1: <style jsx> dynamic ${...} interpolation at start of transition value must be skipped (never corrupt JSX)
+      const r90DynTransFile = join(r72Dir, "r90-dyn-trans.tsx");
+      const r90DynTransSrc =
+        'export const T = ({ cond, anim }: any) => (\n  <style jsx>{`\n    .t2 { transition: ${cond && "all"}; }\n    .t1 { transition: ${anim ? "all" : "opacity"} 200ms; }\n  `}</style>\n);\n';
+      writeFileSync(r90DynTransFile, r90DynTransSrc);
+      const r90DynRes = applyFloorFixes(r90DynTransFile, { dryRun: false });
+      assert.equal(r90DynRes.patchesApplied, 0, "R90 A3-H1: dynamic transition interpolations must not be auto-edited");
+      assert.equal(r90DynRes.manualSkipped.length, 2, `R90 A3-H1: expected 2 manual skips, got ${JSON.stringify(r90DynRes.manualSkipped)}`);
+      assert.ok(r90DynRes.manualSkipped.every((s) => /dynamic template interpolation/i.test(s.reason)));
+      assert.equal(readFileSync(r90DynTransFile, "utf8"), r90DynTransSrc);
+
+      const r90StaticTransFile = join(r72Dir, "r90-static-trans.tsx");
+      writeFileSync(r90StaticTransFile, 'export const S = () => (<style jsx>{`.t3 { transition: all 200ms; }`}</style>);\n');
+      const r90StaticRes = applyFloorFixes(r90StaticTransFile, { dryRun: false });
+      assert.equal(r90StaticRes.patchesApplied, 1);
+      assert.equal(r90StaticRes.afterFloor, 0);
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");
