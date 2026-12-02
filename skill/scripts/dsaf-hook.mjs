@@ -53,6 +53,7 @@ import {
   stripCssCommentsInTemplatePreservingLines,
   stripTokenBlocksPreservingLines,
   stripTrailingTsCastEnd as ciStripTrailingTsCastEnd,
+  transformStyleJsxCssSpansPreservingJs,
 } from "./ci-report.mjs";
 
 export { maskCssQuotedStringsPreservingLines };
@@ -494,7 +495,9 @@ function maskSvgAndStyleTokens(raw, isStyle, markupOpts = null, markupCtx = null
   const chars = clean.split("");
   const ctx = markupCtx || scanMarkupContexts(clean, markupOpts || {});
   for (const blk of extractRealStyleBlocks(clean, ctx, markupOpts || {})) {
-    const strippedStyle = stripTokenBlocksPreservingLines(cleanStyleBlockTextPreservingLines(blk.text, blk.isJsxStyle));
+    const strippedStyle = blk.isDangerousHtml
+      ? transformStyleJsxCssSpansPreservingJs(blk.text, stripTokenBlocksPreservingLines)
+      : stripTokenBlocksPreservingLines(cleanStyleBlockTextPreservingLines(blk.text, blk.isJsxStyle));
     for (let k = 0; k < strippedStyle.length && blk.bodyStart + k < blk.bodyEnd; k++) {
       chars[blk.bodyStart + k] = strippedStyle[k];
     }
@@ -4435,8 +4438,10 @@ export function buildTailwindScanSurfacePreservingLines(surface, isStyle = false
         if (chars[start + k] !== "\n" && txt[k] !== " ") chars[start + k] = txt[k];
       }
     };
-    for (const [s0, e0] of styleTagRanges || []) {
-      copySlice(s0, e0, extractApplyOnlyPreservingLines(s.slice(s0, e0)));
+    for (const rangeEntry of styleTagRanges || []) {
+      const [s0, e0, isJsxStyle] = rangeEntry;
+      const rawSeg = isJsxStyle ? cleanStyleBlockTextPreservingLines(s.slice(s0, e0), true) : s.slice(s0, e0);
+      copySlice(s0, e0, extractApplyOnlyPreservingLines(rawSeg));
     }
     for (const sp of extractTailwindClassSpans(s, { ...opts, markupCtx: ctx, includeAllCvaArgs: true })) {
       if (sp.contentStart >= 0 && sp.contentEnd > sp.contentStart) {
@@ -10120,11 +10125,57 @@ export function scanUiContent(raw, filePath, options = {}) {
       // B. Native HTML/Vue/Svelte inline `style="..."` and `css="..."` attributes
       const externalBlocks = Array.isArray(options.externalCssBlocks) ? options.externalCssBlocks : [];
       const noopSafeFocus = () => false;
+      const stripInlineAttrCssCommentsPreservingLines = (attrVal, allowBraces) => {
+        const sAttr = String(attrVal || "");
+        const charsAttr = sAttr.split("");
+        let aq = null;
+        for (let ai = 0; ai < sAttr.length; ai++) {
+          const ac = sAttr[ai];
+          if (aq) {
+            if (ac === "\\" && ai + 1 < sAttr.length) {
+              ai++;
+              continue;
+            }
+            if (allowBraces && ac === "{") {
+              const eb = findBal(sAttr, ai, "{", "}");
+              if (eb !== -1) {
+                ai = eb;
+                continue;
+              }
+            }
+            if (ac === aq || ac === "\n") aq = null;
+            continue;
+          }
+          if (ac === "\\" && ai + 1 < sAttr.length) {
+            ai++;
+            continue;
+          }
+          if (allowBraces && ac === "{") {
+            const eb = findBal(sAttr, ai, "{", "}");
+            if (eb !== -1) {
+              ai = eb;
+              continue;
+            }
+          }
+          if (ac === '"' || ac === "'") {
+            aq = ac;
+            continue;
+          }
+          if (ac === "/" && sAttr[ai + 1] === "*") {
+            const ce = sAttr.indexOf("*/", ai + 2);
+            const stopC = ce === -1 ? sAttr.length : ce + 2;
+            maskRangePreservingLines(charsAttr, ai, stopC);
+            ai = stopC - 1;
+          }
+        }
+        return charsAttr.join("");
+      };
       for (const am of nonStyleClean.matchAll(/(?<![a-zA-Z0-9_:-])style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
         if (!isRealOpenTagAttrPos(am.index)) continue;
-        const val = am[1] !== undefined ? am[1] : am[2];
+        const rawVal = am[1] !== undefined ? am[1] : am[2];
         const qChar = am[1] !== undefined ? '"' : "'";
         const valStart = am.index + am[0].indexOf(qChar) + 1;
+        const val = stripInlineAttrCssCommentsPreservingLines(rawVal, Boolean(markupOpts?.braceExprs));
         if (!val.includes("{")) {
           const cleanedDecl = blankCssCustomPropDeclsPreservingLines(val);
           checkCssDeclsFloor(cleanedDecl, valStart, "", { inKeyframes: false, inStartingStyle: false }, noopSafeFocus);
@@ -10458,7 +10509,9 @@ export function scanUiContent(raw, filePath, options = {}) {
       const nvChars = surface.split("");
       reflexSurfCtx = surface === cleanComments ? fullMarkupCtx : scanMarkupContexts(surface, markupOpts);
       for (const blk of extractRealStyleBlocks(surface, reflexSurfCtx, markupOpts)) {
-        const sliceRep = blankCssCustomPropDeclsPreservingLines(surface.slice(blk.bodyStart, blk.bodyEnd));
+        const sliceRep = blk.isDangerousHtml
+          ? transformStyleJsxCssSpansPreservingJs(blk.text, blankCssCustomPropDeclsPreservingLines)
+          : blankCssCustomPropDeclsPreservingLines(surface.slice(blk.bodyStart, blk.bodyEnd));
         for (let k = 0; k < sliceRep.length && blk.bodyStart + k < blk.bodyEnd; k++) {
           nvChars[blk.bodyStart + k] = sliceRep[k];
         }
@@ -10541,7 +10594,7 @@ export function scanUiContent(raw, filePath, options = {}) {
     if (!isStyle) {
       const twSurfCtx = reflexSurfCtx || (surface === cleanComments ? fullMarkupCtx : scanMarkupContexts(surface, markupOpts));
       for (const blk of extractRealStyleBlocks(surface, twSurfCtx, markupOpts)) {
-        styleTagRanges.push([blk.bodyStart, blk.bodyEnd]);
+        styleTagRanges.push([blk.bodyStart, blk.bodyEnd, Boolean(blk.isDangerousHtml)]);
       }
       for (const tr of findCssInJsTemplateRanges(surface, twSurfCtx, markupOpts)) {
         styleTagRanges.push([tr.contentStart, tr.contentEnd]);
@@ -15122,6 +15175,75 @@ function runSelfTest() {
         ).counts.floor,
         1,
         "R70 #3 negative: escaped quotes in sibling class string must not hide !focus-visible:ring-0"
+      );
+
+      // Round 71 (#2 React <style dangerouslySetInnerHTML>, #3/#4 CSS block comments in custom props and inline styles):
+      const r71DangerRes = scanUiContent(
+        [
+          "export const S = ({ cond }: any) => (",
+          "  <>",
+          "    <style",
+          "      dangerouslySetInnerHTML={{",
+          "        __html: `",
+          "          :root { --brand: #112233; --dyn: ${'#445566'}; }",
+          "          /* #999999 !important */",
+          '          #hero { background: url(https://example.com/#aaa); content: "#bbb !important"; --local: #223344; color: #ff0000 !important; transition: all 0.2s; width: 100vw; }',
+          "          .btn:focus { outline: none; }",
+          "          .tw { @apply bg-[#00ff00]; }",
+          "        `,",
+          "      }}",
+          "    />",
+          '    <style dangerouslySetInnerHTML={{ __html: cond ? ".p { color: #123456; }" : ".q { border-color: #654321; }" }}></style>',
+          "  </>",
+          ");",
+        ].join("\n") + "\n",
+        "r71-danger.tsx",
+        { tier: "all" }
+      );
+      assert.equal(r71DangerRes.counts.floor, 3, "R71 #2: must catch transition-all, 100vw, and outline:none inside dangerouslySetInnerHTML");
+      const r71Hex = r71DangerRes.active.filter((f) => f.ruleId === "dsaf/hardcoded-color");
+      const r71Imp = r71DangerRes.active.filter((f) => f.ruleId === "dsaf/important-override");
+      const r71Tw = r71DangerRes.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary");
+      assert.equal(r71Hex.length, 3, `R71 #2: expected only #ff0000, #123456, #654321; got ${JSON.stringify(r71Hex)}`);
+      assert.equal(r71Imp.length, 1, "R71 #2: must catch only real !important, not comment or content string");
+      assert.equal(r71Tw.length, 1, "R71 #2: must catch @apply bg-[#00ff00]");
+
+      assert.equal(
+        scanUiContent('<div style="/* --x: */ color: #ff0000;" />\n', "r71-cmt-prop.html", { tier: "all" }).active.filter(
+          (f) => f.ruleId === "dsaf/hardcoded-color"
+        ).length,
+        1,
+        "R71 #3: commented /* --x: */ must not blank following color: #ff0000"
+      );
+      assert.equal(
+        scanUiContent('<div style="--x: /* ; */ #ff0000; color: var(--x);" />\n', "r71-cmt-semi.html", { tier: "all" }).counts.reflex,
+        0,
+        "R71 #3: semicolon inside CSS comment in custom prop value must blank entire declaration"
+      );
+      assert.equal(
+        scanUiContent('<div style="/* \' */ --x: #ff0000; color: var(--x);" />\n', "r71-cmt-quote.html", { tier: "all" }).counts.reflex,
+        0
+      );
+      assert.equal(
+        scanUiContent('<div style="/* #ff0000 !important width: 100vw; transition: all 0.2s; */ color: var(--ink);" />\n', "r71-inline-cmt.html", {
+          tier: "all",
+        }).active.length,
+        0,
+        "R71 #4: commented hex, !important, and Floor props inside HTML style='' must produce 0 findings"
+      );
+      assert.equal(
+        scanUiContent('<div style="/* { #ff0000 !important } */ color: {c}" />\n', "r71-svelte-cmt.svelte", { tier: "all" }).active.length,
+        0,
+        "R71 #4: Svelte style attribute CSS comment containing { and !important must produce 0 findings"
+      );
+      assert.equal(
+        scanUiContent(
+          'export const A = ({ cond }: any) => <><div style={{ color: "/* #ff0000 !important */ var(--ink)" }} /><div style={`/* ${cond ? "#ff0000" : ""} !important */ color: var(--ink)`} /></>;\n',
+          "r71-jsx-cmt.tsx",
+          { tier: "all" }
+        ).active.length,
+        0,
+        "R71 #4: React style={{}} / style={} string and template CSS comments (including ${} inside /* */) must produce 0 findings"
       );
     }
 

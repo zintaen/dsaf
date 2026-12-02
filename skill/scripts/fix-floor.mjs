@@ -14,7 +14,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { cleanStyleBlockTextPreservingLines, exitAfterStdoutFlush, extractRealStyleBlocks, isDirectCliEntry, maskCssUrlsPreservingLines, maskRangePreservingLines, offsetToLine, splitTopLevelCommas, stripCommentsPreservingLines } from "./ci-report.mjs";
+import { cleanStyleBlockTextPreservingLines, exitAfterStdoutFlush, extractRealStyleBlocks, findStyleJsxSingleLineStringSpans, isDirectCliEntry, maskCssUrlsPreservingLines, maskRangePreservingLines, offsetToLine, splitTopLevelCommas, stripCommentsPreservingLines } from "./ci-report.mjs";
 import {
   analyzeTailwindOutline,
   checkTarget,
@@ -783,7 +783,11 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       continue;
     }
     const effectiveMissingFv = canRewriteSelector ? unblockedMissingFv : missingFv;
-    const fvSep = opts.isSingleLineJsString ? " " : `\n${indent}`;
+    const localEnd = blockEndAbs - baseOffset;
+    const inSingleLineJsStr =
+      Boolean(opts.isSingleLineJsString) ||
+      (Array.isArray(opts.jsStringSpans) && opts.jsStringSpans.some(([s0, e0]) => localEnd >= s0 && localEnd <= e0));
+    const fvSep = inSingleLineJsStr ? " " : `\n${indent}`;
     const fvRule = `${fvSep}${effectiveMissingFv.join(", ")} { outline: 2px solid var(--focus, currentColor); outline-offset: 2px; }`;
     if (canRewriteSelector) {
       edits.push({
@@ -896,12 +900,14 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     for (const blk of extractRealStyleBlocks(cleanComments, null, markupOpts)) {
       const jsxStyleTrim = blk.isJsxStyle ? blk.text.replace(/^\s*\{\s*/, "") : "";
       const isSingleLineJsString = Boolean(blk.isJsxStyle && (jsxStyleTrim.startsWith('"') || jsxStyleTrim.startsWith("'")));
+      const jsStringSpans = blk.isJsxStyle ? findStyleJsxSingleLineStringSpans(blk.text) : [];
       cssSlices.push({
         text: cleanStyleBlockTextPreservingLines(blk.text, blk.isJsxStyle),
         baseOffset: blk.bodyStart,
         isScoped: Boolean(blk.isScoped),
         isJsxStyle: Boolean(blk.isJsxStyle),
         isSingleLineJsString,
+        jsStringSpans,
       });
       styleRanges.push([blk.openStart, blk.closeEnd]);
     }
@@ -1361,6 +1367,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         docBlocks: slice.isScoped ? [...allScopedDocBlocks, ...allUnscopedDocBlocks] : allUnscopedDocBlocks,
         checker: isSelectorSafeForOutlineNone,
         isSingleLineJsString: Boolean(slice.isSingleLineJsString),
+        jsStringSpans: slice.jsStringSpans || [],
         isJsxStyle: Boolean(slice.isJsxStyle),
       });
       edits.push(...fPlan.edits);
@@ -3451,6 +3458,40 @@ function runSelfTest() {
       assert.equal(r69ChipRes.afterFloor, 0);
       assert.equal(r69ChipRes.patchesApplied, 1);
       assert.equal(readFileSync(r69ChipCss, "utf8"), ".chip:focus:not(:focus-visible) { outline: none; }\n");
+
+      // Round 71 (#1 single-line JS string newline safety across conditional/logical/parenthesized/template/dangerouslySetInnerHTML <style>):
+      const r71Dir = join(scratch, "r71-js-string-fv");
+      mkdirSync(r71Dir, { recursive: true });
+      const r71Cases = [
+        ["conditional <style jsx>", '<style jsx>{a ? ".btn:focus { outline: none; }" : ""}</style>\n', /^<style\b[^>]*>\{([\s\S]*)\}<\/style>$/],
+        ["logical <style jsx global>", "<style jsx global>{a && '.btn:focus { outline: none; }'}</style>\n", /^<style\b[^>]*>\{([\s\S]*)\}<\/style>$/],
+        ["parenthesized <style>", '<style>{(".btn:focus { outline: none; }")}</style>\n', /^<style\b[^>]*>\{([\s\S]*)\}<\/style>$/],
+        [
+          "template interpolation single-line JS string",
+          '<style jsx>{`.other { color: var(--ink); }\n  ${a ? ".btn:focus { outline: none; }" : ""}`}</style>\n',
+          /^<style\b[^>]*>\{([\s\S]*)\}<\/style>$/,
+        ],
+        [
+          "<style dangerouslySetInnerHTML>",
+          '<style dangerouslySetInnerHTML={{ __html: a ? ".btn:focus { outline: none; }" : ".x { width: 100vw; }" }} />\n',
+          /^<style dangerouslySetInnerHTML=\{([\s\S]*)\} \/>$/,
+        ],
+      ];
+      for (let idx = 0; idx < r71Cases.length; idx++) {
+        const [label, src, wrapRe] = r71Cases[idx];
+        const fPath = join(r71Dir, `case-${idx}.tsx`);
+        writeFileSync(fPath, src);
+        const res = applyFloorFixes(fPath, { dryRun: false });
+        assert.ok(res.beforeFloor >= 1, `R71 #1 (${label}): must detect Floor issue before fix`);
+        assert.equal(res.afterFloor, 0, `R71 #1 (${label}): must leave afterFloor=0`);
+        const afterTxt = readFileSync(fPath, "utf8").trim();
+        const exprM = wrapRe.exec(afterTxt);
+        assert.ok(exprM, `R71 #1 (${label}): expected wrapped <style> expression`);
+        assert.doesNotThrow(
+          () => new Function("a", `return (${exprM[1]});`),
+          `R71 #1 (${label}): patched JSX style expression must remain syntactically valid JS without raw string newlines: ${afterTxt}`
+        );
+      }
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

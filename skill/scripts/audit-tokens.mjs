@@ -51,6 +51,7 @@ import {
   stripCssCommentsInTemplatePreservingLines,
   stripTokenBlocksPreservingLines,
   stripTrailingTsCastEnd,
+  transformStyleJsxCssSpansPreservingJs,
 } from "./ci-report.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 
@@ -3035,14 +3036,25 @@ function maskNonColorHashContextsPreservingLines(src, isStyle, styleRanges = [],
     return maskCssQuotedStringsPreservingLines(chars.join(""));
   } else {
     for (const r of embeddedRanges) {
-      const maskedCss = maskCssQuotedStringsPreservingLines(chars.slice(r.start, r.end).join(""));
-      for (let k = 0; k < maskedCss.length && r.start + k < r.end; k++) chars[r.start + k] = maskedCss[k];
+      if (r.isDangerousHtml) {
+        const maskedDanger = transformStyleJsxCssSpansPreservingJs(chars.slice(r.start, r.end).join(""), (css) => {
+          const m = maskCssQuotedStringsPreservingLines(maskCssUrlsPreservingLines(css));
+          const arr = m.split("");
+          maskCssSelectorHeadersInRange(arr, m, 0, m.length);
+          return arr.join("");
+        });
+        for (let k = 0; k < maskedDanger.length && r.start + k < r.end; k++) chars[r.start + k] = maskedDanger[k];
+      } else {
+        const maskedCss = maskCssQuotedStringsPreservingLines(chars.slice(r.start, r.end).join(""));
+        for (let k = 0; k < maskedCss.length && r.start + k < r.end; k++) chars[r.start + k] = maskedCss[k];
+      }
     }
     for (const r of cssInJsRanges) {
       const maskedCss = maskCssTemplateStringsPreservingLines(chars.slice(r.start, r.end).join(""));
       for (let k = 0; k < maskedCss.length && r.start + k < r.end; k++) chars[r.start + k] = maskedCss[k];
     }
     for (const r of styleRanges) {
+      if (r.isDangerousHtml) continue;
       maskCssSelectorHeadersInRange(chars, src, r.start, r.end);
     }
     for (const m of src.matchAll(/\b(?:href|to|src|action|xlink:href)\s*=\s*(?:\{\s*)?(["'`])[^"'`]*#[^"'`]*\1(?:\s*\})?/gi)) {
@@ -4817,9 +4829,12 @@ export function scanTarget(targetPath, options = {}) {
       const styleMarkupCtx = scanMarkupContexts(linePreservingSurface, markupOpts);
       for (const blk of extractRealStyleBlocks(linePreservingSurface, styleMarkupCtx, markupOpts)) {
         const inner = cleanStyleBlockTextPreservingLines(blk.text, blk.isJsxStyle);
-        embeddedStyleRanges.push({ start: blk.bodyStart, end: blk.bodyEnd });
+        const isDng = Boolean(blk.isDangerousHtml);
+        embeddedStyleRanges.push({ start: blk.bodyStart, end: blk.bodyEnd, isDangerousHtml: isDng });
         for (const tv of extractAtThemeVars(inner)) themeVars.add(tv);
-        const strippedInner = stripTokenBlocksPreservingLines(inner);
+        const strippedInner = isDng
+          ? transformStyleJsxCssSpansPreservingJs(blk.text, stripTokenBlocksPreservingLines)
+          : stripTokenBlocksPreservingLines(inner);
         for (let k = 0; k < strippedInner.length && blk.bodyStart + k < blk.bodyEnd; k++) {
           surfChars[blk.bodyStart + k] = strippedInner[k];
         }
@@ -4851,7 +4866,10 @@ export function scanTarget(targetPath, options = {}) {
       const nvMarkupCtx = scanMarkupContexts(linePreservingSurface, markupOpts);
       const nvChars = linePreservingSurface.split("");
       for (const r of embeddedStyleRanges) {
-        const sliceRep = blankCssCustomPropDeclsPreservingLines(linePreservingSurface.slice(r.start, r.end));
+        const seg = linePreservingSurface.slice(r.start, r.end);
+        const sliceRep = r.isDangerousHtml
+          ? transformStyleJsxCssSpansPreservingJs(seg, blankCssCustomPropDeclsPreservingLines)
+          : blankCssCustomPropDeclsPreservingLines(seg);
         for (let k = 0; k < sliceRep.length && r.start + k < r.end; k++) nvChars[r.start + k] = sliceRep[k];
       }
       for (const attrMatch of linePreservingSurface.matchAll(/(?<![a-zA-Z0-9_:-])style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
@@ -4885,7 +4903,8 @@ export function scanTarget(targetPath, options = {}) {
       });
       const refChars = maskedRefs.split("");
       for (const r of embeddedStyleRanges) {
-        const rep = maskCssQuotedStringsPreservingLines(linePreservingNonVar.slice(r.start, r.end));
+        const seg = linePreservingNonVar.slice(r.start, r.end);
+        const rep = r.isDangerousHtml ? cleanStyleBlockTextPreservingLines(seg, true, true) : maskCssQuotedStringsPreservingLines(seg);
         for (let k = 0; k < rep.length && r.start + k < r.end; k++) refChars[r.start + k] = rep[k];
       }
       for (const r of cssInJsRanges) {
@@ -4952,7 +4971,7 @@ export function scanTarget(targetPath, options = {}) {
       twInputSurface,
       isStyle,
       markupOpts,
-      embeddedStyleRanges.map((r) => [r.start, r.end])
+      embeddedStyleRanges.map((r) => [r.start, r.end, Boolean(r.isDangerousHtml)])
     );
     const nonTwChars = linePreservingNonVar.split("");
     for (const m of twScanSurface.matchAll(twArbColorRe)) {
@@ -8812,6 +8831,37 @@ function runSelfTest() {
         false,
         "R70 #5: symlinked production files inside demos/ must not appear in demoFilesSkipped"
       );
+
+      // Round 71 (#2 React <style dangerouslySetInnerHTML>, #3/#4 CSS block comments in custom props and inline styles):
+      const r71Dir = join(scratch, "r71-danger-style");
+      mkdirSync(r71Dir, { recursive: true });
+      writeFileSync(
+        join(r71Dir, "tokens.tokens.json"),
+        JSON.stringify({ color: { brand: { $type: "color", $value: "#1d4ed8" } } })
+      );
+      writeFileSync(
+        join(r71Dir, "StyleCard.tsx"),
+        [
+          "export const StyleCard = () => (",
+          "  <>",
+          "    <style",
+          "      dangerouslySetInnerHTML={{",
+          "        __html: `",
+          "          :root { --brand: #112233; }",
+          "          /* #999999 !important */",
+          '          #hero { background: url(https://example.com/#aaa); content: "#bbb !important"; --local: #223344; color: #ff0000 !important; border-color: var(--brand); }',
+          "        `,",
+          "      }}",
+          "    />",
+          '    <div style="/* --x: */ color: #00ff00;" />',
+          '    <div style="--x: /* ; */ #123456; /* #abcdef !important */ color: var(--brand);" />',
+          "  </>",
+          ");",
+        ].join("\n") + "\n"
+      );
+      const r71Scan = scanTarget(r71Dir);
+      assert.equal(r71Scan.drift.hardcodedColorHits, 2, "R71 #2-#4: only #ff0000 inside dangerouslySetInnerHTML and #00ff00 after /* --x: */ must report");
+      assert.equal(r71Scan.drift.importantOverrides, 1, "R71 #2/#4: only real !important inside dangerouslySetInnerHTML must report");
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

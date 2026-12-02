@@ -1985,7 +1985,9 @@ async function auditShellContract(page) {
       if (init.state === null) document.documentElement.removeAttribute("data-uxs-state");
       else document.documentElement.setAttribute("data-uxs-state", init.state);
       const curPins = document.documentElement.getAttribute("data-uxs-pins");
-      if (curPins !== init.pins) {
+      const wantPinsOn = init.pins === "on";
+      const curPinsOn = curPins === "on";
+      if (curPinsOn !== wantPinsOn) {
         const pBtn = document.querySelector('#uxs-pins-btn, [data-uxs-group="pins"] button');
         if (pBtn instanceof HTMLElement) pBtn.click();
       }
@@ -4991,6 +4993,16 @@ async function runSelfTest() {
         tableOverflows: [],
       });
       assert.equal(stFails.length, 2, "R57 A3-M4: validateShellStateSnapshot must catch mismatched data-uxs-state and canvas spills");
+    }
+
+    // R71 (#5 pins restore must compare boolean active state instead of curPins !== init.pins when data-uxs-pins is absent):
+    {
+      const rtSource = readFileSync(rtSelfPath, "utf8");
+      assert.match(
+        rtSource,
+        /const wantPinsOn = init\.pins === "on";\s*const curPinsOn = curPins === "on";\s*if \(curPinsOn !== wantPinsOn\)/,
+        "R71 #5: auditShellContract pins cleanup must compare boolean 'on' state so init.pins===null does not toggle pins on"
+      );
     }
   } finally {
     rmSync(scratch, { recursive: true, force: true });
