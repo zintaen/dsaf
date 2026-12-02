@@ -4400,12 +4400,12 @@ export function extractClassAttributes(src, options = {}) {
           if (acIdx === -1) continue;
           const aKey = unwrapStaticJsPropKey(s.slice(aeL, acIdx));
           if (aKey === "class" || aKey === "className") {
-            scanCvaVariantArg(acIdx + 1, aeR, baseSib, false);
+            emitExprLits(collectExprLits(acIdx + 1, aeR), baseSib);
           }
         }
       }
     };
-    const scanCvaVariantArg = (ns, ne, baseSib, isTopConfig = false) => {
+    const unwrapCvaSpan = (ns, ne) => {
       let l = ns;
       let r = ne;
       while (true) {
@@ -4423,30 +4423,82 @@ export function extractClassAttributes(src, options = {}) {
         }
         break;
       }
+      return [l, r];
+    };
+    const collectStaticObjEntries = (ol, or) => {
+      const ents = [];
+      for (const [es, ee] of splitTopLevelSpan(ol + 1, or - 1, ",")) {
+        let eL = es;
+        let eR = ee;
+        while (eL < eR && /\s/.test(s[eL])) eL++;
+        while (eR > eL && /\s/.test(s[eR - 1])) eR--;
+        if (eL >= eR || s.startsWith("...", eL)) continue;
+        const cIdx = findTopLevelColonInSpan(eL, eR);
+        if (cIdx === -1) continue;
+        ents.push({ rawKey: unwrapStaticJsPropKey(s.slice(eL, cIdx)), cIdx, eR });
+      }
+      return ents;
+    };
+    const extractTvSlotNames = (slotsEnt) => {
+      const slotNames = new Set();
+      if (!slotsEnt) return slotNames;
+      const [sl, sr] = unwrapCvaSpan(slotsEnt.cIdx + 1, slotsEnt.eR);
+      if (sl < sr && s[sl] === "{" && findBalancedDelimEnd(sl, "{", "}") === sr - 1) {
+        for (const se of collectStaticObjEntries(sl, sr)) {
+          if (se.rawKey) slotNames.add(se.rawKey);
+        }
+      }
+      return slotNames;
+    };
+    const scanCvaVariantArg = (ns, ne, baseSib, isTopConfig = false, mapDepth = 0, tvSlotInfo = null) => {
+      const [l, r] = unwrapCvaSpan(ns, ne);
       if (l >= r) return;
       if (s[l] === "{" && findBalancedDelimEnd(l, "{", "}") === r - 1) {
-        for (const [es, ee] of splitTopLevelSpan(l + 1, r - 1, ",")) {
-          let eL = es;
-          let eR = ee;
-          while (eL < eR && /\s/.test(s[eL])) eL++;
-          while (eR > eL && /\s/.test(s[eR - 1])) eR--;
-          if (eL >= eR || s.startsWith("...", eL)) continue;
-          const cIdx = findTopLevelColonInSpan(eL, eR);
-          if (cIdx === -1) continue;
-          const rawKey = unwrapStaticJsPropKey(s.slice(eL, cIdx));
-          if (isTopConfig && rawKey === "defaultVariants") continue;
-          if (isTopConfig && (rawKey === "compoundVariants" || rawKey === "compoundSlots")) {
-            scanCompoundArr(cIdx + 1, eR, baseSib);
-            continue;
+        const ents = collectStaticObjEntries(l, r);
+        if (isTopConfig) {
+          const slotNames = extractTvSlotNames(ents.find((e) => e.rawKey === "slots"));
+          const hasExtend = ents.some((e) => e.rawKey === "extend");
+          const nextSlotInfo = tvSlotInfo || (slotNames.size > 0 || hasExtend ? { slotNames, hasExtend } : null);
+          for (const ent of ents) {
+            if (ent.rawKey === "defaultVariants" || ent.rawKey === "extend") continue;
+            if (ent.rawKey === "base") {
+              emitExprLits(collectExprLits(ent.cIdx + 1, ent.eR), baseSib);
+            } else if (ent.rawKey === "compoundVariants" || ent.rawKey === "compoundSlots") {
+              scanCompoundArr(ent.cIdx + 1, ent.eR, baseSib);
+            } else if (ent.rawKey === "slots") {
+              scanCvaVariantArg(ent.cIdx + 1, ent.eR, baseSib, false, 1, null);
+            } else if (ent.rawKey === "variants") {
+              scanCvaVariantArg(ent.cIdx + 1, ent.eR, baseSib, false, 2, nextSlotInfo);
+            } else {
+              emitExprLits(collectExprLits(ent.cIdx + 1, ent.eR), baseSib);
+            }
           }
-          scanCvaVariantArg(cIdx + 1, eR, baseSib, false);
+          return;
         }
-        return;
+        if (mapDepth > 0) {
+          for (const ent of ents) {
+            scanCvaVariantArg(ent.cIdx + 1, ent.eR, baseSib, false, mapDepth - 1, tvSlotInfo);
+          }
+          return;
+        }
+        if (tvSlotInfo) {
+          const looksLikeSlotMap =
+            (tvSlotInfo.slotNames.size > 0 && ents.some((e) => tvSlotInfo.slotNames.has(e.rawKey))) ||
+            (tvSlotInfo.hasExtend &&
+              ents.some((e) => {
+                const v = s.slice(e.cIdx + 1, e.eR).trim();
+                return /^["'`[]/.test(v) || /^(?:cn|clsx|cx|twMerge|twJoin|classNames|classnames)\b/.test(v);
+              }));
+          if (looksLikeSlotMap) {
+            for (const ent of ents) {
+              emitExprLits(collectExprLits(ent.cIdx + 1, ent.eR), baseSib);
+            }
+            return;
+          }
+        }
       }
       if (s[l] === "[" && findBalancedDelimEnd(l, "[", "]") === r - 1) {
-        for (const [es, ee] of splitTopLevelSpan(l + 1, r - 1, ",")) {
-          scanCvaVariantArg(es, ee, baseSib, false);
-        }
+        emitExprLits(collectExprLits(l, r), baseSib);
         return;
       }
       emitExprLits(collectExprLits(l, r), baseSib);
@@ -4464,49 +4516,29 @@ export function extractClassAttributes(src, options = {}) {
       const isCva = hm[1] === "cva";
       const isTv = hm[1] === "tv";
       if ((isTv || (isCva && args.length === 1)) && args.length > 0) {
-        let tl = args[0][0];
-        let tr = args[0][1];
-        while (true) {
-          while (tl < tr && /\s/.test(s[tl])) tl++;
-          while (tr > tl && /\s/.test(s[tr - 1])) tr--;
-          const nextTr = ciStripTrailingTsCastEnd(s, tl, tr, (s0, oi, oc, cc) => findBalancedDelimEnd(oi, oc, cc));
-          if (nextTr !== tr) {
-            tr = nextTr;
-            continue;
-          }
-          if (tl < tr && s[tl] === "(" && findBalancedDelimEnd(tl, "(", ")") === tr - 1) {
-            tl++;
-            tr--;
-            continue;
-          }
-          break;
-        }
+        const [tl, tr] = unwrapCvaSpan(args[0][0], args[0][1]);
         const CVA_CONFIG_KEYS = new Set(["base", "variants", "defaultVariants", "compoundVariants", "compoundSlots", "slots"]);
         if (tl < tr && s[tl] === "{" && findBalancedDelimEnd(tl, "{", "}") === tr - 1) {
-          const topEnts = [];
-          for (const [es, ee] of splitTopLevelSpan(tl + 1, tr - 1, ",")) {
-            let eL = es;
-            let eR = ee;
-            while (eL < eR && /\s/.test(s[eL])) eL++;
-            while (eR > eL && /\s/.test(s[eR - 1])) eR--;
-            if (eL >= eR || s.startsWith("...", eL)) continue;
-            const cIdx = findTopLevelColonInSpan(eL, eR);
-            if (cIdx === -1) continue;
-            const rawKey = unwrapStaticJsPropKey(s.slice(eL, cIdx));
-            topEnts.push({ rawKey, cIdx, eR });
-          }
+          const topEnts = collectStaticObjEntries(tl, tr);
           if (isTv || topEnts.some((e) => CVA_CONFIG_KEYS.has(e.rawKey))) {
             const baseEnt = topEnts.find((e) => e.rawKey === "base");
             const baseGroup = baseEnt ? collectExprLits(baseEnt.cIdx + 1, baseEnt.eR) : [];
             const baseUncond = baseGroup.filter((x) => x.unconditional).map((x) => maskedLitText(x)).join(" ").trim();
             if (baseGroup.length > 0) emitExprLits(baseGroup, "");
             if (options.includeAllCvaArgs) {
+              const slotNames = extractTvSlotNames(topEnts.find((e) => e.rawKey === "slots"));
+              const hasExtend = topEnts.some((e) => e.rawKey === "extend");
+              const tvSlotInfo = isTv && (slotNames.size > 0 || hasExtend) ? { slotNames, hasExtend } : null;
               for (const ent of topEnts) {
-                if (ent.rawKey === "base" || ent.rawKey === "defaultVariants") continue;
+                if (ent.rawKey === "base" || ent.rawKey === "defaultVariants" || ent.rawKey === "extend") continue;
                 if (ent.rawKey === "compoundVariants" || ent.rawKey === "compoundSlots") {
                   scanCompoundArr(ent.cIdx + 1, ent.eR, baseUncond);
+                } else if (ent.rawKey === "slots") {
+                  scanCvaVariantArg(ent.cIdx + 1, ent.eR, baseUncond, false, 1, null);
+                } else if (ent.rawKey === "variants") {
+                  scanCvaVariantArg(ent.cIdx + 1, ent.eR, baseUncond, false, 2, tvSlotInfo);
                 } else {
-                  scanCvaVariantArg(ent.cIdx + 1, ent.eR, baseUncond, false);
+                  emitExprLits(collectExprLits(ent.cIdx + 1, ent.eR), baseUncond);
                 }
               }
             }
@@ -4521,7 +4553,7 @@ export function extractClassAttributes(src, options = {}) {
         const baseUncond = baseGroup.filter((x) => x.unconditional).map((x) => maskedLitText(x)).join(" ").trim();
         if (baseGroup.length > 0) emitExprLits(baseGroup, "");
         for (const [as, ae] of args.slice(1)) {
-          scanCvaVariantArg(as, ae, baseUncond, true);
+          scanCvaVariantArg(as, ae, baseUncond, true, 0, null);
         }
       } else {
         const argSlice = isCva ? args.slice(0, 1) : args;
@@ -10759,6 +10791,16 @@ export function scanUiContent(raw, filePath, options = {}) {
       }
       for (const [vs0, vs1] of vueStyleAttrSpans) {
         scanJsStyleObjectSpan(vs0, vs1);
+        for (const sp of collectTopLevelAttrCssStringSpans(nonStyleClean, vs0, vs1)) {
+          if (isAlreadyScannedStyledSpan(sp.fullStart, sp.fullEnd)) continue;
+          const afterTok = nonStyleClean.slice(sp.fullEnd, Math.min(nonStyleClean.length, sp.fullEnd + 8));
+          if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(nonStyleClean, sp.fullStart)) continue;
+          if (sp.isTemplate) {
+            scanCssTemplateSpanFloor(sp, { allowExternalFocus: false });
+          } else {
+            scanCssStringLiteralFloor(sp.start, sp.end, { allowExternalFocus: false, isJsString: true });
+          }
+        }
       }
       for (const dm of nonStyleClean.matchAll(/(?<![a-zA-Z0-9_-])style:(transition(?:-property)?|(?:min-|max-)?(?:width|inline-size)|outline(?:-(?:style|width|color))?)(?:\|important)?\s*=\s*(?:"([^"]*)"|'([^']*)'|\{)/gi)) {
         if (!isRealOpenTagAttrPos(dm.index)) continue;
@@ -15953,6 +15995,92 @@ function runSelfTest() {
         1,
         "R75 A2 #3 parity: non-config clsx object inside cva(...) must still be scanned"
       );
+
+      // Round 77 #1: Vue :style / v-bind:style Floor checks for bare CSS strings, templates, and array-of-string bindings
+      for (const vueFloorSrc of [
+        '<template><div :style="\'transition: all 0.2s\'">x</div></template>\n',
+        '<template><div :style="`width: 100vw; outline: none`">x</div></template>\n',
+        "<template><div v-bind:style=\"['transition: all', { width: '100vw' }]\">x</div></template>\n",
+      ]) {
+        const vueRes = scanUiContent(vueFloorSrc, "R77VueFloor.vue", { tier: "floor" });
+        assert.ok(vueRes.counts.floor >= 1, `R77 #1: expected Floor finding(s) in ${vueFloorSrc.trim()}`);
+      }
+      const r77VueArrRes = scanUiContent(
+        "<template><div v-bind:style=\"['transition: all', { width: '100vw' }]\">x</div></template>\n",
+        "R77VueArr.vue",
+        { tier: "floor" }
+      );
+      assert.equal(
+        r77VueArrRes.counts.floor,
+        2,
+        `R77 #1: expected exactly 2 Floor findings without double-counting object entries, got ${JSON.stringify(r77VueArrRes.active)}`
+      );
+      assert.equal(
+        scanUiContent(
+          '<template><div :style="{ \'transition: all\': false }">x</div></template>\n',
+          "R77VueObjKey.vue",
+          { tier: "floor" }
+        ).counts.floor,
+        0,
+        "R77 #1 negative: JS object key inside Vue :style must not trigger CSS Floor finding"
+      );
+
+      // Round 77 #2: cva/tv clsx-style conditional class object keys and array variants
+      const r77CvaCls = scanUiContent(
+        [
+          'export const a = cva("flex", {',
+          '  variants: { tone: { alert: ["p-2", { "transition-all": isReady }], warn: { "w-[100vw]": isReady } } },',
+          '  compoundVariants: [{ tone: "alert", class: { "outline-none": isReady } }],',
+          "});",
+          "",
+        ].join("\n"),
+        "r77-cva-clsx-vars.tsx",
+        { tier: "all" }
+      );
+      assert.equal(
+        r77CvaCls.counts.floor,
+        3,
+        `R77 #2: expected 3 Floor findings across array/object variant & compoundVariants clsx maps, got ${JSON.stringify(r77CvaCls.active)}`
+      );
+      const r77TvSlots = scanUiContent(
+        'export const b = tv({ slots: { base: "flex", icon: "w-4" }, variants: { size: { sm: { base: "bg-[#334455]", icon: { "p-[13px]": ok } } } } });\n',
+        "r77-tv-slots.tsx",
+        { tier: "all" }
+      );
+      assert.equal(
+        r77TvSlots.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length,
+        2,
+        "R77 #2: tv slots with clsx object must report 2 tailwind-arbitrary findings"
+      );
+      assert.equal(
+        scanUiContent(
+          'export const okCva = cva({ "bg-[#ff0000]": false });\nexport const okDef = cva("flex", { defaultVariants: { tone: "transition-all" } });\n',
+          "r77-cva-neg.tsx",
+          { tier: "all" }
+        ).active.length,
+        0,
+        "R77 #2 negative: falsy clsx key and defaultVariants must produce 0 findings"
+      );
+
+      // Round 77 #8: cross-tool waiver parity with guardrails for style="/* dsaf-ignore */", style:prop="/* dsaf-ignore */", and opening-line CSS-in-JS comments
+      for (const [waiveSrc, fn] of [
+        ['<div style="/* dsaf-ignore dsaf/hardcoded-color -- brand legacy hero */ color: #ff00aa;" />\n', "R77HtmlWaive.html"],
+        ['<div style:color="/* dsaf-ignore dsaf/hardcoded-color -- brand legacy hero */ #ff00aa" />\n', "R77SvelteWaive.svelte"],
+        ['const Box = styled.div`/* dsaf-ignore dsaf/hardcoded-color -- brand legacy hero */\n  color: #ff0000;\n`;\n', "r77-cssinjs-open.tsx"],
+      ]) {
+        const res = scanUiContent(waiveSrc, fn, { tier: "all", reportUnusedIgnores: true });
+        assert.equal(res.active.length, 0, `R77 #8 (${fn}): legitimate CSS waiver must waive finding: ${JSON.stringify(res.active)}`);
+        assert.equal(res.counts.waived, 1, `R77 #8 (${fn}): expected counts.waived === 1, got ${JSON.stringify(res)}`);
+        assert.equal(res.counts.unusedIgnores, 0, `R77 #8 (${fn}): expected 0 unusedIgnores`);
+      }
+      for (const [spoofSrc, fn] of [
+        ['export const Bad = () => <div style={{ color: "/* dsaf-ignore dsaf/hardcoded-color -- spoof */ #ff00aa" }} />;\n', "r77-spoof-jsx.tsx"],
+        ['<div style="content: \'/* dsaf-ignore dsaf/hardcoded-color -- spoof */\'; color: #ff00aa;" />\n', "R77SpoofCssStr.html"],
+      ]) {
+        const res = scanUiContent(spoofSrc, fn, { tier: "all", reportUnusedIgnores: true });
+        assert.equal(res.active.length, 1, `R77 #8 negative (${fn}): spoofed waiver must NOT waive #ff00aa`);
+        assert.equal(res.counts.waived, 0);
+      }
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");
