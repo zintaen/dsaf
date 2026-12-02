@@ -4656,8 +4656,9 @@ export function compareDefinedToShipped({ tokensArg, runtimePath, codeConnectDir
 
 export function renderMarkdown(res) {
   const s = res.summary;
-  const isDefinedToShipped = String(res.triangulationStatus || "").includes("Defined <-> Shipped");
-  const isTwoVertexFigma = String(res.triangulationStatus || "").startsWith("2-vertex") && !isDefinedToShipped;
+  const statusStr = String(res.triangulationStatus || "");
+  const isDefinedToShipped = statusStr.startsWith("2-vertex") && statusStr.includes("Defined <-> Shipped");
+  const isTwoVertexFigma = statusStr.startsWith("2-vertex") && !isDefinedToShipped;
   const mdCodeSpan = (raw, inTable = false) => {
     let text = String(raw ?? "").replace(/\r?\n+/g, " ");
     if (inTable) text = text.replace(/\|/g, "\\|");
@@ -4874,7 +4875,21 @@ function runSelfTest() {
     assert.equal(v3Diff.shippedSummary.shippedMatchedCount, 1);
     assert.equal(v3Diff.shippedSummary.shippedDriftCount, 1);
     assert.equal(v3Diff.shippedSummary.shippedDrift[0].shippedValue, "#ff0000");
-    assert.match(renderMarkdown(v3Diff), /Shipped Runtime Verification \(Vertex 3\)/);
+    const v3Md = renderMarkdown(v3Diff);
+    assert.match(v3Md, /Shipped Runtime Verification \(Vertex 3\)/);
+    // Round 80 #3: 3-vertex report must render 3-vertex heading, Triangulation Coverage, Design-Only/Code-Only, and Value Drift table
+    assert.match(v3Md, /^# DSAF 3-Vertex Figma Triangulation Report/m);
+    assert.doesNotMatch(v3Md, /2-Vertex Token Triangulation Report|Shipped Coverage:|Shipped-Only:/);
+    assert.match(v3Md, /\*\*Triangulation Coverage:\*\*/);
+    assert.match(v3Md, /\*\*Design-Only:\*\*|\*\*Code-Only:\*\*/);
+    const v3DriftInput = {
+      ...v3Diff,
+      summary: { ...v3Diff.summary, valueDriftCount: 1 },
+      valueDrift: [{ key: "color.brand.primary", figmaValue: "#1d4ed8", definedValue: "#1e40af" }],
+    };
+    const v3DriftMd = renderMarkdown(v3DriftInput);
+    assert.match(v3DriftMd, /^## Value Drift \(`Designed` vs `Defined`\)/m);
+    assert.match(v3DriftMd, /\| `color\.brand\.primary` \| `#1d4ed8` \| `#1e40af` \|/);
 
     // 4. 2-Vertex Defined <-> Shipped without Figma
     const twoVertex = compareDefinedToShipped({
@@ -4887,7 +4902,9 @@ function runSelfTest() {
     assert.equal(twoVertex.summary.matchedCount, 1);
     assert.equal(twoVertex.summary.valueDriftCount, 1);
     assert.equal(twoVertex.summary.definedNotShippedCount, 5);
-    assert.match(renderMarkdown(twoVertex), /2-Vertex Token Triangulation Report/);
+    const v2Md = renderMarkdown(twoVertex);
+    assert.match(v2Md, /2-Vertex Token Triangulation Report/);
+    assert.match(v2Md, /\*\*Shipped Coverage:\*\*/);
 
     // 5. Round 1 regressions: value drift vs normalization (rgb, cubic-bezier, ms/s, .5rem),
     // nested tokens/color.json dir loading, --prefix ds on --ds-color-brand-primary, standard category preservation,

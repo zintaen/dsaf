@@ -4067,7 +4067,7 @@ function extractJsStringChunks(jsSrc, decodeJsEscapes = false, onCssChunk = null
         if (decodeJsEscapes) {
           app = c === "\\n" ? "\\n" : c === "n" ? " " : c === "r" ? "" : c === "t" ? "\\t" : c;
         } else {
-          app = c === "\\n" ? "\\n" : c === "'" || c === '"' || c === "\\\\" ? "\\\\" + c : c;
+          app = c === "\\n" ? "\\n" : "\\\\" + c;
         }
         buf += app;
         esc = false;
@@ -7076,9 +7076,10 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
       const valPos = absIdx + m[0].length;
       const sp = t.attrStrSpans.find(([as]) => as === valPos);
       if (sp) {
-        maskRanges.push([sp[0] + 1, sp[1] - 1]);
-        coveredRanges.push([sp[0], sp[1]]);
         const inner = s.slice(sp[0] + 1, sp[1] - 1);
+        const isJsAttrSpan = attrLower === ":class" || attrLower === "v-bind:class" || (isSvelte && inner.includes("{"));
+        maskRanges.push([sp[0] + 1, sp[1] - 1, isJsAttrSpan]);
+        coveredRanges.push([sp[0], sp[1]]);
         const spBaseLine = lineAtOff(s, sp[0] + 1);
         if (attrLower === ":class" || attrLower === "v-bind:class") {
           scanTwExprWithWaivers(inner, spBaseLine);
@@ -7107,7 +7108,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
       }
       const ex = t.exprSpans.find(([es]) => es === valPos + 1);
       if (ex) {
-        maskRanges.push([ex[0], ex[1]]);
+        maskRanges.push([ex[0], ex[1], true]);
         coveredRanges.push([ex[0], ex[1]]);
         const exBase = lineAtOff(s, ex[0]);
         scanTwExprWithWaivers(s.slice(ex[0], ex[1]), exBase);
@@ -7156,7 +7157,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
         }
         if (clsName && clsName !== "list") {
           if (!isFalsyDirective) pushTwChunk(clsName, lineAtOff(s, absIdx));
-          maskRanges.push([absIdx + 6, absIdx + 6 + clsName.length]);
+          maskRanges.push([absIdx + 6, absIdx + 6 + clsName.length, false]);
         }
       }
     }
@@ -7165,7 +7166,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
   const CVA_CONFIG_KEYS = new Set(["base", "variants", "defaultVariants", "compoundVariants", "compoundSlots", "slots"]);
   const scanCvaClassExpr = (str, l, r, baseLn, absBase) => {
     if (l >= r) return;
-    maskRanges.push([absBase + l, absBase + r]);
+    maskRanges.push([absBase + l, absBase + r, true]);
     const valBaseLine = baseLn + lineAtOff(str, l) - 1;
     for (const ch of extractJsStringChunks(maskFalsyClassObjKeys(str.slice(l, r)), false)) {
       pushTwChunk(unescapeJsTwChunk(ch.text), valBaseLine + ch.lineDelta);
@@ -7336,7 +7337,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
           }
         }
       } else {
-        maskRanges.push([openP + 1, closeP]);
+        maskRanges.push([openP + 1, closeP, true]);
         scanTwExprWithWaivers(s.slice(openP + 1, closeP), hBase);
       }
     }
@@ -7344,11 +7345,35 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
 
   const twChunks = twChunksRaw.map((c) => ({ text: stripTwContentVal(c.text), baseLine: c.baseLine }));
   const twSurface = twChunks.map((c) => c.text).join("\\n");
+  const normalizeJsTwMaskSeg = (seg) => {
+    if (!seg.includes("\\\\")) return seg;
+    const chars = seg.split("");
+    let i = 0;
+    while (i < seg.length) {
+      if (seg[i] !== "\\\\") { i++; continue; }
+      const runStart = i;
+      while (i < seg.length && seg[i] === "\\\\") i++;
+      const bs = i - runStart;
+      const nextCh = i < seg.length ? seg[i] : "";
+      if (bs % 2 === 1 && nextCh) {
+        if (nextCh === "n" || nextCh === "r" || nextCh === "t" || nextCh === "f" || nextCh === "v") {
+          chars[i - 1] = " ";
+          chars[i] = " ";
+          i++;
+        } else if (nextCh === '"' || nextCh === "'" || nextCh.charCodeAt(0) === 96) {
+          chars[i - 1] = " ";
+          i++;
+        }
+      }
+    }
+    return chars.join("");
+  };
   const maskTwInRemainder = (enabled) => {
     if (!enabled || maskRanges.length === 0) return s;
     const out = s.split("");
-    for (const [rs, re] of maskRanges) {
-      const seg = s.slice(rs, re);
+    for (const [rs, re, isJs] of maskRanges) {
+      const rawSeg = s.slice(rs, re);
+      const seg = isJs ? normalizeJsTwMaskSeg(rawSeg) : rawSeg;
       for (const tm of seg.matchAll(TW_ARB_RE)) {
         if (!isTwArbitraryViolation(tm[0])) continue;
         const gStart = rs + tm.index;
@@ -11992,6 +12017,33 @@ export const Logo = () => (
       const r77TokOk = join(r72Dir, "r77-tok-ok.tsx");
       writeFileSync(r77TokOk, 'export const Ok = () => <div className="bg-[linear-gradient(var(--a),var(--b))] bg-[color-mix(in_srgb,var(--a),transparent)]" />;\n');
       assert.equal(runGate(reactChecker, r77TokOk).status, 0, "R77 #7 negative: pure var(--*) and color-mix with var(--*) must stay tokenized");
+
+      // Round 80 #1: template literal escape sequences (\n, \t, \r) inside class expressions must remain intact for unescapeJsTwChunk
+      for (const [fn, tplSrc] of [
+        ["r80-tpl-nl.tsx", "export const A = () => <div className={`p-4\\nbg-[#ff00aa]`} />;\n"],
+        ["r80-tpl-tab.tsx", "export const B = () => <div className={cn(`p-4\\tp-[13px]`)} />;\n"],
+        ["r80-tpl-cva.tsx", "export const C = cva(`flex\\np-[13px]`);\n"],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, tplSrc);
+        const res = runGate(checker, fp);
+        assert.equal(res.status, 1, `R80 #1 (${fn}): template literal escape must fail twArbitrary: ${res.stdout}`);
+        assert.match(res.stdout, /twArbitrary=1\b/, `R80 #1 (${fn}): expected twArbitrary=1, got ${res.stdout}`);
+      }
+
+      // Round 80 #2: maskTwInRemainder must normalize JS escapes so SVG class arbitrary hexes are not double-counted under svgColors
+      for (const [fn, svgSrc] of [
+        ["r80-svg-str.tsx", 'export const S = () => <svg className={"p-4\\nbg-[#ff00aa]"} />;\n'],
+        ["r80-svg-tpl.tsx", "export const S2 = () => <svg className={`p-4\\tbg-[#ff00aa]`} />;\n"],
+        ["r80-svg-cn.tsx", 'export const S3 = () => <svg className={cn("p-4\\nbg-[#ff00aa]")} />;\n'],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, svgSrc);
+        const res = runGate(checker, fp, { DSAF_MAX_TW_ARBITRARY: "5", DSAF_MAX_SVG_COLORS: "0" });
+        assert.equal(res.status, 0, `R80 #2 (${fn}): escaped SVG class arbitrary color must not double-count in svgColors: ${res.stdout}`);
+        assert.match(res.stdout, /twArbitrary=1\b/);
+        assert.match(res.stdout, /svgColors=0\b/);
+      }
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)
