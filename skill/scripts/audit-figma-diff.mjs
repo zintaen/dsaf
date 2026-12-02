@@ -1225,6 +1225,11 @@ export function valuesMatch(fVal, dVal, mode = null, options = {}) {
   const msA = parseDurationMs(normA);
   const msB = parseDurationMs(normB);
   if (msA !== null && msB !== null && Math.abs(msA - msB) <= 0.1) return true;
+  const normTrimA = String(normA || "").trim();
+  const normTrimB = String(normB || "").trim();
+  if (/^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(normTrimA) && /^[+-]?(?:\d+\.?\d*|\.\d+)$/.test(normTrimB)) {
+    if (Math.abs(Number(normTrimA) - Number(normTrimB)) <= 1e-6) return true;
+  }
   const pxA = parseLengthPx(normA);
   const pxB = parseLengthPx(normB);
   const hasLengthUnit = (s) => /(?:px|rem|em)$/i.test(String(s || "").trim());
@@ -1851,7 +1856,9 @@ function flattenGenericTokens(
   return out;
 }
 
-function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), compositeRaws = null) {
+function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), compositeRaws = null, options = {}) {
+  const defaultMode = options?.defaultMode === "light" || options?.defaultMode === "dark" ? options.defaultMode : null;
+  const overrideCanonKeys = new Set([...(options?.overrideKeys || [])].map(canonKey));
   const canonValues = new Map();
   const modeResolvedCache = new Map();
   const canonAliases = new Map();
@@ -1992,7 +1999,7 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
       }
       return resolveOne(`${rawTarget}.${mk}`, nextStack);
     };
-    if (!isModeExplicit && tryMode) {
+    if (!isModeExplicit && tryMode && !overrideCanonKeys.has(canonKey(rawTarget))) {
       let found = null;
       if (!originFm) {
         found = tryWithMode(tryMode);
@@ -2115,7 +2122,7 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
     return rawVal;
   };
 
-  const resolveCssVarsInComposite = (rawStr, nextStack) => {
+  const resolveCssVarsInComposite = (rawStr, nextStack, modeHintKey = "", reqMode = null) => {
     const s = String(rawStr || "");
     let out = "";
     let i = 0;
@@ -2156,13 +2163,13 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
         const rawName = nameM[1];
         const vLower = rawName.toLowerCase();
         resolved =
-          resolveOne(normalizeKey(rawName.replaceAll("-", ".")), nextStack) ??
-          resolveOne(normalizeKey(rawName), nextStack) ??
-          resolveOne(normalizeKey(vLower.replaceAll("-", ".")), nextStack) ??
-          resolveOne(normalizeKey(vLower), nextStack);
+          tryModeTargets(normalizeKey(rawName.replaceAll("-", ".")), modeHintKey, nextStack, reqMode) ??
+          tryModeTargets(normalizeKey(rawName), modeHintKey, nextStack, reqMode) ??
+          tryModeTargets(normalizeKey(vLower.replaceAll("-", ".")), modeHintKey, nextStack, reqMode) ??
+          tryModeTargets(normalizeKey(vLower), modeHintKey, nextStack, reqMode);
       }
       if (resolved === null && fbPart !== null) {
-        resolved = resolveCssVarsInComposite(fbPart, nextStack);
+        resolved = resolveCssVarsInComposite(fbPart, nextStack, modeHintKey, reqMode);
       }
       out += resolved !== null ? String(resolved) : s.slice(start, j);
       i = j;
@@ -2199,7 +2206,7 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
     if (compositeRaws && (compositeRaws.has(key) || canonComposites.has(ck))) {
       const rawComp = compositeRaws.has(key) ? compositeRaws.get(key) : canonComposites.get(ck);
       if (rawComp && typeof rawComp === "object" && typeof rawComp.__cssVarComposite === "string") {
-        const substituted = resolveCssVarsInComposite(rawComp.__cssVarComposite, nextStack);
+        const substituted = resolveCssVarsInComposite(rawComp.__cssVarComposite, nextStack, key, evalMode);
         const norm = normalizeValue(substituted, evalMode);
         if (norm !== null) {
           if (isModeScopedCall) modeResolvedCache.set(mCacheKey, norm);
@@ -2267,12 +2274,21 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
     return finalizeVal(val);
   };
   for (const k of new Set([...aliasesMap.keys(), ...(pointerRefs ? pointerRefs.keys() : [])])) {
-    const val = resolveOne(k);
-    if (val !== null) valuesMap.set(k, val);
+    const keyMode = findModeSeg(k, true).toLowerCase();
+    const val = resolveOne(k, [], keyMode ? null : defaultMode);
+    if (val !== null) {
+      valuesMap.set(k, val);
+      if (!keyMode && defaultMode) canonValues.set(canonKey(k), val);
+    }
   }
   if (compositeRaws) {
     for (const k of compositeRaws.keys()) {
-      resolveOne(k);
+      const keyMode = findModeSeg(k, true).toLowerCase();
+      const val = resolveOne(k, [], keyMode ? null : defaultMode);
+      if (val !== null && !valuesMap.has(k)) {
+        valuesMap.set(k, val);
+        if (!keyMode && defaultMode) canonValues.set(canonKey(k), val);
+      }
     }
   }
   if (valuesMap.__numericKeys instanceof Set) {
@@ -3478,7 +3494,10 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
         mergedDarkFallbacks.delete(dk);
       }
     }
-    resolveAliases(mergedDarkOut, mergedDarkAliases, mergedDarkFallbacks, mergedDarkComposites);
+    resolveAliases(mergedDarkOut, mergedDarkAliases, mergedDarkFallbacks, mergedDarkComposites, {
+      defaultMode: "dark",
+      overrideKeys: darkKeys,
+    });
     const darkAffectedCanons = new Set([...darkKeys].map(canonKey));
     let changed = true;
     while (changed) {
@@ -8183,6 +8202,73 @@ function runSelfTest() {
         })
       );
       assert.ok(loadDefinedTokens(r93FlatShadow).has("shadow.flat"), "R93 A2-L1 negative: unwrapped structured shadow leaf must remain flat token");
+    }
+
+    // Round 94 A2-M1 (dark mode CSS resolution of mode-aware tokens) & A2-L1 (pure unitless decimal valuesMatch)
+    {
+      const r94Dir = join(scratch, "r94-dark-mode");
+      mkdirSync(r94Dir, { recursive: true });
+
+      const r94S2a = join(r94Dir, "s2a");
+      mkdirSync(r94S2a, { recursive: true });
+      writeFileSync(
+        join(r94S2a, "tokens.json"),
+        JSON.stringify({
+          light: { bg: { $type: "color", $value: "#ffffff" } },
+          dark: { bg: { $type: "color", $value: "#0f172a" } },
+        })
+      );
+      writeFileSync(join(r94S2a, "tokens.css"), ".dark { --surface: var(--bg); --border: 1px solid var(--bg); }\n");
+      const s2aDef = loadDefinedTokens(r94S2a);
+      assert.equal(s2aDef.__darkCssTokens?.get("surface"), "#0f172a", "R94 A2-M1 S2a: .dark --surface must resolve dark.bg");
+      assert.equal(s2aDef.__darkCssTokens?.get("border"), "1px solid #0f172a", "R94 A2-M1 S2a: .dark composite --border must resolve dark.bg");
+
+      const r94S2b = join(r94Dir, "s2b");
+      mkdirSync(r94S2b, { recursive: true });
+      writeFileSync(
+        join(r94S2b, "tokens.json"),
+        JSON.stringify({
+          bg: { $type: "color", $value: "light-dark(#ffffff, #0f172a)" },
+        })
+      );
+      writeFileSync(join(r94S2b, "tokens.css"), ".dark { --surface: var(--bg); --border: 1px solid var(--bg); }\n");
+      const s2bDef = loadDefinedTokens(r94S2b);
+      assert.equal(s2bDef.__darkCssTokens?.get("surface"), "#0f172a", "R94 A2-M1 S2b: .dark --surface must collapse light-dark()");
+      assert.equal(s2bDef.__darkCssTokens?.get("border"), "1px solid #0f172a", "R94 A2-M1 S2b: .dark composite must collapse light-dark()");
+
+      const r94S2c = join(r94Dir, "s2c");
+      mkdirSync(r94S2c, { recursive: true });
+      writeFileSync(
+        join(r94S2c, "tokens.json"),
+        JSON.stringify({
+          bg: { $type: "color", $value: "#ffffff", $extensions: { mode: { dark: "#0f172a" } } },
+        })
+      );
+      writeFileSync(join(r94S2c, "tokens.css"), ".dark { --surface: var(--bg); --border: 1px solid var(--bg); }\n");
+      const s2cDef = loadDefinedTokens(r94S2c);
+      assert.equal(s2cDef.__darkCssTokens?.get("surface"), "#0f172a", "R94 A2-M1 S2c: .dark --surface must resolve $extensions.mode.dark");
+      assert.equal(s2cDef.__darkCssTokens?.get("border"), "1px solid #0f172a", "R94 A2-M1 S2c: .dark composite must resolve $extensions.mode.dark");
+
+      const r94S1b = join(r94Dir, "s1b");
+      mkdirSync(r94S1b, { recursive: true });
+      writeFileSync(
+        join(r94S1b, "tokens.json"),
+        JSON.stringify({
+          light: { bg: { $type: "color", $value: "#ffffff" } },
+          dark: { bg: { $type: "color", $value: "#111111" } },
+        })
+      );
+      writeFileSync(join(r94S1b, "tokens.css"), ":root { --surface: var(--bg); }\n.dark { --bg: #0f172a; }\n");
+      const s1bDef = loadDefinedTokens(r94S1b);
+      assert.equal(s1bDef.__darkCssTokens?.get("surface"), "#0f172a", "R94 A2-M1 S1b: explicit .dark CSS override must beat DTCG dark.bg");
+
+      assert.equal(valuesMatch("1.5", "1.50"), true, "R94 A2-L1: trailing zero decimal match");
+      assert.equal(valuesMatch("0.5", "0.50"), true, "R94 A2-L1: 0.5 vs 0.50");
+      assert.equal(valuesMatch("0.50", ".5"), true, "R94 A2-L1: 0.50 vs .5");
+      assert.equal(valuesMatch("1", "1.00"), true, "R94 A2-L1: integer vs fixed decimal");
+      assert.equal(valuesMatch("0", "-0"), true, "R94 A2-L1: signed zero equality");
+      assert.equal(valuesMatch("1.5px", "1.50"), false, "R94 A2-L1 negative: unit vs unitless must not match");
+      assert.equal(valuesMatch("1.5", "1.52"), false, "R94 A2-L1 negative: distinct decimals must not match");
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

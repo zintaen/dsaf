@@ -528,6 +528,30 @@ function maskSvgAndStyleTokens(raw, isStyle, markupOpts = null, markupCtx = null
 function findAncestorDsCssFiles(startDir, maxLevels = 3, maxFiles = 6, maxBytes = 512 * 1024) {
   const found = [];
   const seen = new Set();
+  const scanDistCssDir = (distDir) => {
+    if (!existsSync(distDir)) return;
+    let files;
+    try {
+      files = readdirSync(distDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const f of files) {
+      if (found.length >= maxFiles) break;
+      if (!f.name.endsWith(".css")) continue;
+      const full = join(distDir, f.name);
+      if (seen.has(full)) continue;
+      try {
+        const st = statSync(full);
+        if (st.isFile() && st.size <= maxBytes) {
+          seen.add(full);
+          found.push(full);
+        }
+      } catch {
+        /* ignore broken symlinks or vanishing files */
+      }
+    }
+  };
   let cur = resolve(startDir || ".");
   for (let lvl = 0; lvl <= maxLevels && found.length < maxFiles; lvl++) {
     const nm = join(cur, "node_modules");
@@ -552,39 +576,10 @@ function findAncestorDsCssFiles(startDir, maxLevels = 3, maxFiles = 6, maxBytes 
           for (const pkg of pkgs) {
             if (found.length >= maxFiles) break;
             if (!/^(?:design|ui)/i.test(pkg.name)) continue;
-            const distDir = join(scopeDir, pkg.name, "dist");
-            if (!existsSync(distDir)) continue;
-            try {
-              for (const f of readdirSync(distDir, { withFileTypes: true })) {
-                if (found.length >= maxFiles) break;
-                if (!f.name.endsWith(".css")) continue;
-                const full = join(distDir, f.name);
-                if (!seen.has(full) && statSync(full).size <= maxBytes) {
-                  seen.add(full);
-                  found.push(full);
-                }
-              }
-            } catch {
-              /* ignore unreadable dist */
-            }
+            scanDistCssDir(join(scopeDir, pkg.name, "dist"));
           }
         } else if (/design-system/i.test(entry.name)) {
-          const distDir = join(nm, entry.name, "dist");
-          if (existsSync(distDir)) {
-            try {
-              for (const f of readdirSync(distDir, { withFileTypes: true })) {
-                if (found.length >= maxFiles) break;
-                if (!f.name.endsWith(".css")) continue;
-                const full = join(distDir, f.name);
-                if (!seen.has(full) && statSync(full).size <= maxBytes) {
-                  seen.add(full);
-                  found.push(full);
-                }
-              }
-            } catch {
-              /* ignore unreadable dist */
-            }
-          }
+          scanDistCssDir(join(nm, entry.name, "dist"));
         }
       }
     }
@@ -5138,6 +5133,89 @@ export function buildTailwindScanSurfacePreservingLines(surface, isStyle = false
     twSurface = chars.join("");
   }
   return maskTailwindQuotedContentPreservingLines(twSurface, "_", false);
+}
+
+export function buildDynColorRawSource(maskedSurface, commentCleanSrc, isStyle, markupCtx = null, markupOpts = null) {
+  if (isStyle || !commentCleanSrc || commentCleanSrc.length !== maskedSurface.length) return maskedSurface;
+  const ctx = markupCtx || scanMarkupContexts(commentCleanSrc, markupOpts || {});
+  const jsxStyleBlks = extractRealStyleBlocks(commentCleanSrc, ctx, markupOpts || {}).filter((b) => b.isJsxStyle);
+  if (jsxStyleBlks.length === 0) return maskedSurface;
+  const chars = maskedSurface.split("");
+  for (const blk of jsxStyleBlks) {
+    const keepTplCss = transformStyleJsxCssSpansPreservingJs(
+      commentCleanSrc.slice(blk.bodyStart, blk.bodyEnd),
+      (s) => s
+    );
+    for (let k = 0; k < keepTplCss.length && blk.bodyStart + k < blk.bodyEnd; k++) {
+      if (chars[blk.bodyStart + k] === " " && keepTplCss[k] !== " ") {
+        chars[blk.bodyStart + k] = keepTplCss[k];
+      }
+    }
+  }
+  return chars.join("");
+}
+
+export function isDynamicColorFnMatchTokenized(m, rawSource, options = {}) {
+  if (!m || typeof m.text !== "string") return { tokenized: false, displayText: "" };
+  if (isTokenizedColorFn(m.text)) return { tokenized: true, displayText: m.text };
+  if (options.isStyle || !rawSource || m.index < 0 || m.index + m.text.length > rawSource.length) {
+    return { tokenized: false, displayText: m.text };
+  }
+  const rawSlice = rawSource.slice(m.index, m.index + m.text.length);
+  if (rawSlice === m.text) return { tokenized: false, displayText: m.text };
+  const allowJsx = Boolean(options.allowJsx);
+  const isSvelte = Boolean(options.isSvelte);
+  let hydrated = "";
+  let display = "";
+  let changed = false;
+  let i = 0;
+  while (i < rawSlice.length) {
+    const ch = rawSlice[i];
+    const isTplExpr = ch === "$" && rawSlice[i + 1] === "{";
+    const isSvelteExpr = isSvelte && ch === "{";
+    if (isTplExpr || isSvelteExpr) {
+      const openBrace = isTplExpr ? i + 1 : i;
+      const closeBrace = findBalancedDelimEndSimple(rawSlice, openBrace, "{", "}", allowJsx);
+      if (closeBrace > openBrace) {
+        const maskedSlot = m.text.slice(i, closeBrace + 1);
+        const rawExpr = rawSlice.slice(i, closeBrace + 1);
+        if (!/\S/.test(maskedSlot)) {
+          const innerExpr = rawSlice.slice(openBrace + 1, closeBrace).trim();
+          const litMatches = innerExpr && /["'`]/.test(innerExpr) ? innerExpr.match(/["'`](?:\\[\s\S]|[^"'`])*["'`]/g) || [] : [];
+          const hardcodedLit = litMatches.find((lit) => {
+            const unq = lit.slice(1, -1).trim();
+            return (
+              /#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/.test(unq) ||
+              /^\d+(?:\.\d+)?%?(?:\s*,\s*\d+(?:\.\d+)?%?){1,3}$/.test(unq) ||
+              /\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)\s*\(/i.test(unq)
+            );
+          });
+          if (!innerExpr) {
+            hydrated += maskedSlot;
+          } else if (/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)%?$/.test(innerExpr)) {
+            hydrated += ` ${innerExpr} `;
+          } else if (hardcodedLit) {
+            hydrated += ` ${hardcodedLit.slice(1, -1)} `;
+          } else {
+            hydrated += " var(--_) ";
+            changed = true;
+          }
+          display += rawExpr;
+          i = closeBrace + 1;
+          continue;
+        }
+        hydrated += maskedSlot;
+        display += rawExpr;
+        i = closeBrace + 1;
+        continue;
+      }
+    }
+    hydrated += m.text[i];
+    display += m.text[i];
+    i++;
+  }
+  if (!changed) return { tokenized: false, displayText: display };
+  return { tokenized: isTokenizedColorFn(hydrated), displayText: display };
 }
 
 function isBoxShadowLayerVisible(layer) {
@@ -11868,8 +11946,17 @@ export function scanUiContent(raw, filePath, options = {}) {
         message: `Hardcoded color \`${m[0]}\` outside token block; bind to \`var(--*)\`.`,
       });
     }
+    let dynColorRawSource = null;
     for (const m of findHardcodedColorFunctions(declColorSurface)) {
-      if (isTokenizedColorFn(m.text)) continue;
+      if (dynColorRawSource === null) {
+        dynColorRawSource = buildDynColorRawSource(nonTwHex, cleanComments, isStyle, fullMarkupCtx, markupOpts);
+      }
+      const dynColor = isDynamicColorFnMatchTokenized(m, dynColorRawSource, {
+        isStyle,
+        isSvelte: ext === ".svelte",
+        allowJsx: allowJsxForFile,
+      });
+      if (dynColor.tokenized) continue;
       if (hexSpansInFile.some(([hs, he]) => hs >= m.index && he <= m.index + m.text.length)) {
         continue;
       }
@@ -11879,7 +11966,7 @@ export function scanUiContent(raw, filePath, options = {}) {
         ruleId: "dsaf/hardcoded-color",
         tier: "reflex",
         severity: "warning",
-        message: `Hardcoded functional color \`${m.text}\` outside token block; bind to \`var(--*)\`.`,
+        message: `Hardcoded functional color \`${dynColor.displayText}\` outside token block; bind to \`var(--*)\`.`,
       });
     }
     const impSurface = maskCssUrlsPreservingLines(extractImportantStyleSurfacePreservingLines(nonVars, isStyle, markupOpts || {}));
@@ -17505,6 +17592,71 @@ function runSelfTest() {
         { tier: "reflex" }
       );
       assert.equal(r92SvgSafeInTpl.active.length, 0);
+
+      // R94 A3-L1: broken .css symlink or .css-named directory in node_modules/**/dist must not abort sibling .css discovery
+      const r94Tmp = mkdtempSync(join(tmpdir(), "dsaf-r94-hook-"));
+      try {
+        for (const [pkgLabel, pkgSub] of [
+          ["unscoped", ["design-system", "dist"]],
+          ["scoped", ["@acme", "ui-kit", "dist"]],
+        ]) {
+          const pkgProj = join(r94Tmp, pkgLabel);
+          const distDir = join(pkgProj, "node_modules", ...pkgSub);
+          mkdirSync(distDir, { recursive: true });
+          mkdirSync(join(pkgProj, "src"), { recursive: true });
+          try {
+            symlinkSync("/nonexistent/dsaf-r94-missing-target.css", join(distDir, "a-broken.css"));
+          } catch {}
+          mkdirSync(join(distDir, "b-dir.css"), { recursive: true });
+          writeFileSync(join(distDir, "z-tokens.css"), ".ds-btn:focus-visible { outline: 2px solid var(--focus, #1d4ed8); }\n");
+          const btnCss = join(pkgProj, "src", "btn.css");
+          writeFileSync(btnCss, ".ds-btn { outline: none; }\n");
+          const extBlocks = discoverExternalDsCss(join(pkgProj, "src"));
+          assert.ok(
+            extBlocks.some((b) => String(b.source || "").endsWith(join(...pkgSub, "z-tokens.css"))),
+            `R94 A3-L1 (${pkgLabel}): z-tokens.css must still be discovered past broken symlink/.css dir`
+          );
+          const chk = checkTarget(btnCss, { tier: "floor" });
+          assert.equal(
+            chk.counts.floor,
+            0,
+            `R94 A3-L1 (${pkgLabel}): Floor focus suppression must pass via sibling z-tokens.css, got ${JSON.stringify(chk.active)}`
+          );
+        }
+      } finally {
+        rmSync(r94Tmp, { recursive: true, force: true });
+      }
+
+      // R94 A3-M1: dynamic tokenized functional color expressions must pass without hardcoded-color false positives
+      for (const [label, code, file] of [
+        ["styled-rgba", 'export const A = styled.div`background: rgba(${themeToken}, 0.5);`;\n', "r94-dyn1.tsx"],
+        ["styled-oklch", 'export const B = styled.div`color: oklch(${lchToken} / 0.5);`;\n', "r94-dyn2.tsx"],
+        ["styled-colormix", 'export const C = styled.div`border-color: color-mix(in srgb, ${tok}, transparent);`;\n', "r94-dyn3.tsx"],
+        ["style-jsx", 'export const D = () => <style jsx>{`.card { background: rgba(${tok}, 0.5); }`}</style>;\n', "r94-dyn4.tsx"],
+        ["jsx-inline-style", 'export const E = () => <div style={{ color: `rgba(${tok}, 0.5)` }} />;\n', "r94-dyn5.tsx"],
+        ["styled-obj-fn", 'export const F = styled.div(() => ({ color: `rgba(${tok}, 0.5)` }));\n', "r94-dyn6.tsx"],
+        ["svelte-style-attr", '<div style="color: rgba({tok}, 0.5)"></div>\n', "r94-dyn7.svelte"],
+      ]) {
+        const res = scanUiContent(code, file, { tier: "reflex" });
+        const hits = res.active.filter((f) => f.ruleId === "dsaf/hardcoded-color");
+        assert.equal(hits.length, 0, `R94 A3-M1 ok (${label}): unexpected hardcoded-color ${JSON.stringify(hits)}`);
+      }
+
+      for (const [label, code, file, expectedSub] of [
+        ["rgba-rgb-lit-dyn-alpha", 'export const X1 = styled.div`background: rgba(255, 0, 0, ${alpha});`;\n', "r94-bad1.tsx", "rgba(255, 0, 0, ${alpha})"],
+        ["rgba-quoted-rgb-tpl", 'export const X2 = styled.div`background: rgba(${"255, 0, 0"}, 0.5);`;\n', "r94-bad2.tsx", null],
+        ["rgba-ternary-lit-rgb", 'export const X3 = () => <div style={{ color: `rgba(${ok ? "255, 0, 0" : tok}, 0.5)` }} />;\n', "r94-bad3.tsx", null],
+        ["rgba-numeric-lit-tpl", 'export const X4 = styled.div`background: rgba(${255}, 0, 0, 0.5);`;\n', "r94-bad4.tsx", null],
+        ["colormix-tok-hex", 'export const X5 = styled.div`background: color-mix(in srgb, ${tok}, #ff00aa);`;\n', "r94-bad5.tsx", null],
+        ["colormix-tok-rgb", 'export const X6 = styled.div`background: color-mix(in srgb, ${tok}, rgb(255, 0, 0));`;\n', "r94-bad6.tsx", null],
+      ]) {
+        const res = scanUiContent(code, file, { tier: "reflex" });
+        const hits = res.active.filter((f) => f.ruleId === "dsaf/hardcoded-color");
+        assert.equal(hits.length, 1, `R94 A3-M1 bad (${label}): expected 1 hardcoded-color, got ${JSON.stringify(hits)}`);
+        if (expectedSub) {
+          assert.ok(hits[0].message.includes(expectedSub), `R94 A3-M1 message (${label}): expected '${expectedSub}' in '${hits[0].message}'`);
+        }
+      }
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

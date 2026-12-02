@@ -16,7 +16,7 @@ import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } 
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { apcaContrast, wcagContrast } from "./audit-runtime.mjs";
-import { buildTailwindScanSurfacePreservingLines, maskAtApplyDeclsPreservingLines } from "./dsaf-hook.mjs";
+import { buildDynColorRawSource, buildTailwindScanSurfacePreservingLines, isDynamicColorFnMatchTokenized, maskAtApplyDeclsPreservingLines } from "./dsaf-hook.mjs";
 import {
   applyIgnores,
   assertWritableOutputFile,
@@ -6038,8 +6038,17 @@ export function scanTarget(targetPath, options = {}) {
         message: `Hardcoded hex color \`${m[0]}\` outside token definitions.`,
       });
     }
+    let dynColorRawSource = null;
     for (const m of findHardcodedColorFunctions(colorScanSurface)) {
-      if (isTokenizedColorFn(m.text)) continue;
+      if (dynColorRawSource === null) {
+        dynColorRawSource = buildDynColorRawSource(preColorSurface, commentFreeRaw, isStyle, rawMarkupCtx, markupOpts);
+      }
+      const dynColor = isDynamicColorFnMatchTokenized(m, dynColorRawSource, {
+        isStyle,
+        isSvelte: lowerCf.endsWith(".svelte"),
+        allowJsx: allowJsxFile,
+      });
+      if (dynColor.tokenized) continue;
       if (hexSpansInFile.some(([hs, he]) => hs >= m.index && he <= m.index + m.text.length)) {
         continue;
       }
@@ -6050,7 +6059,7 @@ export function scanTarget(targetPath, options = {}) {
         ruleId: "dsaf/hardcoded-color",
         tier: "reflex",
         severity: "warning",
-        message: `Hardcoded functional color \`${m.text}\` outside token definitions.`,
+        message: `Hardcoded functional color \`${dynColor.displayText}\` outside token definitions.`,
       });
     }
     hardcodedColorHits += fileColorDrift;
@@ -11076,6 +11085,55 @@ function runSelfTest() {
           r92Res.drift.orphanCssVariableCount,
           1,
           `R92 A2-M1: --ghost inside CSS content string must stay masked (orphan), got ${JSON.stringify(r92Res.drift)}`
+        );
+
+        // R94 A3-M1: dynamic tokenized functional color expressions must not false-positive in audit-tokens
+        const r94OkDir = join(r90Dir, "r94-dyn-ok");
+        mkdirSync(r94OkDir, { recursive: true });
+        writeFileSync(
+          join(r94OkDir, "DynOk.tsx"),
+          [
+            "export const A = styled.div`background: rgba(${themeToken}, 0.5);`;",
+            "export const B = styled.div`color: oklch(${lchToken} / 0.5);`;",
+            "export const C = styled.div`border-color: color-mix(in srgb, ${tok}, transparent);`;",
+            "export const D = () => <style jsx>{`.card { background: rgba(${tok}, 0.5); }`}</style>;",
+            "export const E = () => <div style={{ color: `rgba(${tok}, 0.5)` }} />;",
+            "export const F = styled.div(() => ({ color: `rgba(${tok}, 0.5)` }));",
+            "",
+          ].join("\n"),
+          "utf8"
+        );
+        writeFileSync(join(r94OkDir, "DynSvelte.svelte"), '<div style="color: rgba({tok}, 0.5)"></div>\n', "utf8");
+        const r94OkRes = scanTarget(r94OkDir);
+        assert.equal(
+          r94OkRes.drift.hardcodedColorHits,
+          0,
+          `R94 A3-M1 ok: expected 0 hardcodedColorHits, got ${JSON.stringify(r94OkRes.ciFindings.active)}`
+        );
+
+        const r94BadDir = join(r90Dir, "r94-dyn-bad");
+        mkdirSync(r94BadDir, { recursive: true });
+        writeFileSync(
+          join(r94BadDir, "DynBad.tsx"),
+          [
+            "export const X1 = styled.div`background: rgba(255, 0, 0, ${alpha});`;",
+            'export const X2 = styled.div`background: rgba(${"255, 0, 0"}, 0.5);`;',
+            "export const X3 = styled.div`background: rgba(${255}, 0, 0, 0.5);`;",
+            "export const X4 = styled.div`background: color-mix(in srgb, ${tok}, rgb(255, 0, 0));`;",
+            "",
+          ].join("\n"),
+          "utf8"
+        );
+        const r94BadRes = scanTarget(r94BadDir);
+        assert.equal(
+          r94BadRes.drift.hardcodedColorHits,
+          4,
+          `R94 A3-M1 bad: expected 4 hardcodedColorHits, got ${JSON.stringify(r94BadRes.ciFindings.active)}`
+        );
+        const r94AlphaMsg = r94BadRes.ciFindings.active.find((f) => f.ruleId === "dsaf/hardcoded-color")?.message || "";
+        assert.ok(
+          r94AlphaMsg.includes("rgba(255, 0, 0, ${alpha})"),
+          `R94 A3-M1 message: expected 'rgba(255, 0, 0, \${alpha})' in '${r94AlphaMsg}'`
         );
       } finally {
         rmSync(r90Dir, { recursive: true, force: true });
