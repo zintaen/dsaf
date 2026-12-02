@@ -11237,7 +11237,7 @@ export function scanUiContent(raw, filePath, options = {}) {
       const noCmt = ar.isTemplate
         ? normalizeJsCssQuoteEscapesPreservingOffsets(stripCssCommentsInTemplatePreservingLines(rawSlice))
         : stripRawCssCommentsPreservingLines(normRaw);
-      const afterCust = blankCssCustomPropDeclsPreservingLines(noCmt, ar.isTemplate ? { allowTemplateExpr: true } : {});
+      const afterCust = blankCssCustomPropDeclsPreservingLines(noCmt, ar.isTemplate ? { allowTemplateExpr: true, allowJsx: allowJsxForFile } : {});
       for (let k = 0; k < rawSlice.length && ar.start + k < charsOut.length; k++) {
         if (afterCust[k] !== noCmt[k] && charsOut[ar.start + k] !== "\n") {
           charsOut[ar.start + k] = " ";
@@ -16687,6 +16687,74 @@ function runSelfTest() {
         assert.equal(res.counts.floor, 1, `R84 #3 (${fn}): expected outline-none finding`);
         assert.equal(res.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 1);
       }
+
+      // Round 85 #1: .attrs((props) => ({ style: ... })) arrow object return must trigger Reflex and honor waivers
+      const r85AttrsSrc = [
+        'import styled from "styled-components";',
+        "export const X = styled.div.attrs((props) => ({",
+        '  style: { color: "#ff00aa !important", outline: "none", width: "100vw" },',
+        "}))`display: block;`;",
+        "",
+      ].join("\n");
+      const r85AttrsRes = scanUiContent(r85AttrsSrc, "r85-attrs.tsx", { tier: "all" });
+      assert.equal(r85AttrsRes.counts.floor, 2);
+      assert.equal(r85AttrsRes.counts.reflex, 2);
+
+      const r85AttrsWaivedSrc = [
+        'import styled from "styled-components";',
+        "export const X = styled.div.attrs((props) => ({",
+        "  // dsaf-ignore dsaf/hardcoded-color -- custom chart badge accent",
+        '  style: { color: "#ff00aa" },',
+        "}))`display: block;`;",
+        "",
+      ].join("\n");
+      const r85AttrsWaivedRes = scanUiContent(r85AttrsWaivedSrc, "r85-attrs-w.tsx", { tier: "all", reportUnusedIgnores: true });
+      assert.equal(r85AttrsWaivedRes.active.length, 0);
+      assert.equal(r85AttrsWaivedRes.waived.length, 1);
+      assert.equal(r85AttrsWaivedRes.unusedIgnores.length, 0);
+
+      // Round 85 #2: --tok custom property decls inside nested ${...} strings/templates must be blanked
+      for (const [fn, src] of [
+        ["r85-t1.tsx", 'const A = styled.div`${(p) => p.on ? `--tok: #123456 !important;` : ""}`;'],
+        ["r85-t2.tsx", 'const B = css`${(p) => p.on ? `--tok: rgb(1,2,3) !important;` : ""}`;'],
+        ["r85-t3.tsx", '<div style={`${on ? "--tok: #123456 !important;" : ""}`} />'],
+        ["r85-t4.vue", '<template><div :style="`${on ? \'--tok: #123456 !important;\' : \'\'}`">x</div></template>'],
+      ]) {
+        const res = scanUiContent(src, fn, { tier: "all" });
+        assert.equal(res.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 0, `R85 #2 (${fn}) hardcoded-color`);
+        assert.equal(res.active.filter((f) => f.ruleId === "dsaf/important-override").length, 0, `R85 #2 (${fn}) important-override`);
+      }
+      const r85RealTpl = scanUiContent('const A = styled.div`${(p) => p.on ? `color: #ff00aa !important;` : ""}`;', "r85-real.tsx", { tier: "all" });
+      assert.equal(r85RealTpl.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 1);
+      assert.equal(r85RealTpl.active.filter((f) => f.ruleId === "dsaf/important-override").length, 1);
+
+      // Round 85 #4: Vue :class / v-bind:class inline waivers
+      const r85VueClass = [
+        "<template>",
+        '  <div :class="[',
+        "    /* dsaf-ignore dsaf/tailwind-arbitrary -- active badge color from theme */",
+        "    on && 'bg-[#ff00aa]'",
+        '  ]">hi</div>',
+        "</template>",
+        "",
+      ].join("\n");
+      const r85VueRes = scanUiContent(r85VueClass, "r85-class.vue", { tier: "all", reportUnusedIgnores: true });
+      assert.equal(r85VueRes.active.length, 0);
+      assert.equal(r85VueRes.waived.length, 1);
+      assert.equal(r85VueRes.unusedIgnores.length, 0);
+
+      // Round 85 #5: untagged backtick template waiver inside ${...} of styled template
+      const r85UntaggedTpl = [
+        'import styled from "styled-components";',
+        "export const X = styled.div`",
+        '  ${(p) => p.hot ? `/* dsaf-ignore dsaf/hardcoded-color -- custom hot state color */ color: #ff00aa;` : ""}',
+        "`;",
+        "",
+      ].join("\n");
+      const r85UntaggedRes = scanUiContent(r85UntaggedTpl, "r85-tpl-w.tsx", { tier: "all", reportUnusedIgnores: true });
+      assert.equal(r85UntaggedRes.active.length, 0);
+      assert.equal(r85UntaggedRes.waived.length, 1);
+      assert.equal(r85UntaggedRes.unusedIgnores.length, 0);
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

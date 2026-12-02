@@ -3289,6 +3289,14 @@ export function blankStyledTemplateCustomPropsPreservingLines(src, markupCtx = n
       if (ch === "$" && s[k + 1] === "{") {
         const endE = findBalancedDelimEndSimple(sForCtx, k + 1, "{", "}", allowJsx);
         if (endE === -1 || endE >= tEnd) break;
+        blankCssCustomPropsInTemplateExprPreservingLines(
+          (a, b) => maskRangePreservingLines(chars, a, b),
+          sForCtx,
+          k + 2,
+          endE,
+          allowJsx,
+          0
+        );
         k = endE + 1;
         continue;
       }
@@ -3829,6 +3837,114 @@ export function endsWithGenericTaggedTemplate(src, backtickIdx) {
   return !/^(?:if|else|for|while|with|do|try|finally|return|case|throw)$/.test(ident);
 }
 
+function blankCssCustomPropsInTemplateExprPreservingLines(maskFn, src, exprStart, exprEnd, allowJsx = true, depth = 0) {
+  if (depth > 6 || exprEnd <= exprStart) return;
+  let k = exprStart;
+  let lastSig = "";
+  const parenStack = [];
+  while (k < exprEnd) {
+    const ch = src[k];
+    if (ch === "/" && k + 1 < exprEnd && src[k + 1] === "*") {
+      const ce = src.indexOf("*/", k + 2);
+      k = ce === -1 || ce + 2 > exprEnd ? exprEnd : ce + 2;
+      continue;
+    }
+    if (ch === "/" && k + 1 < exprEnd && src[k + 1] === "/") {
+      const nl = src.indexOf("\n", k + 2);
+      k = nl === -1 || nl + 1 > exprEnd ? exprEnd : nl + 1;
+      continue;
+    }
+    const reEnd = skipJsRegexInExpr(src, k, lastSig, exprStart, false, allowJsx);
+    if (reEnd !== -1 && reEnd <= exprEnd) {
+      k = reEnd;
+      lastSig = "/";
+      continue;
+    }
+    if (allowJsx) {
+      const jsxEnd = skipJsxElementIfAllowed(src, k, exprEnd, lastSig, exprStart);
+      if (jsxEnd !== -1) {
+        k = jsxEnd;
+        lastSig = ">";
+        continue;
+      }
+    }
+    if (ch === '"' || ch === "'") {
+      let ek = k + 1;
+      let closed = false;
+      while (ek < exprEnd) {
+        if (src[ek] === "\\" && ek + 1 < exprEnd) { ek += 2; continue; }
+        if (src[ek] === ch) { closed = true; break; }
+        if (src[ek] === "\n") break;
+        ek++;
+      }
+      if (closed) {
+        const isObjKey =
+          /^\s*:/.test(src.slice(ek + 1, Math.min(exprEnd, ek + 9))) && isValidJsObjKeyPos(src, k);
+        const isComp =
+          /(?:===?|!==?)\s*$/.test(src.slice(Math.max(exprStart, k - 12), k)) ||
+          /^\s*(?:===?|!==?)/.test(src.slice(ek + 1, Math.min(exprEnd, ek + 12)));
+        if (!isObjKey && !isComp) {
+          const rawSlice = src.slice(k + 1, ek);
+          if (rawSlice.includes("--")) {
+            const cleanCss = stripRawCssCommentsPreservingLines(normalizeJsCssQuoteEscapesPreservingOffsets(rawSlice));
+            blankCssCustomPropDeclsPreservingLines(cleanCss, {
+              allowTemplateExpr: false,
+              onBlank: (bs, be) => maskFn(k + 1 + bs, k + 1 + be),
+            });
+          }
+        }
+        k = ek + 1;
+        lastSig = ch;
+        continue;
+      }
+    } else if (ch === "`") {
+      let ti = k + 1;
+      let tEnd = -1;
+      while (ti < exprEnd) {
+        const tc = src[ti];
+        if (tc === "\\" && ti + 1 < exprEnd) { ti += 2; continue; }
+        if (tc === "$" && ti + 1 < exprEnd && src[ti + 1] === "{") {
+          const eEnd = findBalancedDelimEndSimple(src, ti + 1, "{", "}", allowJsx);
+          if (eEnd === -1 || eEnd >= exprEnd) break;
+          ti = eEnd + 1;
+          continue;
+        }
+        if (tc === "`") { tEnd = ti; break; }
+        ti++;
+      }
+      if (tEnd !== -1) {
+        const isObjKey =
+          /^\s*:/.test(src.slice(tEnd + 1, Math.min(exprEnd, tEnd + 9))) && isValidJsObjKeyPos(src, k);
+        const isComp =
+          /(?:===?|!==?)\s*$/.test(src.slice(Math.max(exprStart, k - 12), k)) ||
+          /^\s*(?:===?|!==?)/.test(src.slice(tEnd + 1, Math.min(exprEnd, tEnd + 12)));
+        if (!isObjKey && !isComp) {
+          const rawSlice = src.slice(k + 1, tEnd);
+          if (rawSlice.includes("--") || rawSlice.includes("${")) {
+            blankCssCustomPropDeclsPreservingLines(stripCssCommentsInTemplatePreservingLines(rawSlice, allowJsx), {
+              allowTemplateExpr: true,
+              allowJsx,
+              depth: depth + 1,
+              onBlank: (bs, be) => maskFn(k + 1 + bs, k + 1 + be),
+            });
+          }
+        }
+        k = tEnd + 1;
+        lastSig = "`";
+        continue;
+      }
+    } else if (ch === "(") {
+      parenStack.push(isCtrlParenBefore(src.slice(Math.max(exprStart, k - 32), k)));
+      lastSig = "(";
+    } else if (ch === ")") {
+      lastSig = parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
+    } else if (!/\s/.test(ch)) {
+      lastSig = ch === ">" && k > exprStart && src[k - 1] === "=" ? "=>" : ch;
+    }
+    k++;
+  }
+}
+
 /**
  * Blank CSS custom property declarations (`--name: ...;`) while preserving newlines,
  * skipping quoted `--var:` substrings and respecting nested parentheses (e.g. `color-mix(..., var(..., rgb(...)))`).
@@ -3836,8 +3952,15 @@ export function endsWithGenericTaggedTemplate(src, backtickIdx) {
 export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
   const allowBracedExpr = Boolean(opts?.allowBracedExpr);
   const allowTemplateExpr = Boolean(opts?.allowTemplateExpr);
+  const allowJsx = opts?.allowJsx !== undefined ? Boolean(opts.allowJsx) : allowTemplateExpr;
+  const depth = Number(opts?.depth || 0);
+  const onBlank = typeof opts?.onBlank === "function" ? opts.onBlank : null;
   const s = String(cssSlice || "");
   const chars = s.split("");
+  const maskAndNotify = (startIdx, stopIdx) => {
+    maskRangePreservingLines(chars, startIdx, stopIdx);
+    if (onBlank) onBlank(startIdx, stopIdx);
+  };
   let i = 0;
   let quote = null;
   while (i < s.length) {
@@ -3849,7 +3972,7 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
       }
       if (allowTemplateExpr && ch === "$" && s[i + 1] === "{") {
         const openB = i + 1;
-        const endB = findBalancedDelimEndSimple(s, openB, "{", "}");
+        const endB = findBalancedDelimEndSimple(s, openB, "{", "}", allowJsx);
         if (endB !== -1) {
           i = endB + 1;
           continue;
@@ -3865,7 +3988,7 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
     }
     if (ch === "/" && s[i + 1] === "*") {
       const ce = allowTemplateExpr
-        ? findTemplateBlockCommentEnd(s, i, s.length, false)
+        ? findTemplateBlockCommentEnd(s, i, s.length, false, allowJsx)
         : (() => {
             const idx = s.indexOf("*/", i + 2);
             return idx === -1 ? -1 : idx + 2;
@@ -3875,8 +3998,11 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
     }
     if ((allowBracedExpr && ch === "{") || (allowTemplateExpr && ch === "$" && s[i + 1] === "{")) {
       const openB = ch === "$" ? i + 1 : i;
-      const endB = findBalancedDelimEndSimple(s, openB, "{", "}");
+      const endB = findBalancedDelimEndSimple(s, openB, "{", "}", allowJsx);
       if (endB !== -1) {
+        if (allowTemplateExpr && ch === "$") {
+          blankCssCustomPropsInTemplateExprPreservingLines(maskAndNotify, s, openB + 1, endB, allowJsx, depth + 1);
+        }
         i = endB + 1;
         continue;
       }
@@ -3905,7 +4031,7 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
               }
               if (allowTemplateExpr && dc === "$" && s[j + 1] === "{") {
                 const openB = j + 1;
-                const endB = findBalancedDelimEndSimple(s, openB, "{", "}");
+                const endB = findBalancedDelimEndSimple(s, openB, "{", "}", allowJsx);
                 if (endB !== -1) {
                   j = endB + 1;
                   continue;
@@ -3921,7 +4047,7 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
             }
             if (dc === "/" && s[j + 1] === "*") {
               const ce = allowTemplateExpr
-                ? findTemplateBlockCommentEnd(s, j, s.length, false)
+                ? findTemplateBlockCommentEnd(s, j, s.length, false, allowJsx)
                 : (() => {
                     const idx = s.indexOf("*/", j + 2);
                     return idx === -1 ? -1 : idx + 2;
@@ -3931,7 +4057,7 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
             }
             if (((allowBracedExpr && dc === "{") || (allowTemplateExpr && dc === "$" && s[j + 1] === "{")) && interpDepth === 0) {
               const openB = dc === "$" ? j + 1 : j;
-              const endB = findBalancedDelimEndSimple(s, openB, "{", "}");
+              const endB = findBalancedDelimEndSimple(s, openB, "{", "}", allowJsx);
               if (endB !== -1) {
                 j = endB + 1;
                 continue;
@@ -3972,7 +4098,7 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
             }
             j++;
           }
-          maskRangePreservingLines(chars, i, stop);
+          maskAndNotify(i, stop);
           i = stop;
           continue;
         }
@@ -6102,11 +6228,29 @@ export function extractStyledAttrsStyleValueSpans(src, argsStart, argsEnd, allow
     if (l >= r) return;
     const arr = findArrow(l, r);
     if (arr !== -1) {
-      const [bl, br] = trimSpan(arr + 2, r);
-      if (bl < br && s[bl] === "{" && findBalancedDelimEndSimple(s, bl, "{", "}", allowJsx) === br - 1) {
+      let bl = arr + 2;
+      let br = r;
+      let bodyWrapped = false;
+      while (true) {
+        while (bl < br && /\s/.test(s[bl])) bl++;
+        while (br > bl && /\s/.test(s[br - 1])) br--;
+        const nextR = typeof stripTrailingTsCastEnd === "function" ? stripTrailingTsCastEnd(s, bl, br) : br;
+        if (nextR !== br) {
+          br = nextR;
+          continue;
+        }
+        if (bl < br && s[bl] === "(" && findBalancedDelimEndSimple(s, bl, "(", ")", allowJsx) === br - 1) {
+          bl++;
+          br--;
+          bodyWrapped = true;
+          continue;
+        }
+        break;
+      }
+      if (!bodyWrapped && bl < br && s[bl] === "{" && findBalancedDelimEndSimple(s, bl, "{", "}", allowJsx) === br - 1) {
         for (const [rs, re] of collectBlockReturns(bl + 1, br - 1)) visit(rs, re);
       } else {
-        visit(arr + 2, r);
+        visit(bl, br);
       }
       return;
     }
@@ -8380,6 +8524,7 @@ export function parseInlineIgnores(raw, options = {}) {
     const rawCssAttrRe = /(?<=[\s}"'/])css\s*=\s*/g;
     const bracedStyleAttrRe = /(?<=[\s}"'/])(?:style(?::(?:--[a-zA-Z0-9_-]+|[a-z][a-z0-9-]*)(?:\|important)?)?|sx|css)\s*=\s*\{/gi;
     const vueBoundStyleAttrRe = /(?<=[\s}"'/])(?::|v-bind:)style\s*=\s*/gi;
+    const vueBoundClassAttrRe = /(?<=[\s}"'/])(?::|v-bind:)class\s*=\s*/gi;
     for (const tag of parsedMarkupCtx.openTags) {
       const tagSlice = cleaned.slice(tag.start, tag.end);
       const inTagSub = (absIdx) =>
@@ -8417,33 +8562,40 @@ export function parseInlineIgnores(raw, options = {}) {
         }
       }
       if (isVueFile) {
-        for (const vm of tagSlice.matchAll(vueBoundStyleAttrRe)) {
-          const absIdx = tag.start + vm.index;
-          if (inTagSub(absIdx)) continue;
-          const valPos = absIdx + vm[0].length;
-          const sp = tag.attrValueSpans.find(([as]) => as === valPos);
-          if (!sp || sp[1] - sp[0] < 2) continue;
-          const qCh = cleaned[sp[0]];
-          if (qCh !== '"' && qCh !== "'") continue;
-          const aStart = sp[0] + 1;
-          const aEnd = sp[1] - 1;
-          const subScan = scanCommentsPreservingLines(cleaned.slice(aStart, aEnd), true, false, { allowJsx: false });
-          for (const subTok of subScan.tokens || []) {
-            const absS = aStart + subTok.start;
-            const subEnd = typeof subTok.end === "number" ? subTok.end : subTok.start + subTok.text.length;
-            const absE = aStart + subEnd;
-            if (!seenStarts.has(absS)) {
-              seenStarts.add(absS);
-              allTokens.push({ ...subTok, text: s.slice(absS, absE), start: absS, end: absE, scopeStart: aStart, scopeEnd: aEnd });
+        const scanVueBoundExpr = (attrRe, scanCssExprs = false) => {
+          for (const vm of tagSlice.matchAll(attrRe)) {
+            const absIdx = tag.start + vm.index;
+            if (inTagSub(absIdx)) continue;
+            const valPos = absIdx + vm[0].length;
+            const sp = tag.attrValueSpans.find(([as]) => as === valPos);
+            if (!sp || sp[1] - sp[0] < 2) continue;
+            const qCh = cleaned[sp[0]];
+            if (qCh !== '"' && qCh !== "'") continue;
+            const aStart = sp[0] + 1;
+            const aEnd = sp[1] - 1;
+            const subScan = scanCommentsPreservingLines(cleaned.slice(aStart, aEnd), true, false, { allowJsx: false });
+            for (const subTok of subScan.tokens || []) {
+              const absS = aStart + subTok.start;
+              const subEnd = typeof subTok.end === "number" ? subTok.end : subTok.start + subTok.text.length;
+              const absE = aStart + subEnd;
+              if (!seenStarts.has(absS)) {
+                seenStarts.add(absS);
+                allTokens.push({ ...subTok, text: s.slice(absS, absE), start: absS, end: absE, scopeStart: aStart, scopeEnd: aEnd });
+              }
+              maskRangePreservingLines(cleanChars, absS, absE);
             }
-            maskRangePreservingLines(cleanChars, absS, absE);
+            if (scanCssExprs) {
+              collectCssStyleRangesInJsExpr(subScan.cleaned, 0, subScan.cleaned.length, aStart, false);
+            }
           }
-          collectCssStyleRangesInJsExpr(subScan.cleaned, 0, subScan.cleaned.length, aStart, false);
-        }
+        };
+        scanVueBoundExpr(vueBoundStyleAttrRe, true);
+        scanVueBoundExpr(vueBoundClassAttrRe, false);
       }
     }
   }
-  for (const tr of tplRanges) {
+  for (let trIdx = 0; trIdx < tplRanges.length; trIdx++) {
+    const tr = tplRanges[trIdx];
     let p = tr.contentStart;
     let cssQ = null;
     while (p < tr.contentEnd) {
@@ -8472,6 +8624,7 @@ export function parseInlineIgnores(raw, options = {}) {
       if (ch === "$" && cleaned[p + 1] === "{") {
         const endE = findBalancedDelimEndSimple(cleaned, p + 1, "{", "}", allowJsxBraces);
         if (endE !== -1 && endE < tr.contentEnd) {
+          collectCssStyleRangesInJsExpr(cleaned, p + 2, endE, 0, allowJsxBraces);
           p = endE + 1;
           continue;
         }
@@ -12653,6 +12806,63 @@ function runSelfTest() {
       ].join("\n");
       assert.equal(parseInlineIgnores(r84NonStyleAttrs, { filePath: "r84-attrs.tsx" }).length, 0);
       assert.doesNotMatch(extractImportantStyleSurfacePreservingLines(r84NonStyleAttrs, false, { filePath: "r84-attrs.tsx" }), /!important/);
+
+      // Round 85 #1: .attrs((props) => ({ style: ... })) arrow object return
+      const r85ArrowAttrs = [
+        'import styled from "styled-components";',
+        "export const X = styled.div.attrs((props) => ({",
+        "  // dsaf-ignore dsaf/important-override -- custom chart override",
+        '  style: { color: "#ff00aa !important" },',
+        "}))`display: block;`;",
+        "export const B = styled.div.attrs((props) => {",
+        '  return { style: { color: "#112233 !important" } };',
+        "})`display: block;`;",
+        'export const N = styled.div.attrs((props) => ({ title: "#445566 !important" }))`display: block;`;',
+        "",
+      ].join("\n");
+      const r85ArrowImp = extractImportantStyleSurfacePreservingLines(r85ArrowAttrs, false, { filePath: "r85-arrow.tsx" });
+      assert.ok(r85ArrowImp.includes("#ff00aa !important") && r85ArrowImp.includes("#112233 !important"));
+      assert.ok(!r85ArrowImp.includes("#445566"));
+      assert.equal(parseInlineIgnores(r85ArrowAttrs, { filePath: "r85-arrow.tsx" }).length, 1);
+
+      // Round 85 #2: --tok custom prop blanking inside nested template ${...}
+      const r85TplCust = blankStyledTemplateCustomPropsPreservingLines(
+        'const A = styled.div`${(p) => p.on ? `--tok: #123456 !important;` : ""} color: #ff00aa !important;`;',
+        null,
+        { filePath: "r85-cust.tsx" }
+      );
+      assert.ok(!r85TplCust.includes("#123456") && r85TplCust.includes("#ff00aa !important"));
+      const r85DeclCust = blankCssCustomPropDeclsPreservingLines(
+        '${on ? "--tok: #123456 !important;" : ""} color: #ff00aa !important; ${() => ({ "--tok": "#654321" })}',
+        { allowTemplateExpr: true, allowJsx: true }
+      );
+      assert.ok(!r85DeclCust.includes("#123456") && r85DeclCust.includes("#ff00aa !important") && r85DeclCust.includes('"--tok": "#654321"'));
+
+      // Round 85 #4: Vue :class / v-bind:class inline waivers
+      const r85VueClassWaiver = [
+        "<template>",
+        '  <div :class="[',
+        "    /* dsaf-ignore dsaf/tailwind-arbitrary -- active badge color from theme */",
+        "    on && 'bg-[#ff00aa]'",
+        '  ]">hi</div>',
+        "</template>",
+        "",
+      ].join("\n");
+      assert.equal(parseInlineIgnores(r85VueClassWaiver, { filePath: "r85-cls.vue" }).length, 1);
+      assert.equal(
+        parseInlineIgnores('<template><div :class="[\'/* dsaf-ignore dsaf/tailwind-arbitrary -- spoof badge color override */\']">hi</div></template>', { filePath: "r85-cls.vue" }).length,
+        0
+      );
+
+      // Round 85 #5: untagged backtick template waiver inside ${...}
+      const r85UntaggedTplW = [
+        'import styled from "styled-components";',
+        "export const X = styled.div`",
+        '  ${(p) => p.hot ? `/* dsaf-ignore dsaf/hardcoded-color -- custom hot state color */ color: #ff00aa;` : ""}',
+        "`;",
+        "",
+      ].join("\n");
+      assert.equal(parseInlineIgnores(r85UntaggedTplW, { filePath: "r85-tpl-w.tsx" }).length, 1);
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

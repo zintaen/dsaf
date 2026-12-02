@@ -4534,6 +4534,15 @@ function projectExprChunksPreservingLines(rawSpan, exprSlice, transformChunk, fa
   return parts.join("");
 }
 
+const maskHexSelectorKeys = (str) =>
+  String(str || "").replace(
+    /(^|[{,;]\\s*)(\\[\\s*)?(["'\\x60])((?:\\\\.|(?!\\3)[^\\\\\\n])*)\\3(\\s*\\])?(?=\\s*:\\s*(?:\\{|\\[|\\(|(?:async\\s+)?(?:function\\b|[A-Za-z_$][\\w$]*\\s*=>)|[A-Za-z_$][\\w$.]*(?:\\s*<[^\\n>]*>)?\\s*(?:\\x60|\\()|(?:(?:typeof\\s+|!\\s*)*[A-Za-z_$][\\w$.?()\\[\\]]*(?:\\s*(?:===?|!==?|<=?|>=?)\\s*[^,;}\\n?]+)?\\s*(?:\\?|&&|\\|\\||\\?\\?))))/g,
+    (full, pre, ob, q, body, cb) => {
+      if (Boolean(ob) !== Boolean(cb)) return full;
+      return pre + (ob || "") + q + body.replace(/#[0-9a-fA-F]{3,8}\\b/g, (h) => " ".repeat(h.length)) + q + (cb || "");
+    }
+  );
+
 function extractImportantFromTplCss(innerCss, onNestedCss = null, depth = 0) {
   const s = String(innerCss || "");
   const out = [];
@@ -4605,7 +4614,7 @@ function extractImportantFromTplCss(innerCss, onNestedCss = null, depth = 0) {
       out.push(
         projectExprChunksPreservingLines(
           spanSlice,
-          s.slice(i + 2, endE),
+          stripCssCustomPropDefs(s.slice(i + 2, endE), true, true),
           (rawLit) => maskCssQuotedStrings(stripCssCustomPropDefs(stripTokenBlocks(rawLit, true, false), false, false)),
           " var(--_) ",
           nestedCb,
@@ -4719,7 +4728,7 @@ function extractColorsFromTplCss(innerCss, onNestedCss = null, depth = 0) {
       out.push(
         projectExprChunksPreservingLines(
           spanSlice,
-          s.slice(i + 2, endE),
+          maskHexSelectorKeys(stripCssCustomPropDefs(s.slice(i + 2, endE), true, true)),
           (lit) =>
             maskCssNonColorHashes(
               maskCssQuotedStrings(stripCssCustomPropDefs(stripTokenBlocks(lit, true, false), false, false)),
@@ -5721,14 +5730,6 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
   const pushImpChunk = (text, baseLine) => {
     if (text) impChunks.push({ text, baseLine });
   };
-  const maskHexSelectorKeys = (str) =>
-    String(str || "").replace(
-      /(^|[{,;]\\s*)(\\[\\s*)?(["'\\x60])((?:\\\\.|(?!\\3)[^\\\\\\n])*)\\3(\\s*\\])?(?=\\s*:\\s*(?:\\{|\\[|\\(|(?:async\\s+)?(?:function\\b|[A-Za-z_$][\\w$]*\\s*=>)|[A-Za-z_$][\\w$.]*(?:\\s*<[^\\n>]*>)?\\s*(?:\\x60|\\()|(?:(?:typeof\\s+|!\\s*)*[A-Za-z_$][\\w$.?()\\[\\]]*(?:\\s*(?:===?|!==?|<=?|>=?)\\s*[^,;}\\n?]+)?\\s*(?:\\?|&&|\\|\\||\\?\\?))))/g,
-      (full, pre, ob, q, body, cb) => {
-        if (Boolean(ob) !== Boolean(cb)) return full;
-        return pre + (ob || "") + q + body.replace(/#[0-9a-fA-F]{3,8}\\b/g, (h) => " ".repeat(h.length)) + q + (cb || "");
-      }
-    );
   const lowerExt = String(ext || "").toLowerCase();
   const isHtmlOnly = lowerExt === ".html" || lowerExt === ".htm";
   const isSingleQuotedJsLit = (str) => {
@@ -6211,11 +6212,24 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         if (l >= r) return;
         const arr = findArrow(l, r);
         if (arr !== -1) {
-          const [bl, br] = trimSpan(arr + 2, r);
-          if (bl < br && src[bl] === "{" && findBalancedDelimEnd(src, bl, "{", "}") === br - 1) {
+          let bl = arr + 2;
+          let br = r;
+          let bodyWrapped = false;
+          while (true) {
+            while (bl < br && /\\s/.test(src[bl])) bl++;
+            while (br > bl && /\\s/.test(src[br - 1])) br--;
+            if (bl < br && src[bl] === "(" && findBalancedDelimEnd(src, bl, "(", ")") === br - 1) {
+              bl++;
+              br--;
+              bodyWrapped = true;
+              continue;
+            }
+            break;
+          }
+          if (!bodyWrapped && bl < br && src[bl] === "{" && findBalancedDelimEnd(src, bl, "{", "}") === br - 1) {
             for (const [rs, re] of collectBlockReturns(bl + 1, br - 1)) visit(rs, re);
           } else {
-            visit(arr + 2, r);
+            visit(bl, br);
           }
           return;
         }
@@ -12572,6 +12586,35 @@ export const Logo = () => (
         writeFileSync(wf, src);
         const wRes = runGate(checker, wf, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_TW_ARBITRARY: "0" });
         assert.equal(wRes.status, 0, `R84 #6 (${label}): expected pass, got ${wRes.stdout}`);
+      }
+
+      // Round 85 #1 & #3: .attrs((props) => ({ style: ... })) arrow object return and custom-prop / hex-key masking in template ${...}
+      const r85ArrowPos = join(r72Dir, "r85-arrow-pos.tsx");
+      writeFileSync(
+        r85ArrowPos,
+        'import styled from "styled-components";\nexport const X = styled.div.attrs((props) => ({ style: { color: "#ff00aa !important" } }))`display: block;`;\n'
+      );
+      const r85ArrowPosRes = runGate(checker, r85ArrowPos, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_IMPORTANT: "0" });
+      assert.equal(r85ArrowPosRes.status, 1, `R85 #1 pos: expected gate failure, got ${r85ArrowPosRes.stdout}`);
+      assert.match(r85ArrowPosRes.stdout, /styleColors=1\s+important=1/);
+
+      const r85ArrowNeg = join(r72Dir, "r85-arrow-neg.tsx");
+      writeFileSync(
+        r85ArrowNeg,
+        'import styled from "styled-components";\nexport const X = styled.div.attrs((props) => ({ title: "#ff00aa !important" }))`display: block;`;\n'
+      );
+      const r85ArrowNegRes = runGate(checker, r85ArrowNeg, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_IMPORTANT: "0" });
+      assert.equal(r85ArrowNegRes.status, 0, `R85 #1 neg: expected pass, got ${r85ArrowNegRes.stdout}`);
+
+      for (const [label, fn, src] of [
+        ["styled obj --tok", "r85-tok-a.tsx", 'const A = styled.div`${({on}) => ({ "--tok": "#123456 !important" })}`;'],
+        ["styled jsx --tok", "r85-tok-b.tsx", 'const C = styled.div`${() => <span style={{ "--tok": "#123456 !important" }} />}`;'],
+        ["styled hex key", "r85-tok-c.tsx", 'const B = styled.div`${({on}) => ({ "#ff00aa": { color: "var(--fg)" } })}`;'],
+      ]) {
+        const tf = join(r72Dir, fn);
+        writeFileSync(tf, src);
+        const res = runGate(checker, tf, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_IMPORTANT: "0" });
+        assert.equal(res.status, 0, `R85 #3 (${label}): expected pass, got ${res.stdout}`);
       }
     }
 

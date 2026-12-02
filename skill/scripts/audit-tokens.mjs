@@ -5282,7 +5282,7 @@ export function scanTarget(targetPath, options = {}) {
           const noCmt = sp.isTemplate
             ? normalizeJsCssQuoteEscapesPreservingOffsets(stripCssCommentsInTemplatePreservingLines(rawSlice, allowJsxFile))
             : stripRawCssCommentsPreservingLines(normalizeJsCssQuoteEscapesPreservingOffsets(rawSlice));
-          const afterCust = blankCssCustomPropDeclsPreservingLines(noCmt, sp.isTemplate ? { allowTemplateExpr: true } : {});
+          const afterCust = blankCssCustomPropDeclsPreservingLines(noCmt, sp.isTemplate ? { allowTemplateExpr: true, allowJsx: allowJsxFile } : {});
           for (let k = 0; k < rawSlice.length && sp.start + k < nvChars.length; k++) {
             if (afterCust[k] !== noCmt[k] && nvChars[sp.start + k] !== "\n") {
               nvChars[sp.start + k] = " ";
@@ -9882,6 +9882,38 @@ function runSelfTest() {
       const r84WaiveScan = scanTarget(r84WaiveFile);
       assert.equal(r84WaiveScan.ciFindings.active.length, 0);
       assert.equal(r84WaiveScan.ciFindings.waived.length, 2);
+
+      // Round 85 #2 & #4 regression tests
+      const r85CustFile = join(r83CodeDir, "R85Cust.tsx");
+      writeFileSync(
+        r85CustFile,
+        [
+          'import styled from "styled-components";',
+          'export const A = styled.div`${(p) => p.on ? `--tok: #123456 !important;` : ""}`;',
+          'export const B = () => <div style={`${on ? "--tok: #123456 !important;" : ""}`} />;',
+          "",
+        ].join("\n")
+      );
+      const r85CustScan = scanTarget(r85CustFile);
+      assert.equal(r85CustScan.drift.hardcodedColorHits, 0);
+      assert.equal(r85CustScan.drift.importantOverrides, 0);
+
+      const r85VueFile = join(r83CodeDir, "R85Badge.vue");
+      writeFileSync(
+        r85VueFile,
+        [
+          "<template>",
+          '  <div :class="[',
+          "    /* dsaf-ignore dsaf/tailwind-arbitrary -- active badge color from theme */",
+          "    on && 'bg-[#ff00aa]'",
+          '  ]">hi</div>',
+          "</template>",
+          "",
+        ].join("\n")
+      );
+      const r85VueScan = scanTarget(r85VueFile);
+      assert.equal(r85VueScan.ciFindings.active.length, 0);
+      assert.equal(r85VueScan.ciFindings.waived.length, 1);
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");
