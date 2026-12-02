@@ -481,7 +481,9 @@ function normalizeValue(val, mode = null) {
     if (val.length > 0 && val.every((x) => typeof x === "string" && x.trim().length > 0)) {
       return normalizeCssNumberString(val.map((s) => (/\s/.test(s.trim()) ? `"${s.trim()}"` : s.trim())).join(", "));
     }
-    return JSON.stringify(val.map((item) => normalizeValue(item, mode)));
+    return JSON.stringify(
+      val.map((item) => (typeof item === "number" && Number.isFinite(item) ? (Object.is(item, -0) ? 0 : item) : normalizeValue(item, mode)))
+    );
   }
   if (typeof val === "object") {
     if (Array.isArray(val.components) && val.components.length >= 3) {
@@ -609,7 +611,8 @@ function normalizeValue(val, mode = null) {
     }
     const sorted = {};
     for (const k of Object.keys(val).sort()) {
-      sorted[k] = normalizeValue(val[k], mode);
+      const sub = val[k];
+      sorted[k] = typeof sub === "number" && Number.isFinite(sub) ? (Object.is(sub, -0) ? 0 : sub) : normalizeValue(sub, mode);
     }
     return JSON.stringify(sorted);
   }
@@ -1100,19 +1103,26 @@ function isW3cStructuredValueObj(obj) {
   );
 }
 
+const NON_LENGTH_TOKEN_TYPE_RE = /^(?:font-?weight|opacity|z-?index|ratio|order|number-?ratio)$/i;
+const NON_LENGTH_TOKEN_KEY_RE = /(?:^|\.)(?:font-?weight|weight|line-?height|opacity|z-?index|ratio|order|flex-?(?:grow|shrink)|columns?)(?:$|\.)/i;
+
 function extractComparableCompositeObj(raw, norm) {
   if (raw && typeof raw === "object" && !Array.isArray(raw) && !isW3cStructuredValueObj(raw)) {
     return raw;
   }
-  if (typeof norm === "string" && norm.startsWith("{") && norm.endsWith("}")) {
+  const tryParseObj = (cand) => {
+    if (typeof cand !== "string") return null;
+    const t = cand.trim();
+    if (!t.startsWith("{") || !t.endsWith("}")) return null;
     try {
-      const parsed = JSON.parse(norm);
+      const parsed = JSON.parse(t);
       if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && !isW3cStructuredValueObj(parsed)) {
         return parsed;
       }
     } catch {}
-  }
-  return null;
+    return null;
+  };
+  return tryParseObj(raw) || tryParseObj(norm);
 }
 
 export function valuesMatch(fVal, dVal, mode = null, options = {}) {
@@ -1137,7 +1147,19 @@ export function valuesMatch(fVal, dVal, mode = null, options = {}) {
   if (compA && compB) {
     const keysA = Object.keys(compA).sort();
     const keysB = Object.keys(compB).sort();
-    if (keysA.length === keysB.length && keysA.every((k, idx) => k === keysB[idx] && valuesMatch(compA[k], compB[k], mode))) {
+    if (
+      keysA.length === keysB.length &&
+      keysA.every((k, idx) => {
+        if (k !== keysB[idx]) return false;
+        const aSub = compA[k];
+        const bSub = compB[k];
+        if (NON_LENGTH_TOKEN_KEY_RE.test(k)) {
+          return valuesMatch(aSub, bSub, mode, { ...options, allowUnitlessLength: false, disallowNumericLength: true });
+        }
+        const subAllowUnitless = Boolean(options?.allowUnitlessLength) || typeof aSub === "number" || typeof bSub === "number";
+        return valuesMatch(aSub, bSub, mode, { ...options, allowUnitlessLength: subAllowUnitless });
+      })
+    ) {
       return true;
     }
   }
@@ -1145,7 +1167,7 @@ export function valuesMatch(fVal, dVal, mode = null, options = {}) {
     try {
       const arrA = JSON.parse(normA);
       const arrB = JSON.parse(normB);
-      if (Array.isArray(arrA) && Array.isArray(arrB) && arrA.length === arrB.length && arrA.every((x, i) => valuesMatch(x, arrB[i], mode))) {
+      if (Array.isArray(arrA) && Array.isArray(arrB) && arrA.length === arrB.length && arrA.every((x, i) => valuesMatch(x, arrB[i], mode, options))) {
         return true;
       }
     } catch {}
@@ -1175,7 +1197,10 @@ export function valuesMatch(fVal, dVal, mode = null, options = {}) {
   const hasLengthUnit = (s) => /(?:px|rem|em)$/i.test(String(s || "").trim());
   const bothHaveUnits = hasLengthUnit(normA) && hasLengthUnit(normB);
   const eitherZero = pxA === 0 && pxB === 0 && (hasLengthUnit(normA) || hasLengthUnit(normB));
-  const numericInput = (allowUnitlessLength || typeof fVal === "number" || typeof dVal === "number") && (hasLengthUnit(normA) || hasLengthUnit(normB));
+  const numericInput =
+    !options?.disallowNumericLength &&
+    (allowUnitlessLength || typeof fVal === "number" || typeof dVal === "number") &&
+    (hasLengthUnit(normA) || hasLengthUnit(normB));
   if (pxA !== null && pxB !== null && (bothHaveUnits || eitherZero || numericInput) && Math.abs(pxA - pxB) <= 0.05) {
     return true;
   }
@@ -1318,9 +1343,6 @@ function containsTokenRef(val) {
   }
   return false;
 }
-
-const NON_LENGTH_TOKEN_TYPE_RE = /^(?:font-?weight|opacity|z-?index|ratio|order|number-?ratio)$/i;
-const NON_LENGTH_TOKEN_KEY_RE = /(?:^|\.)(?:font-?weight|weight|line-?height|opacity|z-?index|ratio|order|flex-?(?:grow|shrink)|columns?)(?:$|\.)/i;
 
 function flattenGenericTokens(
   node,
@@ -2234,11 +2256,9 @@ function extractSplitCssText(cssText) {
       curHeader = "";
       if (!wasSkipped && pending) bufBeforeReset.push(pending);
       pending = "";
-      const popKind = scopeStack.pop();
-      if (!wasSkipped) {
-        const isDarkBuf = bufBeforeReset === darkRootOut || bufBeforeReset === darkScopedOut;
-        if (popKind === "scoped") (isDarkBuf ? darkScopedOut : scopedOut).push(" }\n");
-        else (isDarkBuf ? darkRootOut : rootOut).push(" }\n");
+      scopeStack.pop();
+      if (!wasSkipped && bufBeforeReset) {
+        bufBeforeReset.push(" }\n");
       }
     } else {
       if (ch === ";") {
@@ -2570,7 +2590,30 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
       "__pycache__",
       ".venv",
     ]);
+    const isExcludedDefinedRel = (relPath, isDirEntry = false) => {
+      const norm = String(relPath || "").replace(/\\/g, "/").replace(/\/+$/, "");
+      if (!norm || norm === ".") return false;
+      const segs = norm.split("/").filter(Boolean);
+      const dirSegs = isDirEntry ? segs : segs.slice(0, -1);
+      if (dirSegs.some((seg) => skip.has(seg) || seg.startsWith("."))) return true;
+      if (skip.has(segs[segs.length - 1])) return true;
+      if (/(^|\/)(?:tests?|__tests__|fixtures|__fixtures__|storybook-static|_audit|ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)(?:\/|$)/i.test(norm)) {
+        return true;
+      }
+      if (!isDirEntry) {
+        if (/(?:\.test\.|\.spec\.|\.min\.|\.bundle\.)/i.test(norm)) return true;
+        const base = basename(norm).toLowerCase();
+        if (/(?:^|[._-])(?:test|mock|fixture)(?:$|[._-])/i.test(base)) return true;
+      }
+      return false;
+    };
+    const isAuthJsonTarget = (fileNameLow, relPath) =>
+      fileNameLow.endsWith(".json") &&
+      (/(?:^|[._-])(?:auth|csrf|jwt|oauth|oa|session|refresh|access|api|secret|bearer|snooze|reset|verify|invite)(?:$|[._-])/.test(fileNameLow) ||
+        /(?:^|[/_.-])(?:auth|oauth|oa|jwt|csrf|session|access|refresh|api|secret|bearer|snooze|reset|verify|invite)[/_.-]?tokens?(?:[._-][^/]*)?\.json$/i.test(relPath) ||
+        /(?:^|\/)(?:auth|oauth|oa|jwt|csrf|session|access|refresh|api|secret|bearer)\/.+\.json$/i.test(relPath));
     const visitedDirs = new Set();
+    const visitedFiles = new Set();
     const walk = (cur) => {
       let realCur = cur;
       try {
@@ -2587,10 +2630,12 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
         const full = join(cur, e.name);
         let isDir = e.isDirectory();
         let isFile = e.isFile();
+        let resolvedEntry = null;
         if (e.isSymbolicLink()) {
           try {
             const realEntry = realpathSync(full);
             if (!isWithinRoot(realEntry, rootReal)) continue;
+            resolvedEntry = realEntry;
             const fst = statSync(full);
             isDir = fst.isDirectory();
             isFile = fst.isFile();
@@ -2599,23 +2644,42 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
           }
         }
         if (isDir) {
-          if (!e.name.startsWith(".")) walk(full);
+          if (e.name.startsWith(".")) continue;
+          const dirRel = relative(dir, full).replace(/\\/g, "/");
+          let realEntryDir = resolvedEntry;
+          if (!realEntryDir) {
+            try {
+              realEntryDir = realpathSync(full);
+            } catch {
+              continue;
+            }
+          }
+          if (!isWithinRoot(realEntryDir, rootReal)) continue;
+          const realDirRel = relative(rootReal, realEntryDir).replace(/\\/g, "/");
+          if (isExcludedDefinedRel(dirRel, true) || isExcludedDefinedRel(realDirRel, true)) continue;
+          walk(full);
           continue;
         }
         if (!isFile) continue;
         {
-          if (canonExcludes.has(canonFsPath(full))) continue;
+          let realFile = resolvedEntry;
+          if (!realFile) {
+            try {
+              realFile = realpathSync(full);
+            } catch {
+              continue;
+            }
+          }
+          if (!isWithinRoot(realFile, rootReal)) continue;
+          if (canonExcludes.has(canonFsPath(full)) || canonExcludes.has(canonFsPath(realFile))) continue;
           const rel = relative(dir, full).replace(/\\/g, "/");
-          if (/(^|\/)(?:tests?|__tests__|fixtures|__fixtures__|storybook-static|_audit|ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)\//i.test(rel)) continue;
-          if (/(?:\.test\.|\.spec\.|\.min\.|\.bundle\.)/i.test(rel)) continue;
+          const realRel = relative(rootReal, realFile).replace(/\\/g, "/");
+          if (isExcludedDefinedRel(rel, false) || isExcludedDefinedRel(realRel, false)) continue;
           const low = e.name.toLowerCase();
-          if (/(?:^|[._-])(?:test|mock|fixture)(?:$|[._-])/i.test(low)) continue;
-          const isAuthTokenJson =
-            low.endsWith(".json") &&
-            (/(?:^|[._-])(?:auth|csrf|jwt|oauth|oa|session|refresh|access|api|secret|bearer|snooze|reset|verify|invite)(?:$|[._-])/i.test(low) ||
-              /(?:^|[/_.-])(?:auth|oauth|oa|jwt|csrf|session|access|refresh|api|secret|bearer|snooze|reset|verify|invite)[/_.-]?tokens?(?:[._-][^/]*)?\.json$/i.test(rel) ||
-              /(?:^|\/)(?:auth|oauth|oa|jwt|csrf|session|access|refresh|api|secret|bearer)\/.+\.json$/i.test(rel));
-          if (isAuthTokenJson) continue;
+          const realLow = basename(realFile).toLowerCase();
+          if (isAuthJsonTarget(low, rel) || isAuthJsonTarget(realLow, realRel)) continue;
+          if (visitedFiles.has(realFile)) continue;
+          visitedFiles.add(realFile);
           const isTokenRootDir = /^(?:tokens|design-tokens)$/i.test(basename(resolve(dir)));
           if (
             low.endsWith(".json") &&
@@ -3156,7 +3220,26 @@ export function scanCodeConnect(codeConnectDir) {
   if (!codeConnectDir) return null;
   const abs = resolve(codeConnectDir);
   if (!existsSync(abs)) throw new Error(`Code Connect directory not found: ${abs}`);
-  const skip = new Set([".git", "node_modules", "dist", "build", ".next"]);
+  const skip = new Set([
+    ".git",
+    "node_modules",
+    "dist",
+    "build",
+    ".next",
+    "coverage",
+    "playwright-report",
+    "test-results",
+    "audit-output",
+    "dsaf-audit-output",
+    "draft",
+    "storybook-static",
+    "_audit",
+    "_vendor",
+    "_site",
+    "src-tauri",
+    "__pycache__",
+    ".venv",
+  ]);
   const files = [];
   const mappedComponents = new Set();
   let batchEntriesCount = 0;
@@ -3382,6 +3465,17 @@ export function scanCodeConnect(codeConnectDir) {
       scanFile(abs, abs.split(/[/\\]/).pop() || abs);
     }
   } else if (rootSt.isDirectory()) {
+    const isExcludedCcRel = (relPath, isDirEntry = false, checkDotDirs = false) => {
+      const norm = String(relPath || "").replace(/\\/g, "/").replace(/\/+$/, "");
+      if (!norm || norm === ".") return false;
+      const segs = norm.split("/").filter(Boolean);
+      if (segs.some((seg) => skip.has(seg))) return true;
+      if (checkDotDirs) {
+        const dirSegs = isDirEntry ? segs : segs.slice(0, -1);
+        if (dirSegs.some((seg) => seg.startsWith("."))) return true;
+      }
+      return false;
+    };
     const visitedDirs = new Set();
     const walk = (dir) => {
       let realDir;
@@ -3398,10 +3492,12 @@ export function scanCodeConnect(codeConnectDir) {
         const full = join(dir, e.name);
         let isDir = e.isDirectory();
         let isFile = e.isFile();
+        let resolvedEntry = null;
         if (e.isSymbolicLink()) {
           try {
             const realEntry = realpathSync(full);
             if (!isWithinRoot(realEntry, rootReal)) continue;
+            resolvedEntry = realEntry;
             const st = statSync(full);
             isDir = st.isDirectory();
             isFile = st.isFile();
@@ -3410,18 +3506,35 @@ export function scanCodeConnect(codeConnectDir) {
           }
         }
         if (isDir) {
-          if (!e.name.startsWith(".")) walk(full);
+          if (e.name.startsWith(".")) continue;
+          const dirRel = relative(abs, full).replace(/\\/g, "/");
+          let realEntryDir = resolvedEntry;
+          if (!realEntryDir) {
+            try {
+              realEntryDir = realpathSync(full);
+            } catch {
+              continue;
+            }
+          }
+          if (!isWithinRoot(realEntryDir, rootReal)) continue;
+          const realDirRel = relative(rootReal, realEntryDir).replace(/\\/g, "/");
+          if (isExcludedCcRel(dirRel, true, true) || isExcludedCcRel(realDirRel, true, false)) continue;
+          walk(full);
           continue;
         }
         if (!isFile) continue;
         if (/\.figma(?:\.batch)?\.(ts|tsx|js|jsx)$/i.test(e.name)) {
-          let realFile;
-          try {
-            realFile = realpathSync(full);
-          } catch {
-            continue;
+          let realFile = resolvedEntry;
+          if (!realFile) {
+            try {
+              realFile = realpathSync(full);
+            } catch {
+              continue;
+            }
           }
-          if (!isWithinRoot(realFile, rootReal) || visitedFiles.has(realFile)) continue;
+          if (!isWithinRoot(realFile, rootReal)) continue;
+          const realRel = relative(rootReal, realFile).replace(/\\/g, "/");
+          if (isExcludedCcRel(realRel, false, false) || visitedFiles.has(realFile)) continue;
           visitedFiles.add(realFile);
           scanFile(full, relative(abs, full));
         }
@@ -6693,6 +6806,85 @@ function runSelfTest() {
         false,
         "R68 #6: out-of-gamut negative-whiteness hwb must not collapse to clamped sRGB #804000"
       );
+
+      // Round 69 (#5 resolved symlink exclusions in scanDir/scanCodeConnect, #7 nested at-rule closing brace routing, #8 numeric composite fields)
+      const r69SymDir = join(scratch, "r69-sym-excl");
+      mkdirSync(join(r69SymDir, "node_modules/pkg"), { recursive: true });
+      mkdirSync(join(r69SymDir, "tests/fixtures"), { recursive: true });
+      mkdirSync(join(r69SymDir, "dist"), { recursive: true });
+      mkdirSync(join(r69SymDir, "src"), { recursive: true });
+      writeFileSync(join(r69SymDir, "node_modules/pkg/tokens.css"), ":root { --vendor-bad: #ff00aa; }\n");
+      writeFileSync(join(r69SymDir, "node_modules/pkg/Btn.figma.tsx"), 'export default { id: "Btn" };\n');
+      writeFileSync(join(r69SymDir, "tests/fixtures/bad.tokens.json"), JSON.stringify({ bad: { fixture: { $type: "color", $value: "#ff00aa" } } }));
+      writeFileSync(join(r69SymDir, "dist/bundle.min.css"), ":root { --dist-bad: #ff00aa; }\n");
+      writeFileSync(join(r69SymDir, "src/ok.tokens.json"), JSON.stringify({ brand: { ok: { $type: "color", $value: "#112233" } } }));
+      symlinkSync(join(r69SymDir, "node_modules/pkg"), join(r69SymDir, "src/vendor-link"));
+      symlinkSync(join(r69SymDir, "tests/fixtures/bad.tokens.json"), join(r69SymDir, "src/fixture.tokens.json"));
+      symlinkSync(join(r69SymDir, "dist/bundle.min.css"), join(r69SymDir, "src/app.css"));
+      symlinkSync(join(r69SymDir, "node_modules/pkg/Btn.figma.tsx"), join(r69SymDir, "src/Btn.figma.tsx"));
+      const r69Loaded = loadDefinedTokens(r69SymDir);
+      assert.equal(r69Loaded.size, 1, "R69 #5: loadDefinedTokens must ignore symlinks resolving to excluded dirs/files");
+      assert.equal(r69Loaded.get("brand.ok"), "#112233");
+      const r69Cc = scanCodeConnect(r69SymDir);
+      assert.equal(r69Cc.codeConnectFiles, 0, "R69 #5: scanCodeConnect must ignore symlinks resolving into node_modules");
+
+      const r69NestDir = join(scratch, "r69-nested-at");
+      mkdirSync(r69NestDir, { recursive: true });
+      writeFileSync(
+        join(r69NestDir, "nested.css"),
+        [
+          ".card {",
+          "  @media (min-width: 768px) {",
+          "    --card-pad: 16px",
+          "  }",
+          "  --card-color: #111111;",
+          "}",
+          '[data-theme="dark"] .card {',
+          "  @media (min-width: 768px) {",
+          "    --card-dark-pad: 12px",
+          "  }",
+          "  --card-dark-color: #222222;",
+          "}",
+        ].join("\n") + "\n"
+      );
+      const r69NestLoaded = loadDefinedTokens(r69NestDir);
+      assert.equal(r69NestLoaded.get("card.pad"), "16px", "R69 #7: nested @media closing brace without trailing ; must not corrupt --card-pad");
+      assert.equal(r69NestLoaded.get("card.color"), "#111111");
+      assert.equal(r69NestLoaded.__darkCssTokens?.get("card.dark.pad"), "12px", "R69 #7: dark nested @media closing brace must route cleanly");
+      assert.equal(r69NestLoaded.__darkCssTokens?.get("card.dark.color"), "#222222");
+
+      assert.equal(
+        valuesMatch(
+          JSON.stringify({ fontSize: 16, fontWeight: "bold", lineHeight: 1.5 }),
+          { fontSize: { value: 16, unit: "px" }, fontWeight: 700, lineHeight: "1.5" }
+        ),
+        true,
+        "R69 #8: normalized composite numeric subfields must match structured unit lengths and weight aliases"
+      );
+      assert.equal(
+        valuesMatch(JSON.stringify({ lineHeight: 1.5 }), { lineHeight: "1.5px" }),
+        false,
+        "R69 #8 negative: unitless lineHeight must not match px length"
+      );
+      assert.equal(
+        valuesMatch(JSON.stringify({ fontWeight: 700 }), { fontWeight: "700px" }),
+        false,
+        "R69 #8 negative: fontWeight must not match px length"
+      );
+      const r69CompDir = join(scratch, "r69-comp");
+      mkdirSync(r69CompDir, { recursive: true });
+      const r69CompFig = join(scratch, "r69-comp.fig.json");
+      writeFileSync(
+        join(r69CompDir, "tokens.json"),
+        JSON.stringify({ type: { body: { $type: "typography", $value: { fontSize: 16, fontWeight: "Bold", lineHeight: 1.5 } } } })
+      );
+      writeFileSync(
+        r69CompFig,
+        JSON.stringify({ type: { body: { $type: "typography", $value: { fontSize: { value: 16, unit: "px" }, fontWeight: 700, lineHeight: "1.5" } } } })
+      );
+      const r69CompCmp = compareVertices({ figmaPath: r69CompFig, tokensArg: r69CompDir });
+      assert.equal(r69CompCmp.summary.matchedCount, 1, "R69 #8: composite typography token must match without false drift");
+      assert.equal(r69CompCmp.summary.valueDriftCount, 0);
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

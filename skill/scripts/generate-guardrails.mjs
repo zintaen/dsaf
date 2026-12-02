@@ -6635,8 +6635,37 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     String(str || "").replace(/\\\\([\\\\nrtfv"'\`]|[^\\n])/g, (m, c) => (/[nrtfv]/.test(c) ? " " : c));
   const stripTwContentVal = (str) => {
     const raw = String(str || "");
-    if (!raw || !raw.includes("content-[")) return raw;
+    if (!raw || (!raw.includes("content-[") && !raw.includes('"') && !raw.includes("'"))) return raw;
     const chars = raw.split("");
+    let q = null;
+    let qStart = -1;
+    for (let qi = 0; qi < raw.length; qi++) {
+      const ch = raw[qi];
+      if (q) {
+        if (ch === "\\\\" && qi + 1 < raw.length) {
+          qi++;
+          continue;
+        }
+        if (ch === q) {
+          for (let p = qStart; p <= qi; p++) if (chars[p] !== "\\n") chars[p] = "_";
+          q = null;
+          qStart = -1;
+        } else if (ch === "\\n") {
+          for (let p = qStart; p < qi; p++) if (chars[p] !== "\\n") chars[p] = "_";
+          q = null;
+          qStart = -1;
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        q = ch;
+        qStart = qi;
+      }
+    }
+    if (q && qStart !== -1) {
+      for (let p = qStart; p < raw.length; p++) if (chars[p] !== "\\n") chars[p] = "_";
+    }
+    if (!raw.includes("content-[")) return chars.join("");
     const re = /(?<=^|[\\s"'\`:])!?content-\\[/g;
     let searchPos = 0;
     let cm;
@@ -6644,21 +6673,21 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
       if (cm.index < searchPos) continue;
       const openB = cm.index + cm[0].length - 1;
       let br = 1;
-      let q = null;
+      let cq = null;
       let j = openB + 1;
       while (j < raw.length && br > 0) {
         const c = raw[j];
-        if (q) {
+        if (cq) {
           if (c === "\\\\" && j + 1 < raw.length) {
             j += 2;
             continue;
           }
-          if (c === q || c === "\\n") q = null;
+          if (c === cq || c === "\\n") cq = null;
           j++;
           continue;
         }
         if (c === '"' || c === "'") {
-          q = c;
+          cq = c;
           j++;
           continue;
         }
@@ -7319,6 +7348,7 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
       while (
         afterIdx < preJsxCleanLines.length &&
         (standaloneLines.has(afterIdx) ||
+          singleContainerLineSet.has(afterIdx) ||
           multiContainerLineSet.has(afterIdx) ||
           isCommentOnlySingleLine(afterIdx) ||
           /^\\s*$/.test(liveLine(afterIdx)))
@@ -7329,16 +7359,16 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
       if (afterCloseTrim && (/^[<{]/.test(afterCloseTrim) || jsxChildBraceStarts.has(c.openPos))) {
         jsxCleanChars[c.openPos] = " ";
         jsxCleanChars[c.closePos] = " ";
+        c.validJsx = true;
+        c.targetIdx = afterIdx;
         if (c.isSingle) {
           singleContainerLineSet.add(c.openLineIdx);
         } else {
-          c.validJsx = true;
-          c.targetIdx = afterIdx;
           for (let li = c.openLineIdx; li <= c.closeLineIdx; li++) {
             if (liveLine(li).trim() === "") multiContainerLineSet.add(li);
           }
-          for (const t of c.enclosed) tokenToMultiContainer.set(t, c);
         }
+        for (const t of c.enclosed) tokenToMultiContainer.set(t, c);
       }
     }
   }
@@ -11529,6 +11559,42 @@ export const Logo = () => (
         const res = runGate(checker, fp);
         assert.equal(res.status, 0, `R68 #4 (${fn}): url(/img?x=!important) must stay clean: ${res.stdout}`);
       }
+
+      // Round 69 (#3 quoted CSS literals inside Tailwind arbitrary variants, #4 single-line {/* dsaf-ignore ... */} + blank line)
+      const r69TwDir = join(r48Dir, "r69-tw-quoted");
+      mkdirSync(r69TwDir, { recursive: true });
+      const twReactDir = join(scratch, "r69-react-guardrails");
+      generateGuardrails({ outDir: twReactDir, stack: "react", mode: "C" });
+      const reactChecker = join(twReactDir, "check-design-discipline.mjs");
+      for (const [fn, code] of [
+        ["A.tsx", 'export const A = () => <div className="data-[msg=\'p-[13px]\']:flex" />;\n'],
+        ["B.tsx", 'export const B = () => <div className="data-[msg=\'bg-[#ff00aa]\']:flex" />;\n'],
+        ["C.html", '<div class=\'data-[msg="p-[13px]"]:flex\'></div>\n'],
+        ["D.tsx", 'export const D = ({ clsx }: any) => <div className={clsx("data-[msg=\\"p-[13px] bg-[#ff00aa]\\"]:flex")} />;\n'],
+        ["E.tsx", 'export const E = () => <div className="has-[>[data-x=\'p-[13px]\']]:flex" />;\n'],
+      ]) {
+        const fp = join(r69TwDir, fn);
+        writeFileSync(fp, code);
+        assert.equal(runGate(reactChecker, fp).status, 0, `R69 #3 (${fn}): quoted literal in Tailwind variant must stay clean`);
+        assert.equal(runGate(checker, fp).status, 0, `R69 #3 tailwind stack (${fn}): quoted literal in Tailwind variant must stay clean`);
+      }
+      const r69Neg = join(r69TwDir, "Neg.tsx");
+      writeFileSync(r69Neg, 'export const Neg = () => <div className="data-[msg=\'ok\']:flex p-[13px]" />;\n');
+      assert.equal(runGate(reactChecker, r69Neg).status, 1, "R69 #3 negative: real p-[13px] after quoted variant must still fail");
+
+      const r69SingleTsx = join(r69TwDir, "Single.tsx");
+      writeFileSync(
+        r69SingleTsx,
+        'export const X = () => (\n  <div>\n    {/* dsaf-ignore dsaf/hardcoded-color -- valid waiver for legacy card brand accent */}\n\n    <span style={{ color: "#ff00aa" }} />\n  </div>\n);\n'
+      );
+      assert.equal(runGate(reactChecker, r69SingleTsx).status, 0, "R69 #4: single-line {/* dsaf-ignore ... */} + blank line must waive JSX style");
+
+      const r69SingleSvelte = join(r69TwDir, "Single.svelte");
+      writeFileSync(
+        r69SingleSvelte,
+        '<div>\n  {/* dsaf-ignore dsaf/tailwind-arbitrary -- valid waiver for legacy card brand accent */}\n\n  <span class="bg-[#ff00aa]" />\n</div>\n'
+      );
+      assert.equal(runGate(checker, r69SingleSvelte).status, 0, "R69 #4: single-line {/* dsaf-ignore ... */} + blank line must waive Svelte class");
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

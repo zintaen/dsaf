@@ -27,6 +27,7 @@ import {
   extractSubjectSelector,
   extractTailwindClassSpans,
   extractVideoTags,
+  findAtApplyOutlineRemovals,
   findOutlineRemovals,
   getTwUtilityPart,
   hasVisibleFocusIndicator,
@@ -269,6 +270,9 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       directPatchedCoveredLines.get(targetBlk).push(ln);
     }
   };
+  const hasAnyImportantOutlineRemoval = (body) =>
+    findOutlineRemovals(body).some((om) => om.isImportant) ||
+    findAtApplyOutlineRemovals(body).some((om) => om.isImportant);
   const scheduledFvEntries = [];
   for (const preBlk of blocks) {
     if (preBlk.inKeyframes) continue;
@@ -292,10 +296,9 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
         preMatches.some((om) => om.isImportant) ||
         allCandidateBlocks.some((other) => {
           if (other === preBlk || !condCovers(other, preBlk)) return false;
-          const oRem = findOutlineRemovals(other.body);
-          if (!oRem.some((om) => om.isImportant)) return false;
-          return splitTopLevelCommas(other.resolvedSelector || other.selector || "").some((ob) =>
-            preResBases.has(normBaseKey(ob))
+          if (!hasAnyImportantOutlineRemoval(other.body)) return false;
+          return splitTopLevelCommas(other.resolvedSelector || other.selector || "").some(
+            (ob) => !/(?<!\\):not\([^)]*:focus-visible[^)]*\)/i.test(ob) && preResBases.has(normBaseKey(ob))
           );
         });
       directPatchedFvBody.set(
@@ -678,11 +681,15 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
     const isBlockUnfixableOutlineRemoval = (other) => {
       if (!other || other.inKeyframes || directPatchedFvBody.has(other)) return false;
       const oRem = findOutlineRemovals(other.body);
-      if (oRem.length === 0) return false;
+      const oApp = findAtApplyOutlineRemovals(other.body);
+      if (oRem.length === 0 && oApp.length === 0) return false;
       const oEff = other.resolvedSelector || other.selector || "";
       const oSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(oEff, other) : {};
       if (hasVisibleFocusIndicator(other.body, oEff, oSupp) || isSelectorSafeForOutlineNone(oEff, other)) return false;
       if (externalBlockSet.has(other)) return true;
+      if (oRem.length === 0 && oApp.length > 0) {
+        return oApp.some((o) => o.isImportant) || !sliceBlkSet.has(other);
+      }
       const oRawBrs = splitTopLevelCommas(
         sliceBlkSet.has(other) ? sliceText.slice(other.selectorStart, other.bodyStart - 1).trim() : String(other.selector || "").trim()
       )
@@ -720,7 +727,9 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       const oHasDyn = Boolean(opts.isJsxStyle) && /\$\{/.test(raw.slice(oBodyStartAbs, oBodyEndAbs));
       const oHasOther =
         oBodyChars.join("").trim().length > 0 || (typeof other.fullBody === "string" && other.fullBody !== other.body) || oHasDyn;
-      if (oRem.some((o) => o.isImportant) && (oHasOther || oRawBrs.some((b) => !hasFocusOutsideNot(b)))) return true;
+      if ((oRem.some((o) => o.isImportant) || oApp.some((o) => o.isImportant)) && (oHasOther || oRawBrs.some((b) => !hasFocusOutsideNot(b)))) {
+        return true;
+      }
       return false;
     };
     const isBlockedByCascadeImportant =
@@ -729,8 +738,7 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
         const fvBases = new Set(resolvedTargetsForFv(fvSel).map((t) => normBaseKeyWithWrappers(t, true)).filter(Boolean));
         return allCandidateBlocks.some((other) => {
           if (other === blk || directPatchedFvBody.has(other) || !conditionsCover(other, blk)) return false;
-          const oRem = findOutlineRemovals(other.body);
-          if (!oRem.some((om) => om.isImportant)) return false;
+          if (!hasAnyImportantOutlineRemoval(other.body)) return false;
           return splitTopLevelCommas(other.resolvedSelector || other.selector || "").some(
             (ob) => !/(?<!\\):not\([^)]*:focus-visible[^)]*\)/i.test(ob) && fvBases.has(normBaseKeyWithWrappers(ob, true))
           );
@@ -749,19 +757,20 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
         if (other === blk || !conditionsCover(other, blk) || !isBlockUnfixableOutlineRemoval(other)) return false;
         const layerCmp = compareCascadeLayerOrder(other, blk);
         const otherOrder = getBlockOrder(other);
+        const otherHasImp = hasAnyImportantOutlineRemoval(other.body);
         const isLaterSameLayer =
           layerCmp === 0 &&
           !externalBlockSet.has(other) &&
           otherOrder !== null &&
           blkOrder !== null &&
           otherOrder > blkOrder;
-        if (layerCmp <= 0 && !isLaterSameLayer) return false;
-        const includeWhere = layerCmp > 0;
+        if (!otherHasImp && layerCmp <= 0 && !isLaterSameLayer) return false;
+        const includeWhere = layerCmp > 0 || otherHasImp;
         const fvBases = new Set(resolvedTargetsForFv(fvSel).map((t) => normBaseKeyWithWrappers(t, includeWhere)).filter(Boolean));
         return splitTopLevelCommas(other.resolvedSelector || other.selector || "").some((ob) => {
           if (/(?<!\\):not\([^)]*:focus-visible[^)]*\)/i.test(ob)) return false;
           if (!fvBases.has(normBaseKeyWithWrappers(ob, includeWhere))) return false;
-          return layerCmp > 0 || /(?<!\\):focus(?:-visible)?(?![a-z-])/i.test(stripNotPseudo(ob));
+          return otherHasImp || layerCmp > 0 || /(?<!\\):focus(?:-visible)?(?![a-z-])/i.test(stripNotPseudo(ob));
         });
       });
     const unblockedMissingFv = missingFv.filter((fvSel) => !isFvBlockedByUnfixableOverride(fvSel));
@@ -3402,6 +3411,46 @@ function runSelfTest() {
       assert.equal(r68AliasRes.protectedSkipped.length, 1);
       assert.match(r68AliasRes.protectedSkipped[0].reason, /symlink/i);
       assert.equal(readFileSync(aliasTargetCss, "utf8"), ".r { transition: all 0.2s; }\n", "R68 #3: symlink target must remain unmodified");
+
+      // Round 69 (#2 @apply !outline-none / outline-none! / outline-none !important cascade awareness)
+      const r69Dir = join(scratch, "r69-tests");
+      mkdirSync(r69Dir, { recursive: true });
+      const r69SingleFile = join(r69Dir, "single.css");
+      const r69SingleOrig = ".card { @apply !outline-none !ring-0; }\n.card:focus { color: red; outline: none; }\n";
+      writeFileSync(r69SingleFile, r69SingleOrig);
+      const r69SingleRes = applyFloorFixes(r69SingleFile, { dryRun: false });
+      assert.equal(r69SingleRes.beforeFloor, 2);
+      assert.equal(r69SingleRes.afterFloor, 2);
+      assert.equal(r69SingleRes.patchesApplied, 0, "R69 #2: unfixable @apply !outline-none !ring-0 must block non-!important :focus-visible insertion");
+      assert.equal(r69SingleRes.manualSkipped.length, 2);
+      assert.equal(readFileSync(r69SingleFile, "utf8"), r69SingleOrig);
+
+      const r69ExtDir = join(r69Dir, "ext");
+      mkdirSync(join(r69ExtDir, "src"), { recursive: true });
+      const r69DsCss = join(r69ExtDir, "ds.css");
+      const r69AppCss = join(r69ExtDir, "src/app.css");
+      writeFileSync(r69DsCss, ".card { @apply !outline-none; }\n.btn { @apply outline-none !important; }\n");
+      writeFileSync(r69AppCss, ".card:focus-visible { outline: none; }\n.btn:focus { color: red; outline: none; }\n");
+      const r69ExtRes = applyFloorFixes(r69AppCss, { dryRun: false, dsCss: [r69DsCss] });
+      assert.equal(r69ExtRes.beforeFloor, 2);
+      assert.equal(r69ExtRes.patchesApplied, 1, "R69 #2: direct :focus-visible patch must apply while unfixable .btn:focus is skipped");
+      assert.equal(r69ExtRes.afterFloor, 1);
+      assert.equal(r69ExtRes.manualSkipped.length, 1);
+      const r69ExtAfter = readFileSync(r69AppCss, "utf8");
+      assert.match(r69ExtAfter, /\.card:focus-visible\s*\{[^}]*outline:[^;]*!important/, "R69 #2: must emit !important against external @apply !outline-none");
+      assert.doesNotMatch(r69ExtAfter, /\.btn:focus-visible/, "R69 #2: must not emit broken non-!important .btn:focus-visible against external @apply outline-none !important");
+
+      const r69ChipDir = join(r69Dir, "chip");
+      mkdirSync(join(r69ChipDir, "src"), { recursive: true });
+      const r69ChipDs = join(r69ChipDir, "ds.css");
+      const r69ChipCss = join(r69ChipDir, "src/chip.css");
+      writeFileSync(r69ChipDs, ".chip { @apply outline-0!; }\n");
+      writeFileSync(r69ChipCss, ".chip:focus { outline: none; }\n");
+      const r69ChipRes = applyFloorFixes(r69ChipCss, { dryRun: false, dsCss: [r69ChipDs] });
+      assert.equal(r69ChipRes.beforeFloor, 1);
+      assert.equal(r69ChipRes.afterFloor, 0);
+      assert.equal(r69ChipRes.patchesApplied, 1);
+      assert.equal(readFileSync(r69ChipCss, "utf8"), ".chip:focus:not(:focus-visible) { outline: none; }\n");
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

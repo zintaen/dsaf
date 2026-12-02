@@ -2965,13 +2965,13 @@ async function auditGeometryApcaInventoryAndSlop(page, isMobile) {
       if (isLabelable) {
         if (el.id) {
           const lbl = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-          if (lbl) {
+          if (lbl && lbl.control === el) {
             const lTxt = (lbl.getAttribute("aria-label") || "").trim() || collectAccText(lbl, true, new Set([el]), el).trim();
             if (lTxt) return lTxt;
           }
         }
         const wrapLabel = el.closest("label");
-        if (wrapLabel) {
+        if (wrapLabel && wrapLabel.control === el) {
           const wTxt = (wrapLabel.getAttribute("aria-label") || "").trim() || collectAccText(wrapLabel, true, new Set([el]), el).trim();
           if (wTxt) return wTxt;
         }
@@ -4294,6 +4294,12 @@ async function runSelfTest() {
       (liveSrc.match(/\[inert\],\s*\[aria-disabled="true"\]/g) || []).length >= 4,
       "R68 #8: auditLiveInteractions must filter [inert] and ancestor [aria-disabled=\"true\"] across tabs, details, and theme toggle"
     );
+    const accNameStart = selfSrc.indexOf("const getAccName = (el) => {");
+    const accNameEnd = accNameStart > 0 ? selfSrc.indexOf("if (el.tagName === \"SELECT\")", accNameStart) : -1;
+    assert.ok(accNameStart > 0 && accNameEnd > accNameStart, "getAccName must exist in audit-runtime.mjs");
+    const accLabelSrc = selfSrc.slice(accNameStart, accNameEnd);
+    assert.match(accLabelSrc, /if\s*\(\s*lbl\s*&&\s*lbl\.control\s*===\s*el\s*\)/, "R69 #9: label[for] fallback must verify lbl.control === el");
+    assert.match(accLabelSrc, /if\s*\(\s*wrapLabel\s*&&\s*wrapLabel\.control\s*===\s*el\s*\)/, "R69 #9: enclosing label fallback must verify wrapLabel.control === el");
 
     // Round 15 regressions (R15-A3-01): backdrop-filter must not be conflated with background-image inside opacity group
     const r15BackdropWhite = resolvePixelBehindFg(

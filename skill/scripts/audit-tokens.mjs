@@ -2085,6 +2085,133 @@ function extractPointerValue(ref, byPath, mode = null) {
   return resolveTokenModeValue(tTok, mode);
 }
 
+function resolveColorToCssExpr(val, byPath, stack = [], mode = null) {
+  const pickModeTarget = (t) => {
+    if (!t) return null;
+    if ((mode === "light" || mode === "dark") && !/^(?:light|dark)\./i.test(t)) {
+      const prefixes = getModePrefixes(byPath).filter((mp) => mp.toLowerCase() === mode);
+      for (const mp of prefixes) {
+        const pref = `${mp}.${t}`;
+        if (byPath.has(pref) && !stack.includes(pref)) return pref;
+        for (let dotIdx = t.indexOf("."); dotIdx !== -1; dotIdx = t.indexOf(".", dotIdx + 1)) {
+          const mid = `${t.slice(0, dotIdx)}.${mp}.${t.slice(dotIdx + 1)}`;
+          if (byPath.has(mid) && !stack.includes(mid)) return mid;
+        }
+        const suf = `${t}.${mp}`;
+        if (byPath.has(suf) && !stack.includes(suf)) return suf;
+      }
+    }
+    return byPath.has(t) && !stack.includes(t) ? t : null;
+  };
+  if (typeof val === "string") {
+    const target = aliasTarget(val);
+    const picked = pickModeTarget(target);
+    if (picked) {
+      const tTok = byPath.get(picked);
+      return resolveColorToCssExpr(resolveTokenModeValue(tTok, mode), byPath, [...stack, picked], mode);
+    }
+    const trimmed = val.trim();
+    const ldCall = /^light-dark\s*\(/i.test(trimmed) ? parseOuterCssCall(trimmed) : null;
+    if (ldCall?.fn === "light-dark") {
+      const ldArgs = splitCssTopLevel(ldCall.body, ",");
+      if (ldArgs.length === 2) {
+        return resolveColorToCssExpr(mode === "dark" ? ldArgs[1] : ldArgs[0], byPath, stack, mode);
+      }
+      return null;
+    }
+    let expanded = trimmed;
+    if (/\blight-dark\s*\(/i.test(expanded)) {
+      const ldSelected = selectLightDarkBranches(expanded, mode);
+      if (ldSelected === null) return null;
+      expanded = ldSelected;
+    }
+    if (/\{[^}]+\}/.test(expanded)) {
+      let failedRef = false;
+      expanded = expanded.replace(/\{([^}]+)\}/g, (full, inner) => {
+        const pt = pickModeTarget(inner.trim().replace(/\.\$root$/i, ""));
+        if (!pt) {
+          failedRef = true;
+          return full;
+        }
+        const expr = resolveColorToCssExpr(resolveTokenModeValue(byPath.get(pt), mode), byPath, [...stack, pt], mode);
+        if (!expr) {
+          failedRef = true;
+          return full;
+        }
+        return expr;
+      });
+      if (failedRef) return null;
+    }
+    return parseCssColorToSpaceColor(expanded, mode) ? expanded : null;
+  }
+  if (val && typeof val === "object") {
+    if (val.$ref) {
+      const ptrInfo = resolveJsonPointerRef(val.$ref, byPath);
+      if (ptrInfo.valid && ptrInfo.path && !stack.includes(ptrInfo.path)) {
+        if (ptrInfo.subPath.length > 0 || ptrInfo.extSubPath) {
+          const subVal = extractPointerValue(val.$ref, byPath, mode);
+          return subVal != null ? resolveColorToCssExpr(subVal, byPath, [...stack, ptrInfo.path], mode) : null;
+        }
+        const pt = pickModeTarget(ptrInfo.path);
+        if (pt) {
+          const tTok = byPath.get(pt);
+          return resolveColorToCssExpr(resolveTokenModeValue(tTok, mode), byPath, [...stack, pt], mode);
+        }
+      }
+      return null;
+    }
+    if (Array.isArray(val.components) && val.components.length >= 3) {
+      const rawCs = String(val.colorSpace || "srgb").toLowerCase();
+      const cs = rawCs === "xyz" ? "xyz-d65" : rawCs;
+      const hasNoneAlpha = typeof val.alpha === "string" && /^none$/i.test(val.alpha.trim());
+      const alphaStr = hasNoneAlpha
+        ? "none"
+        : typeof val.alpha === "number" && Number.isFinite(val.alpha)
+        ? String(clamp01(val.alpha))
+        : "1";
+      const fmtNum = (v) => String(Object.is(v, -0) ? 0 : Number(v));
+      const compStrs = [];
+      const rawNums = [];
+      for (const n of val.components.slice(0, 3)) {
+        if (typeof n === "string" && /^none$/i.test(n.trim())) {
+          compStrs.push("none");
+          rawNums.push(0);
+        } else if (typeof n === "number" && Number.isFinite(n)) {
+          compStrs.push(fmtNum(n));
+          rawNums.push(n);
+        } else {
+          return null;
+        }
+      }
+      let expr = null;
+      if (cs === "oklch" || cs === "oklab" || cs === "lab" || cs === "lch") {
+        expr = `${cs}(${compStrs[0]} ${compStrs[1]} ${compStrs[2]} / ${alphaStr})`;
+      } else if (cs === "hsl" || cs === "hwb") {
+        const p1 = compStrs[1] === "none" ? "none" : `${compStrs[1]}%`;
+        const p2 = compStrs[2] === "none" ? "none" : `${compStrs[2]}%`;
+        expr = `${cs}(${compStrs[0]} ${p1} ${p2} / ${alphaStr})`;
+      } else if (cs === "srgb") {
+        const isLegacy255 =
+          rawNums.every((n) => n >= 0 && n <= 255) &&
+          (rawNums.some((n) => n > 2) || (rawNums.every((n) => Number.isInteger(n)) && rawNums.some((n) => n > 1)));
+        expr = isLegacy255
+          ? `rgb(${compStrs[0]} ${compStrs[1]} ${compStrs[2]} / ${alphaStr})`
+          : `color(srgb ${compStrs[0]} ${compStrs[1]} ${compStrs[2]} / ${alphaStr})`;
+      } else if (colorSpaceComponentsToLinSrgb(cs, 0, 0, 0)) {
+        expr = `color(${cs} ${compStrs[0]} ${compStrs[1]} ${compStrs[2]} / ${alphaStr})`;
+      } else if (typeof val.hex === "string" && val.hex.trim()) {
+        const hexRgba = parseHexToRgba(val.hex.trim()) || parseCssColorToRgba(val.hex.trim());
+        if (hexRgba) {
+          const effA = hasNoneAlpha ? "none" : typeof val.alpha === "number" && Number.isFinite(val.alpha) ? String(clamp01(val.alpha)) : String(hexRgba[3]);
+          expr = `rgb(${hexRgba[0]} ${hexRgba[1]} ${hexRgba[2]} / ${effA})`;
+        }
+      }
+      return expr && parseCssColorToSpaceColor(expr, mode) ? expr : null;
+    }
+  }
+  return null;
+}
+
 function resolveColorRgba(val, byPath, stack = [], mode = null) {
   const pickModeTarget = (t) => {
     if (!t) return null;
@@ -2137,12 +2264,12 @@ function resolveColorRgba(val, byPath, stack = [], mode = null) {
           failedRef = true;
           return full;
         }
-        const rgba = resolveColorRgba(`{${pt}}`, byPath, stack, mode);
-        if (!rgba) {
+        const expr = resolveColorToCssExpr(resolveTokenModeValue(byPath.get(pt), mode), byPath, [...stack, pt], mode);
+        if (!expr) {
           failedRef = true;
           return full;
         }
-        return `rgb(${rgba[0]} ${rgba[1]} ${rgba[2]} / ${rgba[3]})`;
+        return expr;
       });
       if (failedRef) return null;
     }
@@ -8585,6 +8712,41 @@ function runSelfTest() {
       assert.equal(r68Scan.filesScanned.uiAndStyle, 2, "R68 #3 parity: internal symlink into node_modules must be excluded");
       assert.equal(r68Scan.drift.hardcodedColorHits, 0);
       assert.equal(r68Scan.drift.importantOverrides, 0, "R68 #4 parity: url(/img?x=!important) must not count as importantOverride");
+
+      // Round 69 (#6 unclipped wide-gamut CSS color expression preservation inside embedded {token} color-mix())
+      const inlineWideMixRgba = parseCssColorToRgba("color-mix(in oklch, oklch(0.73 0.35 145) 60%, #222222 40%)");
+      assert.ok(inlineWideMixRgba, "inline wide-gamut color-mix must parse cleanly");
+      const r69TokTree = {
+        color: {
+          wide: { $type: "color", $value: "oklch(0.73 0.35 145)" },
+          wideObj: { $type: "color", $value: { colorSpace: "oklch", components: [0.73, 0.35, 145] } },
+          cyc: { $type: "color", $value: "color-mix(in oklch, {color.cyc} 50%, #000000 50%)" },
+        },
+        surface: {
+          bg: { $type: "color", $value: "color-mix(in oklch, {color.wide} 60%, #222222 40%)" },
+          bgObj: { $type: "color", $value: "color-mix(in oklch, {color.wideObj} 60%, #222222 40%)" },
+        },
+        text: {
+          fg: { $type: "color", $value: "#ffffff" },
+        },
+      };
+      const r69Flat = flattenTokens(r69TokTree);
+      const r69Map = new Map(r69Flat.map((t) => [t.path, t]));
+      assert.deepEqual(
+        resolveColorRgba(r69Map.get("surface.bg").value, r69Map),
+        inlineWideMixRgba,
+        "R69 #6: {color.wide} inside color-mix must resolve without premature 8-bit gamut clamping"
+      );
+      assert.deepEqual(
+        resolveColorRgba(r69Map.get("surface.bgObj").value, r69Map),
+        inlineWideMixRgba,
+        "R69 #6: {color.wideObj} DTCG object inside color-mix must resolve without premature clamping"
+      );
+      assert.equal(resolveColorRgba(r69Map.get("color.cyc").value, r69Map), null, "R69 #6: cyclic embedded alias must return null");
+      const r69WideDtcg = analyzeDtcgModesAndContrast(r69TokTree);
+      assert.equal(r69WideDtcg.contrast.failingPairs.length, 0, "R69 #6: unclipped wide-gamut color-mix must not trigger false contrast failure");
+      const r69Pair = r69WideDtcg.contrast.samplePairs.find((p) => p.fg === "text.fg" && p.bg === "surface.bg");
+      assert.ok(r69Pair && r69Pair.wcagRatio >= 4.5, "R69 #6: text.fg on surface.bg must pass WCAG AA (>= 4.5)");
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

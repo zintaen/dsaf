@@ -2239,6 +2239,44 @@ function classifyTwRingOrBorder(tok) {
   return { family, side, isArbitraryProp, killsWidth: false, killsStyle: false, killsColor: false, setsWidth, setsStyle, setsColor };
 }
 
+export function findAtApplyOutlineRemovals(body) {
+  const blkBody = String(body || "");
+  if (!blkBody || !/@apply\b/i.test(blkBody)) return [];
+  const maskedBlkBody = maskCssQuotedStringsPreservingLines(blkBody);
+  const blkApplies = [...maskedBlkBody.matchAll(/(?<![a-zA-Z0-9_$-])@apply\s+((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/gi)].map((m) => {
+    const off = m.index + m[0].indexOf(m[1]);
+    return { rawStmt: blkBody.slice(off, off + m[1].length), baseOffset: off };
+  });
+  if (blkApplies.length === 0) return [];
+  const twAppRemRe = new RegExp(`(?:^|[\\s"'\`])(!?(?:${TW_VARIANT_SEG})*!?${TW_OUTLINE_REM_BODY}!?)(?=$|[\\s"'\`;])`, "gi");
+  const out = [];
+  for (const { rawStmt, baseOffset } of blkApplies) {
+    const stmtImp = /\s*!\s*important\s*$/i.test(rawStmt);
+    const appNoImp = stmtImp ? rawStmt.replace(/\s*!\s*important\s*$/i, "") : rawStmt;
+    for (const m of appNoImp.matchAll(twAppRemRe)) {
+      const tok = m[1];
+      if (!isTwOutlineRemoval(tok)) continue;
+      const info = splitTailwindVariants(tok);
+      if (info.condPrefixes.size > 0 || (info.targetPrefixes && info.targetPrefixes.size > 0)) continue;
+      if (info.focusKind !== "focus-visible" && info.focusKind !== "focus" && info.focusKind !== null) continue;
+      const rb = classifyTwRingOrBorder(tok);
+      const suppressedProps = [];
+      if (rb ? rb.killsStyle : true) suppressedProps.push("style");
+      if (rb ? rb.killsWidth : true) suppressedProps.push("width");
+      if (rb ? rb.killsColor : true) suppressedProps.push("color");
+      const tokOff = m.index + m[0].indexOf(tok);
+      out.push({
+        token: tok,
+        index: baseOffset + tokOff,
+        focusKind: info.focusKind,
+        suppressedProps,
+        isImportant: stmtImp || /(?:^|:)!|!$/.test(tok),
+      });
+    }
+  }
+  return out;
+}
+
 export function analyzeTailwindOutline(classes, extraReplacementClasses = "", prevSameRuleClasses = "", options = {}) {
   const s = String(classes || "");
   const forceMainImportant = Boolean(options?.forceMainImportant);
@@ -5675,43 +5713,18 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
       .replace(/((?<!\\):focus-visible):focus(?![a-z-])/gi, "$1");
   const getBlkOutlineSuppression = (blk) => {
     const blkBody = blk?.body || "";
-    const maskedBlkBody = maskCssQuotedStringsPreservingLines(blkBody);
     const removals = findOutlineRemovals(blkBody);
     const supSet = new Set(removals.flatMap((r) => r.suppressedProps));
     const impSupSet = new Set(removals.filter((r) => r.isImportant).flatMap((r) => r.suppressedProps));
-    const blkApplies = [...maskedBlkBody.matchAll(/(?<![a-zA-Z0-9_$-])@apply\s+((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/gi)].map((m) => {
-      const off = m.index + m[0].indexOf(m[1]);
-      return blkBody.slice(off, off + m[1].length);
-    });
+    const applyRemovals = findAtApplyOutlineRemovals(blkBody);
     let hasApplyFocusOrFvRemoval = false;
-    if (blkApplies.length > 0) {
-      const twAppRemRe = new RegExp(`(?:^|[\\s"'\`])(!?(?:${TW_VARIANT_SEG})*!?${TW_OUTLINE_REM_BODY}!?)(?=$|[\\s"'\`;])`, "gi");
-      for (const rawStmt of blkApplies) {
-        const stmtImp = /\s*!\s*important\s*$/i.test(rawStmt);
-        const appNoImp = stmtImp ? rawStmt.replace(/\s*!\s*important\s*$/i, "") : rawStmt;
-        for (const m of appNoImp.matchAll(twAppRemRe)) {
-          const tok = m[1];
-          if (!isTwOutlineRemoval(tok)) continue;
-          const info = splitTailwindVariants(tok);
-          if (info.condPrefixes.size > 0 || (info.targetPrefixes && info.targetPrefixes.size > 0)) continue;
-          if (info.focusKind === "focus" || info.focusKind === "focus-visible") {
-            hasApplyFocusOrFvRemoval = true;
-          }
-          if (info.focusKind === "focus-visible" || info.focusKind === "focus" || info.focusKind === null) {
-            const rb = classifyTwRingOrBorder(tok);
-            const kStyle = rb ? rb.killsStyle : true;
-            const kWidth = rb ? rb.killsWidth : true;
-            const kColor = rb ? rb.killsColor : true;
-            if (kStyle) supSet.add("style");
-            if (kWidth) supSet.add("width");
-            if (kColor) supSet.add("color");
-            if (stmtImp || /(?:^|:)!|!$/.test(tok)) {
-              if (kStyle) impSupSet.add("style");
-              if (kWidth) impSupSet.add("width");
-              if (kColor) impSupSet.add("color");
-            }
-          }
-        }
+    for (const ar of applyRemovals) {
+      if (ar.focusKind === "focus" || ar.focusKind === "focus-visible") {
+        hasApplyFocusOrFvRemoval = true;
+      }
+      for (const sp of ar.suppressedProps) {
+        supSet.add(sp);
+        if (ar.isImportant) impSupSet.add(sp);
       }
     }
     return {
@@ -6596,7 +6609,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
       !hasFvInBranch && !hasFocusInBranch
         ? collapseFocusFv(`${p.replace(/(?<!\\):focus(?:-visible)?\s*$/i, "").trim()}:focus`)
         : null;
-    const { suppressedProps, importantSuppressedProps, hasApplyFocusOrFvRemoval } = getBlkOutlineSuppression(blk);
+    const { suppressedProps, importantSuppressedProps } = getBlkOutlineSuppression(blk);
     const blkHasTwFocusApply = !pMeta.hasFv && !pMeta.hasFocus && !pMeta.hasFw && hasTwFocusApply(blk);
     const effPSpec = specOverride || (blkHasTwFocusApply ? [pMeta.spec[0], pMeta.spec[1] + 1, pMeta.spec[2]] : pMeta.spec);
     const blkOrder = getBlockOrder(blk);
@@ -6609,10 +6622,8 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
       const otherOrder = getBlockOrder(other);
       const otherHasTwFocus = allowBaseCoverage && hasTwFocusApply(other);
       const isEarlierOnSameLayer =
-        (layerCmp === 0 &&
-          (isPlainFocus || hasFvInBranch || hasApplyFocusOrFvRemoval) &&
-          ((otherOrder !== null && blkOrder !== null && otherOrder <= blkOrder) || isOtherExternal)) ||
-        (isOtherExternal && layerCmp === 0 && isPlainFocus);
+        layerCmp === 0 &&
+        ((otherOrder !== null && blkOrder !== null && otherOrder <= blkOrder) || isOtherExternal);
       return getBlockBranches(other).some((os) => {
         const trimSel = os.trim();
         const normTrim = collapseFocusFv(trimSel);
@@ -6916,7 +6927,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
       return true;
     }
     const pSubj = stripNotPseudo(extractSubjectSelector(p));
-    const isPlainFocus = /(?<!\\):focus(?![a-z-])/i.test(pSubj) && !/(?<!\\):focus-visible(?![a-z-])/i.test(pSubj);
+    const isFocusOrFvSubj = /(?<!\\):focus(?:-visible)?(?![a-z-])/i.test(pSubj);
     const { suppressedProps, importantSuppressedProps, hasApplyFocusOrFvRemoval } = getBlkOutlineSuppression(blk);
     const base = normSel(p.replace(/(?<!\\):focus(?:-visible)?\s*$/i, ""));
     if (!base) return false;
@@ -6937,7 +6948,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
         const sameLayerEarlier =
           layerCmp === 0 &&
           !isOtherExternal &&
-          (isPlainFocus || hasApplyFocusOrFvRemoval) &&
+          (isFocusOrFvSubj || hasApplyFocusOrFvRemoval) &&
           otherOrder !== null &&
           blkOrder !== null &&
           otherOrder <= blkOrder;
@@ -15005,6 +15016,50 @@ function runSelfTest() {
         0,
         "R68 #4: url(/img?x=!important) in JSX style must not emit dsaf/important-override"
       );
+
+      // Round 69 (#1 equal-specificity source-order overrides by non-focus base resets; #2 findAtApplyOutlineRemovals helper)
+      for (const [label, css] of [
+        ["class+modifier base reset", ".btn:focus-visible { outline: 2px solid #005fcc; }\n.btn.primary { outline: none; }\n"],
+        ["!important equal-spec base reset", ".btn:focus-visible { outline: 2px solid #005fcc !important; }\n.btn.primary { outline: none !important; }\n"],
+        [":where zero-spec equality", ":where(.btn):focus-visible { outline: 2px solid #005fcc; }\n.btn { outline: none; }\n"],
+        ["element+class equal-spec", "a:focus-visible { outline: 2px solid #005fcc; }\na.btn { outline: none; }\n"],
+        ["@apply focus-visible overridden by base outline:none", ".btn { @apply focus-visible:outline-2 focus-visible:outline-blue-600; }\n.btn.primary { outline: none; }\n"],
+      ]) {
+        const res = scanUiContent(css, "r69-base-override.css", { tier: "floor" });
+        assert.equal(res.counts.floor, 1, `R69 #1 (${label}): must flag overridden :focus-visible rule`);
+      }
+
+      for (const [label, css] of [
+        ["later :focus-visible wins", ".btn.primary { outline: none; }\n.btn:focus-visible { outline: 2px solid #005fcc; }\n"],
+        ["higher-spec :focus-visible wins", ".btn:focus-visible { outline: 2px solid #005fcc; }\n.btn { outline: none; }\n"],
+      ]) {
+        assert.equal(scanUiContent(css, "r69-pos.css", { tier: "floor" }).counts.floor, 0, `R69 #1 positive (${label}) must pass Floor`);
+      }
+
+      const r69DsDir = join(scratch, "r69-ext-ds");
+      mkdirSync(r69DsDir, { recursive: true });
+      const r69DsFile = join(r69DsDir, "ds.css");
+      const r69DsImpFile = join(r69DsDir, "ds-imp.css");
+      const r69LocalFile = join(r69DsDir, "local.css");
+      writeFileSync(r69DsFile, ".btn:focus-visible { outline: 2px solid #005fcc; }\n");
+      writeFileSync(r69DsImpFile, ".btn:focus-visible { outline: 2px solid #005fcc !important; }\n");
+      writeFileSync(r69LocalFile, ".btn.primary { outline: none; }\n");
+      assert.equal(
+        checkTarget(r69LocalFile, { tier: "floor", dsCss: [r69DsFile] }).counts.floor,
+        1,
+        "R69 #1: external --ds-css equal-spec :focus-visible overridden by local base reset must fail Floor"
+      );
+      assert.equal(
+        checkTarget(r69LocalFile, { tier: "floor", dsCss: [r69DsImpFile] }).counts.floor,
+        0,
+        "R69 #1 positive: external --ds-css !important :focus-visible survives local normal reset"
+      );
+
+      assert.equal(findAtApplyOutlineRemovals("@apply !outline-none;").some((r) => r.isImportant), true);
+      assert.equal(findAtApplyOutlineRemovals("@apply outline-none !important;").some((r) => r.isImportant), true);
+      assert.equal(findAtApplyOutlineRemovals("@apply outline-0!;").some((r) => r.isImportant), true);
+      assert.equal(findAtApplyOutlineRemovals("@apply outline-none;").some((r) => !r.isImportant), true);
+      assert.equal(findAtApplyOutlineRemovals("@apply outline-none;").some((r) => r.isImportant), false);
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");
