@@ -497,8 +497,11 @@ export function isUnmutedAutoplayVideo(attrs) {
   return !/(?:^|\s)(?:(?:(?:v-bind|bind)?:)?muted(?=\s|=|\/|$)|\{\s*muted\s*\})/i.test(cleanAttrs);
 }
 
-function maskSvgAndStyleTokens(raw, isStyle, markupOpts = null, markupCtx = null) {
-  let clean = stripCommentsPreservingLines(raw, isStyle ? { allowJsx: false } : markupOpts || {});
+function maskSvgAndStyleTokens(raw, isStyle, markupOpts = null, markupCtx = null, filePath = "") {
+  let clean = stripCommentsPreservingLines(
+    raw,
+    isStyle ? { allowJsx: false, isCssOnly: true, ...(filePath ? { filePath } : {}) } : markupOpts || {}
+  );
   if (isStyle) {
     return stripTokenBlocksPreservingLines(clean);
   }
@@ -7716,7 +7719,7 @@ export function scanUiContent(raw, filePath, options = {}) {
 
   const isStyle = ext === ".css" || ext === ".scss";
   const sfcCommentOpts = isStyle
-    ? { allowJsx: false, filePath }
+    ? { allowJsx: false, isCssOnly: true, filePath }
     : ext === ".html" || ext === ".htm"
     ? { filePath, isMarkupSfc: true, braceExprs: false }
     : ext === ".vue"
@@ -11070,7 +11073,7 @@ export function scanUiContent(raw, filePath, options = {}) {
 
   // Reflex checks (when tier === "reflex" or "all")
   if (includeReflex) {
-    const surface = maskSvgAndStyleTokens(raw, isStyle, markupOpts, fullMarkupCtx);
+    const surface = maskSvgAndStyleTokens(raw, isStyle, markupOpts, fullMarkupCtx, filePath);
     const collectReflexRawCssAttrRanges = (baseSrc, surfCtx) => {
       const outRanges = [];
       const taggedTplRanges = findCssInJsTemplateRanges(baseSrc, surfCtx, markupOpts).map((tr) => [tr.contentStart, tr.contentEnd]);
@@ -16499,6 +16502,23 @@ function runSelfTest() {
         ).length,
         1
       );
+
+      // Round 82 #1: maskSvgAndStyleTokens must enable isCssOnly for CSS/SCSS so apostrophes & SCSS #{} slashes don't leak /*
+      const r82Css = `.a { content: "a" '90s /* icons'; transition: all 200ms; color: #ff00aa; margin: 10px !important; }\n`;
+      for (const tier of ["all", "reflex"]) {
+        const res = scanUiContent(r82Css, "r82-quote.css", { tier });
+        assert.ok(res.active.some((f) => f.ruleId === "dsaf/hardcoded-color"), `R82 #1 CSS (${tier}): expected hardcoded-color`);
+        assert.ok(res.active.some((f) => f.ruleId === "dsaf/important-override"), `R82 #1 CSS (${tier}): expected important-override`);
+        if (tier === "all") {
+          assert.ok(res.active.some((f) => f.ruleId === "dsaf/no-transition-all"), "R82 #1 CSS (all): expected no-transition-all");
+        }
+      }
+      const r82Scss = `.card { font: #{$x} / 1.5 'a/ /*'; color: #ff00aa; margin: 10px !important; }\n`;
+      for (const tier of ["all", "reflex"]) {
+        const res = scanUiContent(r82Scss, "r82-interp.scss", { tier });
+        assert.ok(res.active.some((f) => f.ruleId === "dsaf/hardcoded-color"), `R82 #1 SCSS (${tier}): expected hardcoded-color`);
+        assert.ok(res.active.some((f) => f.ruleId === "dsaf/important-override"), `R82 #1 SCSS (${tier}): expected important-override`);
+      }
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

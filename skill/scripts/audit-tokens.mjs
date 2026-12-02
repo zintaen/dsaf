@@ -3206,7 +3206,7 @@ function maskNonColorHashContextsPreservingLines(src, isStyle, styleRanges = [],
 
 function extractAtThemeVars(cssText) {
   const vars = new Set();
-  const cleaned = stripCommentsPreservingLines(cssText, { allowJsx: false });
+  const cleaned = stripCommentsPreservingLines(cssText, { allowJsx: false, isCssOnly: true });
   const re = /@theme(?:\s+(?:inline|static|reference|default))*\s*\{/gi;
   let match;
   while ((match = re.exec(cleaned)) !== null) {
@@ -5248,7 +5248,9 @@ export function scanTarget(targetPath, options = {}) {
     } else {
       const jsChars = linePreservingNonVar.split("");
       for (const r of embeddedStyleRanges) {
-        scanCssSpacingSlice(maskAtApplyDeclsPreservingLines(linePreservingNonVar.slice(r.start, r.end)), r.start);
+        const rawStyleSeg = linePreservingNonVar.slice(r.start, r.end);
+        const cssSpacingSeg = r.isDangerousHtml ? cleanStyleBlockTextPreservingLines(rawStyleSeg, true) : rawStyleSeg;
+        scanCssSpacingSlice(maskAtApplyDeclsPreservingLines(cssSpacingSeg), r.start);
         maskRangePreservingLines(jsChars, r.start, r.end);
       }
       for (const r of cssInJsRanges) {
@@ -9306,6 +9308,73 @@ function runSelfTest() {
       });
       const r79HcScoped = r79ScopedDimRes.parity.customModes.find((m) => m.mode === "high-contrast");
       assert.deepEqual(r79HcScoped.missing, ["color.muted"], `R79 #5: expected only missing color token color.muted, got ${JSON.stringify(r79HcScoped.missing)}`);
+
+      // Round 82 #2: dangerouslySetInnerHTML spacing check must unwrap JS quotes/templates + extractAtThemeVars must set isCssOnly
+      const r82Dir = join(scratch, "r82-dangerous-spacing");
+      mkdirSync(r82Dir, { recursive: true });
+      const r82DblFile = join(r82Dir, "DangerDouble.tsx");
+      writeFileSync(
+        r82DblFile,
+        'export function C() { return <style dangerouslySetInnerHTML={{ __html: ".card { padding: 13px; color: #ff0000 !important; }" }} />; }\n'
+      );
+      const r82DblScan = scanTarget(r82DblFile);
+      assert.equal(r82DblScan.drift.offGridSpacingHits, 1, "R82 #2: double-quoted dangerouslySetInnerHTML off-grid spacing must trigger");
+      assert.equal(
+        r82DblScan.ciFindings.active.some((f) => f.ruleId === "dsaf/off-grid-spacing" && f.line === 1),
+        true,
+        `R82 #2: expected dsaf/off-grid-spacing at line 1, got ${JSON.stringify(r82DblScan.ciFindings.active)}`
+      );
+      assert.equal(r82DblScan.drift.importantOverrides, 1);
+      assert.equal(r82DblScan.drift.hardcodedColorHits, 1);
+
+      const r82SglFile = join(r82Dir, "DangerSingle.tsx");
+      writeFileSync(
+        r82SglFile,
+        `export function C() { return <style dangerouslySetInnerHTML={{ __html: '.card { padding: 13px; content: "13px"; }' }} />; }\n`
+      );
+      const r82SglScan = scanTarget(r82SglFile);
+      assert.equal(
+        r82SglScan.drift.offGridSpacingHits,
+        1,
+        "R82 #2: single-quoted dangerouslySetInnerHTML must flag padding:13px once and ignore CSS string content:\"13px\""
+      );
+
+      const r82TplFile = join(r82Dir, "DangerTpl.tsx");
+      writeFileSync(
+        r82TplFile,
+        'export function C({ dense }) { return <style dangerouslySetInnerHTML={{ __html: `.c { padding: ${dense ? "13px" : "8px"}; }` }} />; }\n'
+      );
+      const r82TplScan = scanTarget(r82TplFile);
+      assert.equal(
+        r82TplScan.drift.offGridSpacingHits,
+        1,
+        "R82 #2: template interpolation inside dangerouslySetInnerHTML must preserve 13px spacing hit"
+      );
+
+      const r82CleanFile = join(r82Dir, "DangerClean.tsx");
+      writeFileSync(
+        r82CleanFile,
+        'export function C() { return <style dangerouslySetInnerHTML={{ __html: ":root { --gap: 13px; } .card { --inner: 13px; padding: 8px; margin: var(--gap); }" }} />; }\n'
+      );
+      const r82CleanScan = scanTarget(r82CleanFile);
+      assert.equal(
+        r82CleanScan.drift.offGridSpacingHits,
+        0,
+        "R82 #2 negative: on-grid and custom-prop dangerouslySetInnerHTML must have 0 off-grid hits"
+      );
+
+      const r82ThemeCss = '.a { content: "a" \'90s /* icons\'; }\n@theme { --color-r82-brand: #112233; }\n.b { color: var(--color-r82-brand); }\n';
+      assert.equal(
+        extractAtThemeVars(r82ThemeCss).has("--color-r82-brand"),
+        true,
+        "R82 sibling: extractAtThemeVars must use isCssOnly so CSS quotes do not swallow @theme"
+      );
+      const r82ScssTheme = ".card { font: #{$x} / 1.5 'a/ /*'; }\n@theme { --color-r82-scss: #223344; }\n";
+      assert.equal(
+        extractAtThemeVars(r82ScssTheme).has("--color-r82-scss"),
+        true,
+        "R82 sibling: extractAtThemeVars must not open JS regex on SCSS #{} slash"
+      );
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");
