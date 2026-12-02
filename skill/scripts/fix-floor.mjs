@@ -3996,6 +3996,23 @@ function runSelfTest() {
       assert.equal(r78SsRes.beforeFloor, 1, "R78 #4: unconditional .btn outline:none with @starting-style must report 1 floor error");
       assert.equal(r78SsRes.afterFloor, 0, "R78 #4: steady-state :focus-visible fix must resolve floor error");
       assert.match(readFileSync(r78StartStyle, "utf8"), /^\.btn:focus-visible \{ outline: 2px solid/m);
+
+      // Round 81 #1: template literal ${...} inside Tailwind [...] / (...) must preserve Floor scanning & fix-floor accuracy
+      const r81TwTrans = join(r72Dir, "r81-tw-trans.tsx");
+      writeFileSync(r81TwTrans, "export const A = ({ bp }: any) => <div className={`min-[${bp}]:transition-all`} />;\n");
+      const r81TwTransRes = applyFloorFixes(r81TwTrans, { dryRun: false });
+      assert.equal(r81TwTransRes.beforeFloor, 1, "R81 #1: min-[${bp}]:transition-all must trigger dsaf/no-transition-all");
+      assert.equal(r81TwTransRes.afterFloor, 0);
+      assert.equal(
+        readFileSync(r81TwTrans, "utf8"),
+        "export const A = ({ bp }: any) => <div className={`min-[${bp}]:transition-colors`} />;\n"
+      );
+
+      const r81TwFvOk = join(r72Dir, "r81-tw-fv-ok.tsx");
+      writeFileSync(r81TwFvOk, "export const B = ({ c }: any) => <button className={`outline-none focus-visible:outline-[2px_solid_${c}]`} />;\n");
+      const r81TwFvPlan = planFloorFixes(r81TwFvOk);
+      assert.equal(r81TwFvPlan.beforeFloor, 0, "R81 #1: focus-visible:outline-[2px_solid_${c}] must satisfy outline-none");
+      assert.equal(r81TwFvPlan.filesPlanned, 0, "R81 #1: must not emit spurious focus-visible ring edit");
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

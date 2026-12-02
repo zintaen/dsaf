@@ -4060,6 +4060,8 @@ function extractJsStringChunks(jsSrc, decodeJsEscapes = false, onCssChunk = null
     let bufStart = openBtIdx + 1;
     let esc = false;
     let cssQ = null;
+    let brDepth = 0;
+    let parDepth = 0;
     while (k < s.length) {
       const c = s[k];
       if (esc) {
@@ -4068,6 +4070,14 @@ function extractJsStringChunks(jsSrc, decodeJsEscapes = false, onCssChunk = null
           app = c === "\\n" ? "\\n" : c === "n" ? " " : c === "r" ? "" : c === "t" ? "\\t" : c;
         } else {
           app = c === "\\n" ? "\\n" : "\\\\" + c;
+          if ((brDepth > 0 || parDepth > 0) && (c === '"' || c === "'")) {
+            if (!cssQ) cssQ = c;
+            else if (cssQ === c) cssQ = null;
+          } else if (c === "\\n") {
+            brDepth = 0;
+            parDepth = 0;
+            cssQ = null;
+          }
         }
         buf += app;
         esc = false;
@@ -4091,6 +4101,12 @@ function extractJsStringChunks(jsSrc, decodeJsEscapes = false, onCssChunk = null
       if (c === "$" && s[k + 1] === "{") {
         const endE = findBalancedDelimEnd(s, k + 1, "{", "}");
         if (endE === -1) break;
+        if (!decodeJsEscapes && (brDepth > 0 || parDepth > 0 || cssQ !== null)) {
+          const interpSeg = s.slice(k, endE + 1);
+          buf += interpSeg.includes("\\n") ? "_" + interpSeg.replace(/[^\\n]/g, "") : "_";
+          k = endE + 1;
+          continue;
+        }
         if (cssQ !== null) {
           buf += " ";
           k = endE + 1;
@@ -4112,8 +4128,25 @@ function extractJsStringChunks(jsSrc, decodeJsEscapes = false, onCssChunk = null
         return k;
       }
       if (cssQ) {
-        if (c === cssQ || c === "\\n") cssQ = null;
-      } else if (c === '"' || c === "'") {
+        if (c === cssQ || c === "\\n") {
+          cssQ = null;
+          if (c === "\\n") {
+            brDepth = 0;
+            parDepth = 0;
+          }
+        }
+      } else if (c === "\\n") {
+        brDepth = 0;
+        parDepth = 0;
+      } else if (c === "[") {
+        brDepth++;
+      } else if (c === "]") {
+        brDepth = Math.max(0, brDepth - 1);
+      } else if (c === "(") {
+        parDepth++;
+      } else if (c === ")") {
+        parDepth = Math.max(0, parDepth - 1);
+      } else if ((c === '"' || c === "'") && (decodeJsEscapes || brDepth > 0 || parDepth > 0)) {
         cssQ = c;
       }
       buf += c;
@@ -7085,22 +7118,67 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
           scanTwExprWithWaivers(inner, spBaseLine);
         } else if (isSvelte && inner.includes("{")) {
           let p = 0;
-          let last = 0;
+          let brDepth = 0;
+          let parDepth = 0;
+          let cssQ = null;
+          let segBuf = "";
+          let segBaseLine = spBaseLine;
           while (p < inner.length) {
-            if (inner[p] === "{") {
+            const ic = inner[p];
+            if (ic === "\\n") {
+              cssQ = null;
+              brDepth = 0;
+              parDepth = 0;
+              segBuf += ic;
+              p++;
+              continue;
+            }
+            if (cssQ) {
+              segBuf += ic;
+              if (ic === "\\\\" && p + 1 < inner.length) {
+                segBuf += inner[p + 1];
+                p += 2;
+                continue;
+              }
+              if (ic === cssQ) cssQ = null;
+              p++;
+              continue;
+            }
+            if (ic === "\\\\" && p + 1 < inner.length) {
+              segBuf += ic + inner[p + 1];
+              if ((brDepth > 0 || parDepth > 0) && (inner[p + 1] === '"' || inner[p + 1] === "'")) {
+                cssQ = inner[p + 1];
+              }
+              p += 2;
+              continue;
+            }
+            if (ic === "{") {
               const eb = findBalancedBraceEnd(inner, p);
               if (eb !== -1) {
-                pushTwChunk(inner.slice(last, p), lineAtOff(s, sp[0] + 1 + last));
+                if (brDepth > 0 || parDepth > 0) {
+                  const interpSeg = inner.slice(p, eb + 1);
+                  segBuf += interpSeg.includes("\\n") ? "_" + interpSeg.replace(/[^\\n]/g, "") : "_";
+                  p = eb + 1;
+                  continue;
+                }
+                if (segBuf) pushTwChunk(segBuf, segBaseLine);
+                segBuf = "";
                 const exBase = lineAtOff(s, sp[0] + 1 + p + 1);
                 scanTwExprWithWaivers(inner.slice(p + 1, eb), exBase);
                 p = eb + 1;
-                last = p;
+                segBaseLine = lineAtOff(s, sp[0] + 1 + p);
                 continue;
               }
             }
+            if ((ic === '"' || ic === "'") && (brDepth > 0 || parDepth > 0)) cssQ = ic;
+            else if (ic === "[") brDepth++;
+            else if (ic === "]") brDepth = Math.max(0, brDepth - 1);
+            else if (ic === "(") parDepth++;
+            else if (ic === ")") parDepth = Math.max(0, parDepth - 1);
+            segBuf += ic;
             p++;
           }
-          pushTwChunk(inner.slice(last), lineAtOff(s, sp[0] + 1 + last));
+          if (segBuf) pushTwChunk(segBuf, segBaseLine);
         } else {
           pushTwChunk(inner, spBaseLine);
         }
@@ -7346,25 +7424,82 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
   const twChunks = twChunksRaw.map((c) => ({ text: stripTwContentVal(c.text), baseLine: c.baseLine }));
   const twSurface = twChunks.map((c) => c.text).join("\\n");
   const normalizeJsTwMaskSeg = (seg) => {
-    if (!seg.includes("\\\\")) return seg;
+    const hasDollarInterp = seg.includes("$" + "{");
+    if (!seg.includes("\\\\") && !hasDollarInterp && !(isSvelte && seg.includes("{"))) return seg;
     const chars = seg.split("");
     let i = 0;
+    let brDepth = 0;
+    let parDepth = 0;
+    let cssQ = null;
     while (i < seg.length) {
-      if (seg[i] !== "\\\\") { i++; continue; }
-      const runStart = i;
-      while (i < seg.length && seg[i] === "\\\\") i++;
-      const bs = i - runStart;
-      const nextCh = i < seg.length ? seg[i] : "";
-      if (bs % 2 === 1 && nextCh) {
-        if (nextCh === "n" || nextCh === "r" || nextCh === "t" || nextCh === "f" || nextCh === "v") {
-          chars[i - 1] = " ";
-          chars[i] = " ";
-          i++;
-        } else if (nextCh === '"' || nextCh === "'" || nextCh.charCodeAt(0) === 96) {
-          chars[i - 1] = " ";
-          i++;
+      const ch = seg[i];
+      if (ch === "\\n") {
+        brDepth = 0;
+        parDepth = 0;
+        cssQ = null;
+        i++;
+        continue;
+      }
+      if (ch === "\\\\") {
+        const runStart = i;
+        while (i < seg.length && seg[i] === "\\\\") i++;
+        const bs = i - runStart;
+        const nextCh = i < seg.length ? seg[i] : "";
+        if (bs % 2 === 1 && nextCh) {
+          if (nextCh === "n" || nextCh === "r" || nextCh === "t" || nextCh === "f" || nextCh === "v") {
+            chars[i - 1] = " ";
+            chars[i] = " ";
+            if (cssQ === null) {
+              brDepth = 0;
+              parDepth = 0;
+            }
+            i++;
+          } else if (nextCh === '"' || nextCh === "'" || nextCh.charCodeAt(0) === 96) {
+            chars[i - 1] = " ";
+            if (brDepth > 0 || parDepth > 0) {
+              if (!cssQ) cssQ = nextCh;
+              else if (cssQ === nextCh) cssQ = null;
+            }
+            i++;
+          }
+        }
+        continue;
+      }
+      if (cssQ) {
+        if (ch === "$" && seg[i + 1] === "{") {
+          const endE = findBalancedDelimEnd(seg, i + 1, "{", "}");
+          if (endE !== -1) {
+            for (let k = i; k <= endE; k++) if (chars[k] !== "\\n") chars[k] = "_";
+            i = endE + 1;
+            continue;
+          }
+        }
+        if (ch === cssQ) cssQ = null;
+        i++;
+        continue;
+      }
+      if ((brDepth > 0 || parDepth > 0) && ch === "$" && seg[i + 1] === "{") {
+        const endE = findBalancedDelimEnd(seg, i + 1, "{", "}");
+        if (endE !== -1) {
+          for (let k = i; k <= endE; k++) if (chars[k] !== "\\n") chars[k] = "_";
+          i = endE + 1;
+          continue;
         }
       }
+      if ((brDepth > 0 || parDepth > 0) && isSvelte && ch === "{") {
+        const endE = findBalancedBraceEnd(seg, i);
+        if (endE !== -1) {
+          for (let k = i; k <= endE; k++) if (chars[k] !== "\\n") chars[k] = "_";
+          i = endE + 1;
+          continue;
+        }
+      }
+      if ((ch === '"' || ch === "'") && (brDepth > 0 || parDepth > 0)) cssQ = ch;
+      else if (ch === "[") brDepth++;
+      else if (ch === "]") brDepth = Math.max(0, brDepth - 1);
+      else if (ch === "(") parDepth++;
+      else if (ch === ")") parDepth = Math.max(0, parDepth - 1);
+      i++;
     }
     return chars.join("");
   };
@@ -12044,6 +12179,31 @@ export const Logo = () => (
         assert.match(res.stdout, /twArbitrary=1\b/);
         assert.match(res.stdout, /svgColors=0\b/);
       }
+
+      // Round 81 #2: [...${expr}...] in templates and Svelte class="[...{expr}...]" must not split into unmatchable twChunks fragments
+      for (const [fn, code] of [
+        ["r81-tpl-cmix.tsx", "export const A = ({ c }) => <div className={`bg-[color-mix(in_oklch,${c},#ff00aa)]`} />;\n"],
+        ["r81-tpl-shd.tsx", "export const B = ({ x }) => <div className={`shadow-[0_0_${x}px_#ff00aa]`} />;\n"],
+        ["r81-svelte-cmix.svelte", '<div class="bg-[color-mix(in_oklch,{c},#ff00aa)]"></div>\n'],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, code);
+        const res = runGate(checker, fp);
+        assert.equal(res.status, 1, `R81 #2 (${fn}): interpolated arbitrary hex must fail gate: ${res.stdout}`);
+        assert.match(res.stdout, /twArbitrary=1\b/, `R81 #2 (${fn}): expected twArbitrary=1, got ${res.stdout}`);
+      }
+      const r81SvgTpl = join(r72Dir, "r81-svg-cmix.tsx");
+      writeFileSync(r81SvgTpl, "export const S = ({ a, b }) => <svg className={`bg-[color-mix(in_oklch,${a + b},#ff00aa)]`} />;\n");
+      const r81SvgRes = runGate(checker, r81SvgTpl, { DSAF_MAX_TW_ARBITRARY: "5", DSAF_MAX_SVG_COLORS: "0" });
+      assert.equal(r81SvgRes.status, 0, `R81 #2 SVG: interpolated arbitrary hex must not double-count in svgColors: ${r81SvgRes.stdout}`);
+      assert.match(r81SvgRes.stdout, /twArbitrary=1\b/);
+      assert.match(r81SvgRes.stdout, /svgColors=0\b/);
+
+      const r81NegTpl = join(r72Dir, "r81-tpl-neg.tsx");
+      writeFileSync(r81NegTpl, "export const Ok = ({ c, pad }) => <div className={`bg-[${c}] p-[${pad}px]`} />;\n");
+      const r81NegRes = runGate(checker, r81NegTpl);
+      assert.equal(r81NegRes.status, 0, `R81 #2 negative: dynamic non-hex interpolations must pass: ${r81NegRes.stdout}`);
+      assert.match(r81NegRes.stdout, /twArbitrary=0\b/);
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

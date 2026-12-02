@@ -3194,27 +3194,40 @@ export function extractClassAttributes(src, options = {}) {
     let i = openIdx + 1;
     let quasi = "";
     const exprSpans = [];
+    let brDepth = 0;
+    let parDepth = 0;
+    let cssQ = null;
     while (i < s.length) {
       const ch = s[i];
       if (ch === "\\" && i + 1 < s.length) {
         quasi += ch + s[i + 1];
+        if ((brDepth > 0 || parDepth > 0) && (s[i + 1] === '"' || s[i + 1] === "'")) {
+          if (!cssQ) cssQ = s[i + 1];
+          else if (cssQ === s[i + 1]) cssQ = null;
+        } else if (s[i + 1] === "\n") {
+          brDepth = 0;
+          parDepth = 0;
+          cssQ = null;
+        }
         i += 2;
         continue;
       }
       if (ch === "$" && i + 1 < s.length && s[i + 1] === "{") {
         const exprStart = i + 2;
+        const inBracketOrParen = brDepth > 0 || parDepth > 0 || cssQ !== null;
+        const fillCh = inBracketOrParen ? "_" : " ";
         let bd = 1;
         let tq = null;
         let lastSig = "{";
         const parenStack = [];
         const tplStack = [];
         let j = exprStart;
-        quasi += "  ";
+        quasi += `${fillCh}${fillCh}`;
         while (j < s.length && bd > 0) {
           const tc = s[j];
           if (tq) {
             if (tc === "\\" && j + 1 < s.length) {
-              quasi += s[j + 1] === "\n" ? " \n" : "  ";
+              quasi += s[j + 1] === "\n" ? `${fillCh}\n` : `${fillCh}${fillCh}`;
               j += 2;
               continue;
             }
@@ -3223,7 +3236,7 @@ export function extractClassAttributes(src, options = {}) {
               bd = 1;
               tq = null;
               lastSig = "{";
-              quasi += "  ";
+              quasi += `${fillCh}${fillCh}`;
               j += 2;
               continue;
             }
@@ -3231,13 +3244,13 @@ export function extractClassAttributes(src, options = {}) {
               tq = null;
               lastSig = tc;
             }
-            quasi += tc === "\n" ? "\n" : " ";
+            quasi += tc === "\n" ? "\n" : fillCh;
             j++;
             continue;
           }
           const reEnd = skipJsRegexInExpr(s, j, lastSig, exprStart);
           if (reEnd !== -1) {
-            for (let rk = j; rk < reEnd; rk++) quasi += s[rk] === "\n" ? "\n" : " ";
+            for (let rk = j; rk < reEnd; rk++) quasi += s[rk] === "\n" ? "\n" : fillCh;
             lastSig = "/";
             j = reEnd;
             continue;
@@ -3251,7 +3264,7 @@ export function extractClassAttributes(src, options = {}) {
               bd = prevTpl.bd;
               lastSig = "}";
               tq = "`";
-              quasi += " ";
+              quasi += fillCh;
               j++;
               continue;
             }
@@ -3264,17 +3277,34 @@ export function extractClassAttributes(src, options = {}) {
           } else if (!/\s/.test(tc)) {
             lastSig = tc;
           }
-          if (bd > 0) quasi += tc === "\n" ? "\n" : " ";
+          if (bd > 0) quasi += tc === "\n" ? "\n" : fillCh;
           j++;
         }
         if (bd > 0) return { endIdx: -1, quasi: "", exprSpans: [] };
-        quasi += " ";
-        exprSpans.push([exprStart, j - 1]);
+        quasi += fillCh;
+        if (!inBracketOrParen) exprSpans.push([exprStart, j - 1]);
         i = j;
         continue;
       }
       if (ch === "`") {
         return { endIdx: i, quasi, exprSpans };
+      }
+      if (ch === "\n") {
+        brDepth = 0;
+        parDepth = 0;
+        cssQ = null;
+      } else if (cssQ !== null) {
+        if (ch === cssQ) cssQ = null;
+      } else if (ch === "[") {
+        brDepth++;
+      } else if (ch === "]") {
+        brDepth = Math.max(0, brDepth - 1);
+      } else if (ch === "(") {
+        parDepth++;
+      } else if (ch === ")") {
+        parDepth = Math.max(0, parDepth - 1);
+      } else if ((ch === '"' || ch === "'") && (brDepth > 0 || parDepth > 0)) {
+        cssQ = ch;
       }
       quasi += ch;
       i++;
@@ -4160,23 +4190,32 @@ export function extractClassAttributes(src, options = {}) {
         activeTagForEmit = null;
       } else if (isSvelteQuotedBraceAttr && attrContent.includes("{")) {
         const segs = [];
+        const maskedAttrChars = attrContent.split("");
         let segStart = i + 1;
         let k = i + 1;
         let attrBr = 0;
+        let attrPar = 0;
         let cssStrQ = null;
         while (k < endQ) {
           const sk = s[k];
+          if (sk === "\n") {
+            cssStrQ = null;
+            attrBr = 0;
+            attrPar = 0;
+            k++;
+            continue;
+          }
           if (cssStrQ) {
             if (sk === "\\" && k + 1 < endQ) {
               k += 2;
               continue;
             }
-            if (sk === cssStrQ || sk === "\n") cssStrQ = null;
+            if (sk === cssStrQ) cssStrQ = null;
             k++;
             continue;
           }
           if (sk === '"' || sk === "'") {
-            if (attrBr > 0) cssStrQ = sk;
+            if (attrBr > 0 || attrPar > 0) cssStrQ = sk;
             k++;
             continue;
           }
@@ -4190,32 +4229,54 @@ export function extractClassAttributes(src, options = {}) {
             k++;
             continue;
           }
-          if (sk === "{" && attrBr === 0) {
-            const braceEnd = findBalancedDelimEnd(k, "{", "}");
-            if (braceEnd !== -1 && braceEnd < endQ) {
-              if (k > segStart) segs.push({ kind: "static", start: segStart, end: k });
-              segs.push({ kind: "expr", start: k + 1, end: braceEnd });
-              k = braceEnd + 1;
-              segStart = k;
-              continue;
+          if (sk === "(") {
+            attrPar++;
+            k++;
+            continue;
+          }
+          if (sk === ")") {
+            attrPar = Math.max(0, attrPar - 1);
+            k++;
+            continue;
+          }
+          if (sk === "{") {
+            if (attrBr > 0 || attrPar > 0) {
+              const braceEnd = findBalancedDelimEnd(k, "{", "}");
+              if (braceEnd !== -1 && braceEnd < endQ) {
+                for (let m = k; m <= braceEnd; m++) {
+                  if (maskedAttrChars[m - (i + 1)] !== "\n") maskedAttrChars[m - (i + 1)] = "_";
+                }
+                k = braceEnd + 1;
+                continue;
+              }
+            } else {
+              const braceEnd = findBalancedDelimEnd(k, "{", "}");
+              if (braceEnd !== -1 && braceEnd < endQ) {
+                if (k > segStart) segs.push({ kind: "static", start: segStart, end: k });
+                segs.push({ kind: "expr", start: k + 1, end: braceEnd });
+                k = braceEnd + 1;
+                segStart = k;
+                continue;
+              }
             }
           }
           k++;
         }
         if (segStart < endQ) segs.push({ kind: "static", start: segStart, end: endQ });
+        const maskedAttrContent = maskedAttrChars.join("");
         const hasBalancedExpr = segs.some((seg) => seg.kind === "expr");
         if (!hasBalancedExpr) {
           emitEntryToOut(tag, {
             contentStart: i + 1,
             contentEnd: endQ,
-            content: attrContent,
+            content: maskedAttrContent,
             quote: ch,
             siblingClasses: tagDirSibs,
           });
         } else {
           const staticSegs = segs
             .filter((seg) => seg.kind === "static")
-            .map((seg) => ({ ...seg, content: s.slice(seg.start, seg.end) }));
+            .map((seg) => ({ ...seg, content: maskedAttrContent.slice(seg.start - (i + 1), seg.end - (i + 1)) }));
           const allStatic = staticSegs.map((seg) => seg.content).join(" ").trim();
           const exprGroups = segs
             .filter((seg) => seg.kind === "expr")
@@ -11394,7 +11455,7 @@ export function scanUiContent(raw, filePath, options = {}) {
           impChars[sb.bodyStart + k] = maskedHdrSlice[k];
         }
       }
-      for (const tr of findCssInJsTemplateRanges(nonTwHex, nonTwCtx)) {
+      for (const tr of findCssInJsTemplateRanges(nonTwHex, nonTwCtx, markupOpts || {})) {
         const maskedTplHdr = maskCssUrlsAndHeaders(impStyleOnly.slice(tr.contentStart, tr.contentEnd), true);
         for (let k = 0; k < maskedTplHdr.length && tr.contentStart + k < tr.contentEnd; k++) {
           impChars[tr.contentStart + k] = maskedTplHdr[k];
@@ -11404,6 +11465,12 @@ export function scanUiContent(raw, filePath, options = {}) {
         const maskedAttrHdr = maskCssUrlsAndHeaders(impStyleOnly.slice(ar.start, ar.end), true);
         for (let k = 0; k < maskedAttrHdr.length && ar.start + k < ar.end; k++) {
           impChars[ar.start + k] = maskedAttrHdr[k];
+        }
+      }
+      for (const cr of collectReflexCssInJsCallRanges(nonTwHex, nonTwCtx)) {
+        const maskedCallHdr = maskCssUrlsAndHeaders(impStyleOnly.slice(cr.start, cr.end), true);
+        for (let k = 0; k < maskedCallHdr.length && cr.start + k < cr.end; k++) {
+          impChars[cr.start + k] = maskedCallHdr[k];
         }
       }
       declColorSurface = impChars.join("");
@@ -16390,6 +16457,48 @@ function runSelfTest() {
       );
       assert.equal(r79ProseWaive.active.length, 0);
       assert.equal(r79ProseWaive.counts.waived, 1);
+
+      // Round 81 #1: template literal ${...} and Svelte {...} inside Tailwind [...] / (...) must preserve Floor & Reflex checks
+      assert.equal(
+        scanUiContent("export const A = ({ bp }) => <div className={`min-[${bp}]:transition-all`} />;\n", "r81-tw-trans.tsx", { tier: "all" }).counts.floor,
+        1
+      );
+      assert.equal(
+        scanUiContent("export const A = ({ w }) => <div className={`[width:calc(${w}+100vw)]`} />;\n", "r81-tw-100vw.tsx", { tier: "all" }).counts.floor,
+        1
+      );
+      assert.equal(
+        scanUiContent("export const A = ({ x }) => <button className={`[&[data-x=${x}]]:outline-none`} />;\n", "r81-tw-out.tsx", { tier: "all" }).counts.floor,
+        1
+      );
+      assert.equal(
+        scanUiContent("export const A = ({ c }) => <button className={`outline-none focus-visible:outline-[2px_solid_${c}]`} />;\n", "r81-tw-fv-ok.tsx", { tier: "all" }).active.length,
+        0
+      );
+      assert.ok(
+        scanUiContent("export const A = ({ c }) => <div className={`bg-[color-mix(in_oklch,${c},#ff00aa)]`} />;\n", "r81-tw-hex.tsx", { tier: "all" }).active.some(
+          (f) => f.ruleId === "dsaf/tailwind-arbitrary"
+        )
+      );
+      assert.equal(
+        scanUiContent("export const A = ({ c, pad, ok }) => <div className={`bg-[${c}] p-[${pad}px] [&[data-mode=${ok ? \"transition-all\" : \"a\"}]]:p-2`} />;\n", "r81-tw-neg.tsx", { tier: "all" }).active.length,
+        0
+      );
+      const r81Svelte = scanUiContent('<div class="bg-[color-mix(in_oklch,{a + b},#ff00aa)] min-[{a + b}]:transition-all" />\n', "r81-tw.svelte", { tier: "all" });
+      assert.equal(r81Svelte.counts.floor, 1, `R81 #1 Svelte: expected 1 floor defect, got ${JSON.stringify(r81Svelte.active)}`);
+      assert.ok(r81Svelte.active.some((f) => f.ruleId === "dsaf/tailwind-arbitrary"), "R81 #1 Svelte: expected tailwind-arbitrary");
+
+      // Round 81 #3: css("...") string-literal calls must mask hex-spelled CSS ID selector headers before declColorSurface scan
+      assert.equal(
+        scanUiContent('import { css } from "@emotion/css";\nexport const s = css("#facade { color: var(--fg); }");\n', "r81-css-id.tsx", { tier: "all" }).active.length,
+        0
+      );
+      assert.equal(
+        scanUiContent('export const s2 = css("#facade { color: #ff00aa; }");\n', "r81-css-id-real.tsx", { tier: "all" }).active.filter(
+          (f) => f.ruleId === "dsaf/hardcoded-color"
+        ).length,
+        1
+      );
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");
