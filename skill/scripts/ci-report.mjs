@@ -5565,9 +5565,30 @@ export function stripTrailingTsCastEnd(str, start, end, findBalFn = null) {
   return r;
 }
 
+function skipJsWsAndComments(str, pos) {
+  let p = pos;
+  while (p < str.length) {
+    if (/\s/.test(str[p])) {
+      p++;
+      continue;
+    }
+    if (str[p] === "/" && str[p + 1] === "/") {
+      const nl = str.indexOf("\n", p + 2);
+      p = nl === -1 ? str.length : nl + 1;
+      continue;
+    }
+    if (str[p] === "/" && str[p + 1] === "*") {
+      const ce = str.indexOf("*/", p + 2);
+      p = ce === -1 ? str.length : ce + 2;
+      continue;
+    }
+    break;
+  }
+  return p;
+}
+
 function classifyAfterReturnType(str, startAfterRp) {
-  let k = startAfterRp;
-  while (k < str.length && /\s/.test(str[k])) k++;
+  let k = skipJsWsAndComments(str, startAfterRp);
   if (str[k] !== ":") return null;
   k++;
   const typeStart = k;
@@ -5586,6 +5607,16 @@ function classifyAfterReturnType(str, startAfterRp) {
       }
       if (ch === q || (q !== "`" && ch === "\n")) q = null;
       k++;
+      continue;
+    }
+    if (ch === "/" && str[k + 1] === "/") {
+      const nl = str.indexOf("\n", k + 2);
+      k = nl === -1 ? limit : nl + 1;
+      continue;
+    }
+    if (ch === "/" && str[k + 1] === "*") {
+      const ce = str.indexOf("*/", k + 2);
+      k = ce === -1 ? limit : ce + 2;
       continue;
     }
     if (ch === '"' || ch === "'" || ch === "`") q = ch;
@@ -5812,14 +5843,13 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
         const disambSrc = fullCtx?.fullSrc ?? s;
         const disambGt = fullCtx?.fullSrc ? fullCtx.fullOffset + j : j;
         const preCtx = fullCtx?.preCtx !== undefined ? fullCtx.preCtx : s.slice(Math.max(0, ltIdx - 32), ltIdx);
-        let afterGt = disambGt + 1;
-        while (afterGt < disambSrc.length && /\s/.test(disambSrc[afterGt])) afterGt++;
+        const afterGt = skipJsWsAndComments(disambSrc, disambGt + 1);
         if (!isSelf && disambSrc[afterGt] === "(") {
           const rpEnd = findBalancedDelimEndSimple(disambSrc, afterGt, "(", ")");
           if (rpEnd !== -1) {
-            const afterRp = disambSrc.slice(rpEnd + 1, rpEnd + 16);
-            const isArrowAfter = /^\s*=>/.test(afterRp);
-            const isColonAfter = /^\s*:/.test(afterRp);
+            const afterRpIdx = skipJsWsAndComments(disambSrc, rpEnd + 1);
+            const isArrowAfter = disambSrc.startsWith("=>", afterRpIdx);
+            const isColonAfter = disambSrc[afterRpIdx] === ":";
             const paramInner = disambSrc.slice(afterGt + 1, rpEnd).trim();
             const safeTag = rawTag.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&");
             const hasCloseTag = new RegExp("</" + safeTag + "\\s*>", "i").test(disambSrc.slice(rpEnd + 1));
@@ -5872,7 +5902,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                 preCtx
               )
             ) {
-              const rtKind = isColonAfter ? classifyAfterReturnType(disambSrc, rpEnd + 1) : null;
+              const rtKind = isColonAfter ? classifyAfterReturnType(disambSrc, afterRpIdx) : null;
               if (
                 (isArrowAfter && (!hasCloseTag || isAsyncGeneric || /:|^\s*$|^\.\.\./.test(paramInner))) ||
                 (isColonAfter &&
@@ -9854,6 +9884,45 @@ function runSelfTest() {
         1,
         "R68 #7: <p>(note): a, b</p> inside JSX {expr} must parse as JSX open tag"
       );
+
+      // Round 70 (#7 long whitespace & comments before => or : in TSX generic call signatures)
+      const r70LongWsSrc = [
+        "type Fn = <Item>(",
+        "  x: Item",
+        ")               => void;",
+        '// <div className="transition-all" />',
+        "// dsaf-ignore dsaf/hardcoded-color -- brand swatch fallback",
+        'export const B = () => <div style={{ color: "#ff00aa" }} />;',
+      ].join("\n") + "\n";
+      const r70CmtInSigSrc = [
+        "interface List {",
+        "  <Item>(x: Item) /* callback */ : void;",
+        "}",
+        "type Fn2 = <Item> /* gen */ (x: Item) /* ret */ => void;",
+        '// <div className="transition-all" />',
+        "// dsaf-ignore dsaf/hardcoded-color -- brand swatch fallback",
+        'export const B = () => <div style={{ color: "#ff00aa" }} />;',
+      ].join("\n") + "\n";
+      for (const [label, src, fxLine] of [
+        ["15+ whitespace before =>", r70LongWsSrc, 6],
+        ["comment before : and =>", r70CmtInSigSrc, 7],
+      ]) {
+        const stripped = stripCommentsPreservingLines(src, { filePath: "Comp.tsx" });
+        assert.doesNotMatch(stripped, /transition-all/, `R70 #7 (${label}): line comment must stay stripped`);
+        assert.equal(
+          scanMarkupContexts(src, { filePath: "Comp.tsx" }).openTags.some((t) => t.tag === "item"),
+          false,
+          `R70 #7 (${label}): generic <Item> must not parse as phantom JSX tag`
+        );
+        const ig = applyIgnores(
+          [{ file: "Comp.tsx", line: fxLine, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", message: "#ff00aa" }],
+          src,
+          "Comp.tsx",
+          { reportUnusedIgnores: true }
+        );
+        assert.equal(ig.active.length, 0, `R70 #7 (${label}): downstream dsaf-ignore waiver must stay active`);
+        assert.equal(ig.waived.length, 1);
+      }
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

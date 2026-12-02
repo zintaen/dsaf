@@ -3397,12 +3397,17 @@ async function auditGeometryApcaInventoryAndSlop(page, isMobile) {
       sampledTextChecks++;
       const pointEls = document.elementsFromPoint(cx, cy) || [];
       let elIdx = pointEls.findIndex((h) => h && (h === textHostEl || (!pickedTextPt && textHostEl.contains(h))));
-      if (elIdx === -1 && textHostEl !== el) elIdx = pointEls.findIndex((h) => h === el);
+      let textHostFellBack = false;
+      if (elIdx === -1 && textHostEl !== el) {
+        elIdx = pointEls.findIndex((h) => h === el);
+        textHostFellBack = elIdx !== -1;
+      }
       let wasCovered = false;
       if (elIdx !== -1) {
         for (let k = 0; k < elIdx; k++) {
           const hitEl = pointEls[k];
-          if (!hitEl || hitEl === el || hitEl === textHostEl) continue;
+          if (!hitEl || hitEl === el || hitEl === textHostEl || hitEl.contains(el) || hitEl.contains(textHostEl)) continue;
+          if (textHostFellBack && !isPaintedAbove(hitEl, textHostEl)) continue;
           if (hitEl.matches(DEV_OVERLAY_SEL) || hitEl.closest(DEV_OVERLAY_SEL)) continue;
           const tcs = getComputedStyle(hitEl);
           if (evaluateCoverCandidate(hitEl, tcs)) {
@@ -4300,6 +4305,11 @@ async function runSelfTest() {
     const accLabelSrc = selfSrc.slice(accNameStart, accNameEnd);
     assert.match(accLabelSrc, /if\s*\(\s*lbl\s*&&\s*lbl\.control\s*===\s*el\s*\)/, "R69 #9: label[for] fallback must verify lbl.control === el");
     assert.match(accLabelSrc, /if\s*\(\s*wrapLabel\s*&&\s*wrapLabel\.control\s*===\s*el\s*\)/, "R69 #9: enclosing label fallback must verify wrapLabel.control === el");
+    assert.match(
+      selfSrc,
+      /hitEl\.contains\(el\)\s*\|\|\s*hitEl\.contains\(textHostEl\)[\s\S]{0,160}if\s*\(\s*textHostFellBack\s*&&\s*!isPaintedAbove\(hitEl,\s*textHostEl\)\s*\)\s*continue;/,
+      "R70 #8: coveredText fallback must skip ancestor wrappers and lower paint-order hits"
+    );
 
     // Round 15 regressions (R15-A3-01): backdrop-filter must not be conflated with background-image inside opacity group
     const r15BackdropWhite = resolvePixelBehindFg(

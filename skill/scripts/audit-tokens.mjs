@@ -301,7 +301,8 @@ export function resolveDtcgExtends(root, issuesOut = null) {
       for (let sIdx = 0; sIdx < candSegs.length; sIdx++) {
         const seg = candSegs[sIdx];
         if (!cur || typeof cur !== "object" || Array.isArray(cur)) return null;
-        inheritedType = getOwnGroupType(cur) ?? inheritedType;
+        const localCurType = getOwnGroupType(cur);
+        inheritedType = localCurType ?? inheritedType;
         if (stack.has(cur)) {
           const localChild = lookupGroupSegTarget(cur, seg);
           const ownInherited = partialInherited.get(cur) || null;
@@ -309,7 +310,7 @@ export function resolveDtcgExtends(root, issuesOut = null) {
             inheritedCur && ownInherited && typeof inheritedCur === "object" && typeof ownInherited === "object"
               ? mergeResolvedDtcgGroups(inheritedCur, ownInherited)
               : ownInherited || inheritedCur;
-          inheritedType = getOwnGroupType(effectiveInheritedParent) ?? inheritedType;
+          inheritedType = localCurType ?? getOwnGroupType(effectiveInheritedParent) ?? inheritedType;
           const inheritedChild = effectiveInheritedParent ? lookupGroupSegTarget(effectiveInheritedParent, seg) : null;
           if (localChild && stack.has(localChild)) {
             cur = localChild;
@@ -4216,13 +4217,15 @@ export function scanTarget(targetPath, options = {}) {
       }
       return false;
     };
-    const visitedDirs = new Set();
-    function walk(dir) {
+    const visitedNormalDirs = new Set();
+    const visitedDemoDirs = new Set();
+    function walk(dir, inDemoCtx = false) {
       const realDir = safeReal(dir);
       if (!isInsideRoot(realDir)) return;
       const visitKey = ciFs ? realDir.toLowerCase() : realDir;
-      if (visitedDirs.has(visitKey)) return;
-      visitedDirs.add(visitKey);
+      const visitedSet = inDemoCtx ? visitedDemoDirs : visitedNormalDirs;
+      if (visitedSet.has(visitKey)) return;
+      visitedSet.add(visitKey);
       for (const entry of readdirSync(dir, { withFileTypes: true })) {
         if (SKIP_DIRS.has(entry.name)) continue;
         const full = join(dir, entry.name);
@@ -4248,7 +4251,12 @@ export function scanTarget(targetPath, options = {}) {
           if (!isInsideRoot(realEntryDir)) continue;
           const realDirRel = relative(rootReal, realEntryDir).replace(/\\/g, "/");
           if (isExcludedTokenRel(realDirRel, true, false)) continue;
-          walk(full);
+          const dirIsDemo = !options.includeDemos && demoSkipRe.test(`${dirRel.replace(/\/+$/, "")}/`);
+          const realDirIsDemo = !options.includeDemos && demoSkipRe.test(`${realDirRel.replace(/\/+$/, "")}/`);
+          if (!options.includeDemos && (inDemoCtx || dirIsDemo) && entry.isSymbolicLink() && !realDirIsDemo) {
+            continue;
+          }
+          walk(full, inDemoCtx || dirIsDemo || realDirIsDemo);
           continue;
         }
         if (!isFile) continue;
@@ -4256,6 +4264,9 @@ export function scanTarget(targetPath, options = {}) {
         const realFile = resolvedEntry || safeReal(full);
         if (!isInsideRoot(realFile)) continue;
         const realRel = relative(rootReal, realFile).replace(/\\/g, "/");
+        if (!options.includeDemos && inDemoCtx && entry.isSymbolicLink() && !demoSkipRe.test(realRel)) {
+          continue;
+        }
         if (isExcludedTokenRel(rel, false, true) || isExcludedTokenRel(realRel, false, false)) {
           continue;
         }
@@ -8747,6 +8758,60 @@ function runSelfTest() {
       assert.equal(r69WideDtcg.contrast.failingPairs.length, 0, "R69 #6: unclipped wide-gamut color-mix must not trigger false contrast failure");
       const r69Pair = r69WideDtcg.contrast.samplePairs.find((p) => p.fg === "text.fg" && p.bg === "surface.bg");
       assert.ok(r69Pair && r69Pair.wcagRatio >= 4.5, "R69 #6: text.fg on surface.bg must pass WCAG AA (>= 4.5)");
+
+      // Round 70 (#4 resolveRawPath own $type precedence on stack, #5 demo symlink isolation in walk)
+      const r70ExtDim = resolveDtcgExtends({
+        base: { $type: "color", bg: { $value: "#ffffff" } },
+        theme: {
+          $extends: "{base}",
+          $type: "dimension",
+          sub: { pad: { $value: { value: 8, unit: "px" } } },
+          derived: { $extends: "{theme.sub}", margin: { $value: { value: 16, unit: "px" } } },
+        },
+      });
+      assert.equal(r70ExtDim.theme.derived.$type, "dimension", "R70 #4: local overriding $type must win over inherited $extends $type");
+
+      const r70ExtCol = resolveDtcgExtends({
+        base: { $type: "fontWeight", bg: { $value: "#ffffff" } },
+        theme: {
+          $extends: "{base}",
+          $type: "color",
+          sub: { fg: { $value: "#000000" } },
+          derived: { $extends: "{theme.sub}" },
+        },
+      });
+      assert.equal(r70ExtCol.theme.derived.$type, "color", "R70 #4: color overriding fontWeight must persist on stacked child extends");
+
+      const r70ExtInherit = resolveDtcgExtends({
+        base: { $type: "color", bg: { $value: "#ffffff" } },
+        theme: {
+          $extends: "{base}",
+          sub: { fg: { $value: "#000000" } },
+          derived: { $extends: "{theme.sub}" },
+        },
+      });
+      assert.equal(r70ExtInherit.theme.derived.$type, "color", "R70 #4 control: without own $type, inherited base $type still propagates");
+
+      const r70DemoSymDir = join(scratch, "r70-demo-sym");
+      mkdirSync(join(r70DemoSymDir, "src"), { recursive: true });
+      mkdirSync(join(r70DemoSymDir, "demos"), { recursive: true });
+      writeFileSync(
+        join(r70DemoSymDir, "src/tokens.tokens.json"),
+        JSON.stringify({ color: { brand: { $type: "color", $value: "#1d4ed8" } } })
+      );
+      writeFileSync(join(r70DemoSymDir, "src/Button.tsx"), 'export const B = () => <div style={{ color: "#ff00aa" }} />;\n');
+      writeFileSync(join(r70DemoSymDir, "demos/prototype.html"), '<div style="color: #ff00aa">demo</div>\n');
+      symlinkSync(join(r70DemoSymDir, "src"), join(r70DemoSymDir, "demos/app"));
+      const r70DemoScan = scanTarget(r70DemoSymDir);
+      assert.equal(r70DemoScan.filesScanned.tokenJson, 1, "R70 #5: demos/app symlink must not poison visitedNormalDirs for src/");
+      assert.equal(r70DemoScan.filesScanned.uiAndStyle, 1);
+      assert.equal(r70DemoScan.drift.hardcodedColorHits, 1);
+      assert.equal(r70DemoScan.drift.demoFilesSkipped.includes("demos/prototype.html"), true);
+      assert.equal(
+        r70DemoScan.drift.demoFilesSkipped.some((p) => p.startsWith("demos/app/")),
+        false,
+        "R70 #5: symlinked production files inside demos/ must not appear in demoFilesSkipped"
+      );
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

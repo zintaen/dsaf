@@ -2251,8 +2251,9 @@ export function findAtApplyOutlineRemovals(body) {
   const twAppRemRe = new RegExp(`(?:^|[\\s"'\`])(!?(?:${TW_VARIANT_SEG})*!?${TW_OUTLINE_REM_BODY}!?)(?=$|[\\s"'\`;])`, "gi");
   const out = [];
   for (const { rawStmt, baseOffset } of blkApplies) {
-    const stmtImp = /\s*!\s*important\s*$/i.test(rawStmt);
-    const appNoImp = stmtImp ? rawStmt.replace(/\s*!\s*important\s*$/i, "") : rawStmt;
+    const safeStmt = maskTailwindQuotedContentPreservingLines(rawStmt, "_", false);
+    const stmtImp = /\s*!\s*important\s*$/i.test(safeStmt);
+    const appNoImp = stmtImp ? safeStmt.replace(/\s*!\s*important\s*$/i, "") : safeStmt;
     for (const m of appNoImp.matchAll(twAppRemRe)) {
       const tok = m[1];
       if (!isTwOutlineRemoval(tok)) continue;
@@ -3030,9 +3031,10 @@ export function extractClassAttributes(src, options = {}) {
           results.push({
             contentStart: i + 1,
             contentEnd: tpl.endIdx,
-            content: tpl.quasi,
+            content: normalizeJsEscapedWsPreservingLen(tpl.quasi),
             quote: "`",
             unconditional: false,
+            isJsString: true,
           });
         }
         for (const [es, ee] of tpl.exprSpans) {
@@ -3646,12 +3648,12 @@ export function extractClassAttributes(src, options = {}) {
     }
   }
   const joinSibs = (...parts) => parts.filter(Boolean).join(" ").trim();
+  const maskedLitText = (x) =>
+    x && x.isJsString ? maskTailwindQuotedContentPreservingLines(x.content, "_", true) : x?.content || "";
 
   const emitExprLits = (exprLits, extraUncond = "") => {
     const dirSib = activeTagForEmit ? (svelteSiblingsByTag.get(activeTagForEmit) || []).join(" ") : "";
     const combinedExtra = joinSibs(extraUncond, dirSib);
-    const maskedLitText = (x) =>
-      x && x.isJsString ? maskTailwindQuotedContentPreservingLines(x.content, "_", true) : x?.content || "";
     const uncond = exprLits.filter((x) => x.unconditional);
     const uncondJoined = [
       ...uncond.map((x) => maskedLitText(x)),
@@ -3874,7 +3876,7 @@ export function extractClassAttributes(src, options = {}) {
       for (const [gid, g] of attrGroups.entries()) {
         uncondByGroup.set(
           gid,
-          g.filter((e) => e.unconditional !== false).map((e) => e.content).filter(Boolean).join(" ")
+          g.filter((e) => e.unconditional !== false).map((e) => maskedLitText(e)).filter(Boolean).join(" ")
         );
       }
       for (const [gid, g] of attrGroups.entries()) {
@@ -4087,7 +4089,7 @@ export function extractClassAttributes(src, options = {}) {
           }
           const baseEnt = topEnts.find((e) => e.rawKey === "base");
           const baseGroup = baseEnt ? collectExprLits(baseEnt.cIdx + 1, baseEnt.eR) : [];
-          const baseUncond = baseGroup.filter((x) => x.unconditional).map((x) => x.content).join(" ").trim();
+          const baseUncond = baseGroup.filter((x) => x.unconditional).map((x) => maskedLitText(x)).join(" ").trim();
           if (baseGroup.length > 0) emitExprLits(baseGroup, "");
           if (options.includeAllCvaArgs) {
             for (const ent of topEnts) {
@@ -4104,7 +4106,7 @@ export function extractClassAttributes(src, options = {}) {
         }
       } else if (isCva && options.includeAllCvaArgs) {
         const baseGroup = args.length > 0 ? collectExprLits(args[0][0], args[0][1]) : [];
-        const baseUncond = baseGroup.filter((x) => x.unconditional).map((x) => x.content).join(" ").trim();
+        const baseUncond = baseGroup.filter((x) => x.unconditional).map((x) => maskedLitText(x)).join(" ").trim();
         if (baseGroup.length > 0) emitExprLits(baseGroup, "");
         for (const [as, ae] of args.slice(1)) {
           scanCvaVariantArg(as, ae, baseUncond, true);
@@ -4115,7 +4117,7 @@ export function extractClassAttributes(src, options = {}) {
         for (let gIdx = 0; gIdx < argGroups.length; gIdx++) {
           const otherArgsUncond = argGroups
             .filter((_, idx) => idx !== gIdx)
-            .flatMap((g) => g.filter((x) => x.unconditional).map((x) => x.content))
+            .flatMap((g) => g.filter((x) => x.unconditional).map((x) => maskedLitText(x)))
             .join(" ")
             .trim();
           emitExprLits(argGroups[gIdx], otherArgsUncond);
@@ -15060,6 +15062,67 @@ function runSelfTest() {
       assert.equal(findAtApplyOutlineRemovals("@apply outline-0!;").some((r) => r.isImportant), true);
       assert.equal(findAtApplyOutlineRemovals("@apply outline-none;").some((r) => !r.isImportant), true);
       assert.equal(findAtApplyOutlineRemovals("@apply outline-none;").some((r) => r.isImportant), false);
+
+      // Round 70 (#1 fallback template literals, #2 quoted literals in @apply, #3 JS-string siblingClasses masking)
+      assert.equal(
+        scanUiContent('export const A = () => <button className={myHelper(`focus:outline-none\\nring-2`)} />;\n', "r70-fb1.tsx", { tier: "all" }).counts.floor,
+        1,
+        "R70 #1: fallback helper template literal with \\n must separate focus:outline-none"
+      );
+      assert.equal(
+        scanUiContent('export const A = () => <button className={myHelper(`transition-all\\nfoo`)} />;\n', "r70-fb2.tsx", { tier: "all" }).counts.floor,
+        1
+      );
+      assert.equal(
+        scanUiContent('export const A = () => <button className={myHelper(`w-[100vw]\\nfoo`)} />;\n', "r70-fb3.tsx", { tier: "all" }).counts.floor,
+        1
+      );
+      assert.equal(
+        scanUiContent('export const A = () => <button className={myHelper(`p-[13px]\\nbg-[#ff0000]`)} />;\n', "r70-fb4.tsx", { tier: "all" })
+          .active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length,
+        2
+      );
+      assert.equal(
+        scanUiContent('export const A = () => <button className={myHelper(`before:content-[\\"a\\"] focus:outline-none`)} />;\n', "r70-fb5.tsx", { tier: "all" }).counts.floor,
+        1
+      );
+      assert.equal(
+        scanUiContent('export const A = () => <button className={myHelper(`before:content-[\\"a\\"] p-[13px]`)} />;\n', "r70-fb6.tsx", { tier: "all" }).counts.reflex,
+        1
+      );
+
+      assert.equal(findAtApplyOutlineRemovals('@apply before:content-["outline-none"] !important;').length, 0, "R70 #2: quoted content-[\"outline-none\"] must not trigger @apply outline removal");
+      assert.equal(
+        scanUiContent(
+          '.btn:focus {\n  @apply before:content-["outline-none"] !important;\n  outline: none;\n}\n.btn:focus-visible {\n  outline: 2px solid currentColor;\n}\n',
+          "r70-apply-q.css",
+          { tier: "all" }
+        ).counts.floor,
+        0,
+        "R70 #2: @apply before:content-[\"outline-none\"] !important must not invalidate sibling :focus-visible"
+      );
+
+      for (const [label, code] of [
+        ["cva", 'export const b = cva("before:content-[\\"a\\"] focus-visible:ring-2", { variants: { s: { sm: "focus:outline-none" } } });\n'],
+        ["tv", 'export const b = tv({ base: "before:content-[\\"a\\"] focus-visible:ring-2", variants: { s: { sm: "focus:outline-none" } } });\n'],
+        ["cn", 'export const cls = cn("before:content-[\\"a\\"] focus-visible:ring-2", "focus:outline-none");\n'],
+        ["multi-attr", 'export const A = () => <Comp className={"before:content-[\\"a\\"] focus-visible:ring-2"} class={"focus:outline-none"} />;\n'],
+      ]) {
+        assert.equal(
+          scanUiContent(code, "r70-sib.tsx", { tier: "floor" }).counts.floor,
+          0,
+          `R70 #3 (${label}): escaped quotes in sibling class string must not swallow focus-visible:ring-2`
+        );
+      }
+      assert.equal(
+        scanUiContent(
+          'export const cls = cn("before:content-[\\"a\\"] !focus-visible:ring-0", "focus:outline-none focus-visible:ring-2");\n',
+          "r70-sib-neg.tsx",
+          { tier: "floor" }
+        ).counts.floor,
+        1,
+        "R70 #3 negative: escaped quotes in sibling class string must not hide !focus-visible:ring-0"
+      );
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

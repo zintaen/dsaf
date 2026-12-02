@@ -3791,33 +3791,43 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
     }
     return null;
   };
+  const extractFigmaModeInfo = (fKey) => {
+    const ck = canonKey(fKey);
+    const bareFKey = figmaPrefix && ck.startsWith(`${figmaPrefix}.`) ? ck.slice(figmaPrefix.length + 1) : null;
+    if (/^dark\./i.test(fKey)) return { mode: "dark", rest: fKey.slice(5), modeKey: fKey, bareFKey };
+    if (/^light\./i.test(fKey)) return { mode: "light", rest: fKey.slice(6), modeKey: fKey, bareFKey };
+    if (bareFKey && /^dark\./i.test(bareFKey)) return { mode: "dark", rest: bareFKey.slice(5), modeKey: bareFKey, bareFKey };
+    if (bareFKey && /^light\./i.test(bareFKey)) return { mode: "light", rest: bareFKey.slice(6), modeKey: bareFKey, bareFKey };
+    return { mode: null, rest: fKey, modeKey: fKey, bareFKey };
+  };
   const resolveDefinedEntry = (fKey) => {
-    if (fKey.startsWith("dark.") && darkCssMap) {
-      const darkExactHit = lookupInMaps(fKey, darkDirectLookup, darkStrippedLookup);
+    const { mode: fMode, rest: fRest, modeKey, bareFKey } = extractFigmaModeInfo(fKey);
+    if (fMode === "dark" && darkCssMap) {
+      const darkExactHit =
+        lookupInMaps(fKey, darkDirectLookup, darkStrippedLookup) ||
+        (modeKey !== fKey ? lookupInMaps(modeKey, darkDirectLookup, darkStrippedLookup) : null);
       if (darkExactHit) return { ...darkExactHit, fromDarkCss: true };
     }
     const directHit = lookupInMaps(fKey, directLookup, strippedLookup);
     if (directHit) return { ...directHit, fromDarkCss: false };
-    if (fKey.startsWith("dark.") && darkCssMap) {
-      const darkHit = lookupInMaps(fKey.slice(5), darkDirectLookup, darkStrippedLookup);
+    if (fMode === "dark" && darkCssMap) {
+      const darkHit = lookupInMaps(fRest, darkDirectLookup, darkStrippedLookup);
       if (darkHit) return { ...darkHit, fromDarkCss: true };
     }
-    if (fKey.startsWith("dark.")) {
-      const darkBareHit = lookupInMaps(fKey.slice(5), directLookup, strippedLookup);
+    if (fMode === "dark") {
+      const darkBareHit = lookupInMaps(fRest, directLookup, strippedLookup);
       if (darkBareHit && typeof darkBareHit.value === "string" && /\blight-dark\s*\(/i.test(darkBareHit.value)) {
         return { ...darkBareHit, fromDarkCss: false };
       }
     }
-    if (fKey.startsWith("light.")) {
-      const lightHit = lookupInMaps(fKey.slice(6), directLookup, strippedLookup);
+    if (fMode === "light") {
+      const lightHit = lookupInMaps(fRest, directLookup, strippedLookup);
       if (lightHit) return { ...lightHit, fromDarkCss: false };
     }
-    if (!/^(?:light|dark)\./i.test(fKey)) {
-      const ck = canonKey(fKey);
-      const bareFKey = figmaPrefix && ck.startsWith(`${figmaPrefix}.`) ? ck.slice(figmaPrefix.length + 1) : fKey;
+    if (!fMode) {
       const prefLightHit =
         lookupInMaps(`light.${fKey}`, directLookup, strippedLookup) ||
-        (bareFKey !== fKey ? lookupInMaps(`light.${bareFKey}`, directLookup, strippedLookup) : null);
+        (bareFKey ? lookupInMaps(`light.${bareFKey}`, directLookup, strippedLookup) : null);
       if (prefLightHit) return { ...prefLightHit, fromDarkCss: false };
     }
     return null;
@@ -3837,7 +3847,8 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
     } else {
       matchedDefinedCanons.add(canonKey(found.key));
       allResolvedPairs.push({ figmaKey: fKey, definedKey: found.key, value: found.value, fromDarkCss: Boolean(found.fromDarkCss) });
-      const cmpMode = /^dark\./i.test(fKey) || found.fromDarkCss ? "dark" : /^light\./i.test(fKey) ? "light" : null;
+      const fModeInfo = extractFigmaModeInfo(fKey);
+      const cmpMode = fModeInfo.mode === "dark" || found.fromDarkCss ? "dark" : fModeInfo.mode === "light" ? "light" : null;
       const allowUnitlessLength = isNumericLengthKey(figma.variables, fKey) || isNumericLengthKey(defined, found.key);
       if (valuesMatch(fVal, found.value, cmpMode, { allowUnitlessLength })) {
         matchedTokens.push({ key: fKey, value: found.value });
@@ -3889,8 +3900,9 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
     }
     const isNonDefaultModeKey = (k) => {
       const ck2 = canonKey(String(k || ""));
+      const bareCk2 = figmaPrefix && ck2.startsWith(`${figmaPrefix}.`) ? ck2.slice(figmaPrefix.length + 1) : ck2;
       for (const m of nonDefaultModes) {
-        if (ck2.startsWith(`${m}.`)) return true;
+        if (ck2.startsWith(`${m}.`) || bareCk2.startsWith(`${m}.`)) return true;
       }
       return false;
     };
@@ -6885,6 +6897,60 @@ function runSelfTest() {
       const r69CompCmp = compareVertices({ figmaPath: r69CompFig, tokensArg: r69CompDir });
       assert.equal(r69CompCmp.summary.matchedCount, 1, "R69 #8: composite typography token must match without false drift");
       assert.equal(r69CompCmp.summary.valueDriftCount, 0);
+
+      // Round 70 (#6 figmaPrefix + leading light/dark mode prefix resolution & cmpMode)
+      const r70FigFile = join(scratch, "r70-prefix-modes.fig.json");
+      const r70CssSplitDir = join(scratch, "r70-css-split");
+      const r70CssLdDir = join(scratch, "r70-css-ld");
+      mkdirSync(r70CssSplitDir, { recursive: true });
+      mkdirSync(r70CssLdDir, { recursive: true });
+      writeFileSync(
+        r70FigFile,
+        JSON.stringify({
+          ds: {
+            light: {
+              bg: { $type: "color", $value: "#ffffff" },
+              fg: { $type: "color", $value: "#111827" },
+            },
+            dark: {
+              bg: { $type: "color", $value: "#0f172a" },
+              fg: { $type: "color", $value: "#f8fafc" },
+            },
+            accent: { $type: "color", $value: "#2563eb" },
+          },
+        })
+      );
+      writeFileSync(
+        join(r70CssSplitDir, "tokens.css"),
+        ":root { --bg: #ffffff; --fg: #111827; --accent: #2563eb; }\n.dark { --bg: #0f172a; --fg: #f8fafc; }\n"
+      );
+      const r70SplitCmp = compareVertices({ figmaPath: r70FigFile, tokensArg: r70CssSplitDir });
+      assert.equal(r70SplitCmp.summary.detectedPrefix, "ds");
+      assert.equal(r70SplitCmp.summary.matchedCount, 5, "R70 #6: <prefix>.<mode>.<token> must match split light/dark CSS tokens");
+      assert.equal(r70SplitCmp.summary.designOnlyCount, 0);
+      assert.equal(r70SplitCmp.summary.valueDriftCount, 0);
+
+      writeFileSync(
+        join(r70CssLdDir, "tokens.css"),
+        ":root { --bg: light-dark(#ffffff, #0f172a); --fg: light-dark(#111827, #f8fafc); --accent: #2563eb; }\n"
+      );
+      const r70LdCmp = compareVertices({ figmaPath: r70FigFile, tokensArg: r70CssLdDir });
+      assert.equal(r70LdCmp.summary.matchedCount, 5, "R70 #6: <prefix>.<mode>.<token> must match light-dark() CSS tokens");
+      assert.equal(r70LdCmp.summary.designOnlyCount, 0);
+      assert.equal(r70LdCmp.summary.valueDriftCount, 0);
+
+      const r70NegFig = join(scratch, "r70-prefix-modes-neg.fig.json");
+      writeFileSync(
+        r70NegFig,
+        JSON.stringify({
+          ds: {
+            light: { bg: { $type: "color", $value: "#ffffff" } },
+            dark: { bg: { $type: "color", $value: "#ffffff" } },
+          },
+        })
+      );
+      const r70NegCmp = compareVertices({ figmaPath: r70NegFig, tokensArg: r70CssLdDir });
+      assert.equal(r70NegCmp.summary.valueDriftCount, 1, "R70 #6 negative: <prefix>.dark.bg with light color must report drift vs light-dark()");
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");
