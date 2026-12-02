@@ -2907,11 +2907,30 @@ function maskCssUrls(src, allowBackticks = false) {
   const s = String(src || "");
   const out = [];
   let i = 0;
+  let brDepth = 0;
   while (i < s.length) {
     const ch = s[i];
+    if (ch === "\\n") {
+      brDepth = 0;
+      out.push(ch);
+      i++;
+      continue;
+    }
     if (ch === "\\\\" && i + 1 < s.length) {
       out.push(ch, s[i + 1]);
       i += 2;
+      continue;
+    }
+    if (ch === "[") {
+      brDepth++;
+      out.push(ch);
+      i++;
+      continue;
+    }
+    if (ch === "]") {
+      brDepth = Math.max(0, brDepth - 1);
+      out.push(ch);
+      i++;
       continue;
     }
     if (ch === '"' || ch === "'") {
@@ -2938,6 +2957,7 @@ function maskCssUrls(src, allowBackticks = false) {
         const inner = lit.slice(1, -1);
         const maskedInner = [];
         let ui = 0;
+        let innerBr = 0;
         while (ui < inner.length) {
           if ((inner[ui] === "u" || inner[ui] === "U") && (ui === 0 || !/[A-Za-z0-9_$-]/.test(inner[ui - 1])) && /^url\\(/i.test(inner.slice(ui, ui + 4))) {
             let uj = ui + 4;
@@ -2967,11 +2987,13 @@ function maskCssUrls(src, allowBackticks = false) {
             }
             if (ud === 0) {
               const seg = inner.slice(ui, uj);
-              maskedInner.push(seg.replace(/[^\\n]/g, " "));
+              maskedInner.push(seg.replace(/[^\\n]/g, innerBr > 0 ? "_" : " "));
               ui = uj;
               continue;
             }
           }
+          if (inner[ui] === "[") innerBr++;
+          else if (inner[ui] === "]") innerBr = Math.max(0, innerBr - 1);
           maskedInner.push(inner[ui]);
           ui++;
         }
@@ -3010,7 +3032,7 @@ function maskCssUrls(src, allowBackticks = false) {
       }
       if (depth === 0) {
         const seg = s.slice(i, j);
-        out.push(seg.replace(/[^\\n]/g, " "));
+        out.push(seg.replace(/[^\\n]/g, brDepth > 0 ? "_" : " "));
         i = j;
         continue;
       }
@@ -4306,24 +4328,39 @@ function maskCssQuotedStrings(cssSrc) {
   const s = String(cssSrc || "");
   const chars = s.split("");
   let q = null;
+  let brDepth = 0;
+  let inBrQuote = false;
   for (let i = 0; i < s.length; i++) {
     const c = s[i];
     if (q) {
       if (c === "\\\\" && i + 1 < s.length) {
-        if (chars[i] !== "\\n") chars[i] = " ";
-        if (chars[i + 1] !== "\\n") chars[i + 1] = " ";
+        if (chars[i] !== "\\n") chars[i] = inBrQuote ? "_" : " ";
+        if (chars[i + 1] !== "\\n") chars[i + 1] = inBrQuote ? "_" : " ";
         i++;
         continue;
       }
       if (c === q || c === "\\n") {
+        if (inBrQuote && c !== "\\n") chars[i] = "_";
+        if (c === "\\n") brDepth = 0;
         q = null;
+        inBrQuote = false;
         continue;
       }
-      if (chars[i] !== "\\n") chars[i] = " ";
+      if (chars[i] !== "\\n") chars[i] = inBrQuote ? "_" : " ";
+      continue;
+    }
+    if (c === "\\n") {
+      brDepth = 0;
       continue;
     }
     if (c === "\\\\" && i + 1 < s.length) { i++; continue; }
-    if (c === '"' || c === "'") q = c;
+    if (c === "[") { brDepth++; continue; }
+    if (c === "]") { brDepth = Math.max(0, brDepth - 1); continue; }
+    if (c === '"' || c === "'") {
+      q = c;
+      inBrQuote = brDepth > 0;
+      if (inBrQuote) chars[i] = "_";
+    }
   }
   return chars.join("");
 }
@@ -4599,17 +4636,20 @@ function extractColorsFromTplCss(innerCss, onNestedCss = null, depth = 0) {
   const out = [];
   let i = 0;
   let cssQuote = null;
+  let brDepth = 0;
+  let inBrQuote = false;
   let srcNl = 0;
   while (i < s.length) {
     const ch = s[i];
     if (cssQuote) {
+      const qFill = inBrQuote ? "_" : " ";
       if (ch === "\\\\") {
         const escRes = advanceTemplateEscapeInsideQuote(s, i, s.length, cssQuote);
         if (escRes.nextIdx > i) {
           for (let ek = i; ek < escRes.nextIdx; ek++) {
             const ec = s[ek];
-            if (ec === "\\n") { srcNl++; out.push("\\n"); }
-            else out.push(" ");
+            if (ec === "\\n") { srcNl++; brDepth = 0; out.push("\\n"); }
+            else out.push(qFill);
           }
           i = escRes.nextIdx;
           continue;
@@ -4619,19 +4659,20 @@ function extractColorsFromTplCss(innerCss, onNestedCss = null, depth = 0) {
         const endE = findBalancedDelimEnd(s, i + 1, "{", "}");
         if (endE !== -1) {
           for (let k = i; k <= endE; k++) {
-            if (s[k] === "\\n") { srcNl++; out.push("\\n"); }
-            else out.push(" ");
+            if (s[k] === "\\n") { srcNl++; brDepth = 0; out.push("\\n"); }
+            else out.push(qFill);
           }
           i = endE + 1;
           continue;
         }
       }
       if (ch === cssQuote || ch === "\\n") {
+        if (ch === "\\n") { srcNl++; brDepth = 0; out.push("\\n"); }
+        else out.push(inBrQuote ? "_" : ch);
         cssQuote = null;
-        if (ch === "\\n") srcNl++;
-        out.push(ch);
+        inBrQuote = false;
       } else {
-        out.push(" ");
+        out.push(qFill);
       }
       i++;
       continue;
@@ -4639,15 +4680,28 @@ function extractColorsFromTplCss(innerCss, onNestedCss = null, depth = 0) {
     if (ch === "\\\\" && i + 1 < s.length) {
       const advEnd = advanceTemplateEscapeOutsideQuote(s, i, s.length);
       for (let k = i; k < advEnd; k++) {
-        if (s[k] === "\\n") srcNl++;
+        if (s[k] === "\\n") { srcNl++; brDepth = 0; }
         out.push(s[k]);
       }
       i = advEnd;
       continue;
     }
+    if (ch === "[") {
+      brDepth++;
+      out.push(ch);
+      i++;
+      continue;
+    }
+    if (ch === "]") {
+      brDepth = Math.max(0, brDepth - 1);
+      out.push(ch);
+      i++;
+      continue;
+    }
     if (ch === '"' || ch === "'") {
       cssQuote = ch;
-      out.push(ch);
+      inBrQuote = brDepth > 0;
+      out.push(inBrQuote ? "_" : ch);
       i++;
       continue;
     }
@@ -6010,6 +6064,12 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
     while (true) {
       const saved = pos;
       while (pos < afterStyleTags.length && /\\s/.test(afterStyleTags[pos])) pos++;
+      const afterInterGen = skipOptionalTsGeneric(afterStyleTags, pos);
+      if (afterInterGen === -1) {
+        pos = saved;
+        break;
+      }
+      pos = afterInterGen;
       const cm = /^\\.(?:attrs|withConfig)\\b/.exec(afterStyleTags.slice(pos, pos + 20));
       if (!cm) {
         pos = saved;
@@ -12204,6 +12264,55 @@ export const Logo = () => (
       const r81NegRes = runGate(checker, r81NegTpl);
       assert.equal(r81NegRes.status, 0, `R81 #2 negative: dynamic non-hex interpolations must pass: ${r81NegRes.stdout}`);
       assert.match(r81NegRes.stdout, /twArbitrary=0\b/);
+
+      // Round 83 #1: @apply arbitrary brackets with quoted url("...") must not break into spaces
+      const r83ApplyWaivedCss = join(r72Dir, "r83-apply-waived.css");
+      writeFileSync(
+        r83ApplyWaivedCss,
+        '/* dsaf-ignore dsaf/tailwind-arbitrary -- ticket #42 legacy sprite fallback */\n.btn { @apply bg-[url("sprite.png")_#ff00aa]; }\n'
+      );
+      const r83ApplyWaivedRes = runGate(checker, r83ApplyWaivedCss, { DSAF_MAX_TW_ARBITRARY: "0", DSAF_MAX_HARDCODED_COLORS: "0" });
+      assert.equal(r83ApplyWaivedRes.status, 0, `R83 #1 waived CSS: expected pass, got ${r83ApplyWaivedRes.stdout}`);
+      assert.match(r83ApplyWaivedRes.stdout, /styleColors=0\b/);
+      assert.match(r83ApplyWaivedRes.stdout, /twArbitrary=0\b/);
+
+      for (const [label, fname, src] of [
+        ["css", "r83-apply.css", '.btn { @apply bg-[url("sprite.png")_#ff00aa]; }\n'],
+        ["vue", "r83-apply.vue", '<template><div /></template>\n<style>\n.btn { @apply [background:url("x.png")_#ff00aa]; }\n</style>\n'],
+        ["jsx", "r83-apply-jsx.tsx", 'export const C = () => <style jsx>{`@apply bg-[url("x.png")_#ff00aa];`}</style>;\n'],
+        ["styled", "r83-apply-styled.tsx", 'export const B = styled.button`@apply bg-[url("x.png")_#ff00aa];`;\n'],
+        ["cssCall", "r83-apply-csscall.tsx", 'export const c = css(\'@apply bg-[url("x.png")_#ff00aa];\');\n'],
+      ]) {
+        const fp = join(r72Dir, fname);
+        writeFileSync(fp, src);
+        const res = runGate(checker, fp, { DSAF_MAX_TW_ARBITRARY: "1", DSAF_MAX_HARDCODED_COLORS: "0" });
+        assert.equal(res.status, 0, `R83 #1 (${label}): expected twArbitrary=1 & styleColors=0, got ${res.stdout}`);
+        assert.match(res.stdout, /twArbitrary=1\b/);
+        assert.match(res.stdout, /styleColors=0\b/);
+      }
+
+      const r83ApplyNeg = join(r72Dir, "r83-apply-neg.css");
+      writeFileSync(r83ApplyNeg, '.ok { @apply content-["#ff00aa"] bg-[url("x.png#ff00aa")]; }\n');
+      const r83ApplyNegRes = runGate(checker, r83ApplyNeg, { DSAF_MAX_TW_ARBITRARY: "0", DSAF_MAX_HARDCODED_COLORS: "0" });
+      assert.equal(r83ApplyNegRes.status, 0, `R83 #1 negative: content/url hash must pass: ${r83ApplyNegRes.stdout}`);
+      assert.match(r83ApplyNegRes.stdout, /twArbitrary=0\b/);
+      assert.match(r83ApplyNegRes.stdout, /styleColors=0\b/);
+
+      // Round 83 #3: TS generics before .attrs/.withConfig must not abort styled chain parsing
+      const r83TsGenChain = join(r72Dir, "r83-tsgen-chain.tsx");
+      writeFileSync(
+        r83TsGenChain,
+        [
+          'import styled from "styled-components";',
+          'export const B = styled.div<{ $big?: boolean }>.attrs({ style: { color: "#ff00aa" } })`background: #112233 !important;`;',
+          'export const W = styled(Button)<{ $big?: boolean }>.withConfig({ shouldForwardProp: () => true })`color: #abcdef !important;`;',
+          "",
+        ].join("\n")
+      );
+      const r83TsGenRes = runGate(checker, r83TsGenChain, { DSAF_MAX_HARDCODED_COLORS: "3", DSAF_MAX_IMPORTANT: "2" });
+      assert.equal(r83TsGenRes.status, 0, `R83 #3 TS generic chain: ${r83TsGenRes.stdout}`);
+      assert.match(r83TsGenRes.stdout, /styleColors=3\b/);
+      assert.match(r83TsGenRes.stdout, /important=2\b/);
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

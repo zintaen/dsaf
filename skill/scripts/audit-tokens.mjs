@@ -44,11 +44,13 @@ import {
   maskMarkupProsePreservingLines,
   maskProseAndDocStringsPreservingLines,
   maskRangePreservingLines,
+  normalizeJsCssQuoteEscapesPreservingOffsets,
   offsetToLine,
   scanMarkupContexts,
   skipJsRegexInExpr,
   stripCommentsPreservingLines,
   stripCssCommentsInTemplatePreservingLines,
+  stripRawCssCommentsPreservingLines,
   stripTokenBlocksPreservingLines,
   stripTrailingTsCastEnd,
   transformStyleJsxCssSpansPreservingJs,
@@ -80,7 +82,7 @@ const SKIP_DIRS = new Set([
   ".venv",
 ]);
 
-const CODE_EXTS = new Set([".css", ".scss", ".tsx", ".jsx", ".vue", ".svelte", ".astro", ".html"]);
+const CODE_EXTS = new Set([".css", ".scss", ".tsx", ".jsx", ".vue", ".svelte", ".astro", ".html", ".htm"]);
 
 const isFrameworkInternalVar = (v) =>
   /^--(tw|radix|next|vite|sb|storybook|chakra|mui|mantine|antd|wp|_+)-?|^--[a-z]{1,2}_/i.test(v);
@@ -107,7 +109,7 @@ function getNodeExtModes(node) {
 function hasNonMetaObjectChild(node) {
   return Object.entries(node).some(
     ([k, v]) =>
-      !k.startsWith("$") &&
+      (!k.startsWith("$") || k === "$root") &&
       k !== "type" &&
       k !== "description" &&
       k !== "extensions" &&
@@ -189,7 +191,7 @@ function isMetaOnlyTokenOverride(obj) {
   const keys = Object.keys(obj);
   if (keys.length === 0) return false;
   const legacyMeta = new Set(["type", "description", "extensions"]);
-  return keys.every((k) => k.startsWith("$") || legacyMeta.has(k));
+  return keys.every((k) => (k.startsWith("$") && k !== "$root") || legacyMeta.has(k));
 }
 
 function mergeExtensionObjects(baseExt, localExt) {
@@ -573,7 +575,19 @@ function flattenTokensFromExpanded(expandedSource, extendsIssues = []) {
     }
     for (const [k, v] of Object.entries(node)) {
       if (k === "$root" && v && typeof v === "object") {
-        walk(v, [...path], nextType);
+        const parentExt = node.$extensions ?? node.extensions ?? null;
+        const rootExt = v.$extensions ?? v.extensions ?? null;
+        const mergedRoot =
+          parentExt && typeof parentExt === "object" && !Array.isArray(parentExt)
+            ? {
+                ...v,
+                $extensions:
+                  rootExt && typeof rootExt === "object" && !Array.isArray(rootExt)
+                    ? mergeExtensionObjects(parentExt, rootExt)
+                    : parentExt,
+              }
+            : v;
+        walk(mergedRoot, [...path], nextType);
         continue;
       }
       if (k.startsWith("$") || k === "extensions") continue;
@@ -1099,11 +1113,12 @@ function getModeKey(extModes, modeName) {
   return null;
 }
 
-function resolveTokenModeValue(tTok, mode) {
+function resolveTokenModeValue(tTok, mode, hitRef = null) {
   if (!tTok) return null;
   const extModes = getTokenExtModes(tTok);
   const modeKey = mode ? getModeKey(extModes, mode) : null;
   if (modeKey !== null) {
+    if (hitRef) hitRef.modeHit = true;
     return unwrapModeEntry(extModes[modeKey]);
   }
   return tTok.value ?? (tTok.ref ? { $ref: tTok.ref } : null);
@@ -2173,7 +2188,7 @@ function resolveModeScopedJsonPointerRef(ref, byPath, pickModeTarget, stack = []
   return resolveJsonPointerRef(ref, byPath);
 }
 
-function extractPointerValue(ref, byPath, mode = null, resolvedInfo = null) {
+function extractPointerValue(ref, byPath, mode = null, resolvedInfo = null, hitRef = null) {
   const info = resolvedInfo || resolveJsonPointerRef(ref, byPath);
   if (!info.valid || !info.path) return undefined;
   const tTok = byPath.get(info.path);
@@ -2183,10 +2198,14 @@ function extractPointerValue(ref, byPath, mode = null, resolvedInfo = null) {
     return trav.found ? unwrapModeEntry(trav.value) : undefined;
   }
   if (info.subPath.length > 0) {
-    const modeVal = resolveTokenModeValue(tTok, mode);
+    const subHit = { modeHit: false };
+    const modeVal = resolveTokenModeValue(tTok, mode, subHit);
     if (modeVal !== undefined) {
       const travMode = traversePointerSubPath(modeVal, info.subPath);
-      if (travMode.found) return travMode.value;
+      if (travMode.found) {
+        if (hitRef && subHit.modeHit) hitRef.modeHit = true;
+        return travMode.value;
+      }
     }
     if (tTok.value != null && tTok.value !== modeVal) {
       const travBase = traversePointerSubPath(tTok.value, info.subPath);
@@ -2194,10 +2213,10 @@ function extractPointerValue(ref, byPath, mode = null, resolvedInfo = null) {
     }
     return undefined;
   }
-  return resolveTokenModeValue(tTok, mode);
+  return resolveTokenModeValue(tTok, mode, hitRef);
 }
 
-function resolveColorToCssExpr(val, byPath, stack = [], mode = null) {
+function resolveColorToCssExpr(val, byPath, stack = [], mode = null, hitRef = null) {
   const pickModeTarget = (t) => {
     if (!t) return null;
     if ((mode === "light" || mode === "dark") && !/^(?:light|dark)\./i.test(t)) {
@@ -2220,14 +2239,14 @@ function resolveColorToCssExpr(val, byPath, stack = [], mode = null) {
     const picked = pickModeTarget(target);
     if (picked) {
       const tTok = byPath.get(picked);
-      return resolveColorToCssExpr(resolveTokenModeValue(tTok, mode), byPath, [...stack, picked], mode);
+      return resolveColorToCssExpr(resolveTokenModeValue(tTok, mode, hitRef), byPath, [...stack, picked], mode, hitRef);
     }
     const trimmed = val.trim();
     const ldCall = /^light-dark\s*\(/i.test(trimmed) ? parseOuterCssCall(trimmed) : null;
     if (ldCall?.fn === "light-dark") {
       const ldArgs = splitCssTopLevel(ldCall.body, ",");
       if (ldArgs.length === 2) {
-        return resolveColorToCssExpr(mode === "dark" ? ldArgs[1] : ldArgs[0], byPath, stack, mode);
+        return resolveColorToCssExpr(mode === "dark" ? ldArgs[1] : ldArgs[0], byPath, stack, mode, hitRef);
       }
       return null;
     }
@@ -2245,7 +2264,7 @@ function resolveColorToCssExpr(val, byPath, stack = [], mode = null) {
           failedRef = true;
           return full;
         }
-        const expr = resolveColorToCssExpr(resolveTokenModeValue(byPath.get(pt), mode), byPath, [...stack, pt], mode);
+        const expr = resolveColorToCssExpr(resolveTokenModeValue(byPath.get(pt), mode, hitRef), byPath, [...stack, pt], mode, hitRef);
         if (!expr) {
           failedRef = true;
           return full;
@@ -2261,13 +2280,13 @@ function resolveColorToCssExpr(val, byPath, stack = [], mode = null) {
       const ptrInfo = resolveModeScopedJsonPointerRef(val.$ref, byPath, pickModeTarget, stack, mode);
       if (ptrInfo.valid && ptrInfo.path && !stack.includes(ptrInfo.path)) {
         if (ptrInfo.subPath.length > 0 || ptrInfo.extSubPath) {
-          const subVal = extractPointerValue(val.$ref, byPath, mode, ptrInfo);
-          return subVal != null ? resolveColorToCssExpr(subVal, byPath, [...stack, ptrInfo.path], mode) : null;
+          const subVal = extractPointerValue(val.$ref, byPath, mode, ptrInfo, hitRef);
+          return subVal != null ? resolveColorToCssExpr(subVal, byPath, [...stack, ptrInfo.path], mode, hitRef) : null;
         }
         const pt = pickModeTarget(ptrInfo.path);
         if (pt) {
           const tTok = byPath.get(pt);
-          return resolveColorToCssExpr(resolveTokenModeValue(tTok, mode), byPath, [...stack, pt], mode);
+          return resolveColorToCssExpr(resolveTokenModeValue(tTok, mode, hitRef), byPath, [...stack, pt], mode, hitRef);
         }
       }
       return null;
@@ -2324,7 +2343,7 @@ function resolveColorToCssExpr(val, byPath, stack = [], mode = null) {
   return null;
 }
 
-function resolveColorRgba(val, byPath, stack = [], mode = null) {
+function resolveColorRgba(val, byPath, stack = [], mode = null, hitRef = null) {
   const pickModeTarget = (t) => {
     if (!t) return null;
     if ((mode === "light" || mode === "dark") && !/^(?:light|dark)\./i.test(t)) {
@@ -2347,7 +2366,7 @@ function resolveColorRgba(val, byPath, stack = [], mode = null) {
     const picked = pickModeTarget(target);
     if (picked) {
       const tTok = byPath.get(picked);
-      return resolveColorRgba(resolveTokenModeValue(tTok, mode), byPath, [...stack, picked], mode);
+      return resolveColorRgba(resolveTokenModeValue(tTok, mode, hitRef), byPath, [...stack, picked], mode, hitRef);
     }
     const trimmed = val.trim();
     if (/^#[0-9a-f]+$/i.test(trimmed)) {
@@ -2358,7 +2377,7 @@ function resolveColorRgba(val, byPath, stack = [], mode = null) {
     if (ldCall?.fn === "light-dark") {
       const ldArgs = splitCssTopLevel(ldCall.body, ",");
       if (ldArgs.length === 2) {
-        return resolveColorRgba(mode === "dark" ? ldArgs[1] : ldArgs[0], byPath, stack, mode);
+        return resolveColorRgba(mode === "dark" ? ldArgs[1] : ldArgs[0], byPath, stack, mode, hitRef);
       }
       return null;
     }
@@ -2376,7 +2395,7 @@ function resolveColorRgba(val, byPath, stack = [], mode = null) {
           failedRef = true;
           return full;
         }
-        const expr = resolveColorToCssExpr(resolveTokenModeValue(byPath.get(pt), mode), byPath, [...stack, pt], mode);
+        const expr = resolveColorToCssExpr(resolveTokenModeValue(byPath.get(pt), mode, hitRef), byPath, [...stack, pt], mode, hitRef);
         if (!expr) {
           failedRef = true;
           return full;
@@ -2392,13 +2411,13 @@ function resolveColorRgba(val, byPath, stack = [], mode = null) {
       const ptrInfo = resolveModeScopedJsonPointerRef(val.$ref, byPath, pickModeTarget, stack, mode);
       if (ptrInfo.valid && ptrInfo.path && !stack.includes(ptrInfo.path)) {
         if (ptrInfo.subPath.length > 0 || ptrInfo.extSubPath) {
-          const subVal = extractPointerValue(val.$ref, byPath, mode, ptrInfo);
-          return subVal != null ? resolveColorRgba(subVal, byPath, [...stack, ptrInfo.path], mode) : null;
+          const subVal = extractPointerValue(val.$ref, byPath, mode, ptrInfo, hitRef);
+          return subVal != null ? resolveColorRgba(subVal, byPath, [...stack, ptrInfo.path], mode, hitRef) : null;
         }
         const pt = pickModeTarget(ptrInfo.path);
         if (pt) {
           const tTok = byPath.get(pt);
-          return resolveColorRgba(resolveTokenModeValue(tTok, mode), byPath, [...stack, pt], mode);
+          return resolveColorRgba(resolveTokenModeValue(tTok, mode, hitRef), byPath, [...stack, pt], mode, hitRef);
         }
       }
       return null;
@@ -2684,7 +2703,8 @@ export function analyzeDtcgModesAndContrast(source) {
       if (explicitSet.has(tok.path) || tokenHasScopedLightDarkPath(tok.path)) continue;
       const baseVal = tok.value ?? (tok.ref ? { $ref: tok.ref } : null);
       if (baseVal == null) continue;
-      const cmRgba = resolveColorRgba(baseVal, byPath, [tok.path], cm);
+      const cmHit = { modeHit: false };
+      const cmRgba = resolveColorRgba(baseVal, byPath, [tok.path], cm, cmHit);
       if (!cmRgba) continue;
       const baseRgba = resolveColorRgba(baseVal, byPath, [tok.path], null);
       const differsFromBase = Boolean(
@@ -2694,13 +2714,13 @@ export function analyzeDtcgModesAndContrast(source) {
           cmRgba[2] !== baseRgba[2] ||
           cmRgba[3] !== baseRgba[3]
       );
-      if (differsFromBase) cmKeySet.add(tok.path);
+      if (differsFromBase || cmHit.modeHit) cmKeySet.add(tok.path);
       resolvedColors.push({
         path: tok.path,
         mode: cm,
         rgb: [cmRgba[0], cmRgba[1], cmRgba[2]],
         alpha: cmRgba[3],
-        isInvariant: !differsFromBase,
+        isInvariant: !differsFromBase && !cmHit.modeHit,
       });
     }
   }
@@ -3898,6 +3918,7 @@ function extractCssInJsTemplateRanges(src, markupCtx = null) {
       }
     }
     while (cur < s.length) {
+      cur = skipGen(cur);
       const cm = /^\s*\.(?:attrs|withConfig)\b\s*/.exec(s.slice(cur, cur + 64));
       if (!cm) break;
       cur = skipGen(cur + cm[0].length);
@@ -3931,6 +3952,82 @@ function extractCssInJsTemplateRanges(src, markupCtx = null) {
     }
   }
   return ranges;
+}
+
+function collectTopLevelJsCssStringSpans(srcStr, lStart, lEnd) {
+  const out = [];
+  let k = lStart;
+  let lastSig = "";
+  while (k < lEnd) {
+    const c = srcStr[k];
+    const reEnd = skipJsRegexInExpr(srcStr, k, lastSig, lStart);
+    if (reEnd !== -1 && reEnd <= lEnd) {
+      k = reEnd;
+      lastSig = "/";
+      continue;
+    }
+    if (c === '"' || c === "'") {
+      const q = c;
+      let ek = k + 1;
+      let closed = false;
+      while (ek < lEnd) {
+        if (srcStr[ek] === "\\" && ek + 1 < lEnd) { ek += 2; continue; }
+        if (srcStr[ek] === q) { closed = true; break; }
+        if (srcStr[ek] === "\n") break;
+        ek++;
+      }
+      if (closed) {
+        const isComp =
+          /(?:===?|!==?)\s*$/.test(srcStr.slice(Math.max(lStart, k - 12), k)) ||
+          /^\s*(?:===?|!==?)/.test(srcStr.slice(ek + 1, Math.min(lEnd, ek + 12)));
+        if (!isComp) {
+          out.push({ start: k + 1, end: ek, fullStart: k, fullEnd: ek + 1, isTemplate: false, exprSpans: [] });
+        }
+        k = ek + 1;
+        lastSig = q;
+        continue;
+      }
+    } else if (c === "`") {
+      let ti = k + 1;
+      const exprSpans = [];
+      let tEnd = -1;
+      while (ti < lEnd) {
+        const tc = srcStr[ti];
+        if (tc === "\\" && ti + 1 < lEnd) { ti += 2; continue; }
+        if (tc === "$" && ti + 1 < lEnd && srcStr[ti + 1] === "{") {
+          const eEnd = findBalIdx(srcStr, ti + 1, "{", "}");
+          if (eEnd === -1 || eEnd >= lEnd) break;
+          exprSpans.push([ti, eEnd + 1]);
+          ti = eEnd + 1;
+          continue;
+        }
+        if (tc === "`") { tEnd = ti; break; }
+        ti++;
+      }
+      if (tEnd !== -1) {
+        const isComp =
+          /(?:===?|!==?)\s*$/.test(srcStr.slice(Math.max(lStart, k - 12), k)) ||
+          /^\s*(?:===?|!==?)/.test(srcStr.slice(tEnd + 1, Math.min(lEnd, tEnd + 12)));
+        if (!isComp) {
+          out.push({ start: k + 1, end: tEnd, fullStart: k, fullEnd: tEnd + 1, isTemplate: true, exprSpans });
+        }
+        k = tEnd + 1;
+        lastSig = "`";
+        continue;
+      }
+    } else if (c === "{") {
+      const endB = findBalIdx(srcStr, k, "{", "}");
+      if (endB !== -1 && endB < lEnd) {
+        k = endB + 1;
+        lastSig = "}";
+        continue;
+      }
+    } else if (!/\s/.test(c)) {
+      lastSig = c;
+    }
+    k++;
+  }
+  return out;
 }
 
 function extractJsStyleSpacingEntries(src, baseOffset = 0) {
@@ -4917,6 +5014,48 @@ export function scanTarget(targetPath, options = {}) {
           }
         }
       }
+      const rawCssInJsSpans = rawCssInJsRanges.map((tr) => [tr.start, tr.end]);
+      const collectRawCssPropDefsFromExpr = (spanS, spanE) => {
+        for (const sp of collectTopLevelJsCssStringSpans(commentFreeRaw, spanS, spanE)) {
+          if (sp.end <= sp.start) continue;
+          if (rawCssInJsSpans.some(([ts, te]) => sp.start >= ts && sp.end <= te)) continue;
+          const afterTok = commentFreeRaw.slice(sp.fullEnd, Math.min(commentFreeRaw.length, sp.fullEnd + 8));
+          if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(commentFreeRaw, sp.fullStart)) continue;
+          const rawSlice = commentFreeRaw.slice(sp.start, sp.end);
+          let work = sp.isTemplate
+            ? normalizeJsCssQuoteEscapesPreservingOffsets(stripCssCommentsInTemplatePreservingLines(rawSlice))
+            : stripRawCssCommentsPreservingLines(normalizeJsCssQuoteEscapesPreservingOffsets(rawSlice));
+          if (sp.isTemplate && sp.exprSpans.length > 0) {
+            const wChars = work.split("");
+            for (const [es, ee] of sp.exprSpans) {
+              maskRangePreservingLines(wChars, es - sp.start, ee - sp.start);
+            }
+            work = wChars.join("");
+          }
+          const maskedWork = maskCssQuotedStringsPreservingLines(work);
+          for (const m of maskedWork.matchAll(/(?<![a-zA-Z0-9_.&-])--([a-zA-Z0-9_-]+)\s*:(?!:)/g)) {
+            const name = `--${m[1]}`;
+            if (!isFrameworkInternalVar(name)) {
+              definedVars.add(name);
+              if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, line: offsetToLine(commentFreeRaw, sp.start + m.index) });
+            }
+          }
+        }
+      };
+      for (const sm of commentFreeRaw.matchAll(/(?<![a-zA-Z0-9_:-])(?:style|css|sx)\s*=\s*\{/g)) {
+        if (!isRealOpenTagAttrPos(rawMarkupCtx, sm.index)) continue;
+        const openB = commentFreeRaw.indexOf("{", sm.index);
+        const closeB = findBalIdx(commentFreeRaw, openB, "{", "}");
+        if (closeB !== -1) collectRawCssPropDefsFromExpr(openB + 1, closeB);
+      }
+      for (const vm of commentFreeRaw.matchAll(/(?:^|\s)((?::|v-bind:)style)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+        const attrOff = vm.index + vm[0].indexOf(vm[1]);
+        if (!isRealOpenTagAttrPos(rawMarkupCtx, attrOff)) continue;
+        const qC = vm[2] !== undefined ? '"' : "'";
+        const vVal = vm[2] !== undefined ? vm[2] : vm[3];
+        const vStart = vm.index + vm[0].indexOf(qC) + 1;
+        collectRawCssPropDefsFromExpr(vStart, vStart + vVal.length);
+      }
       if (lowerCf.endsWith(".svelte")) {
         for (const sd of findSvelteStyleDirectives(commentFreeRaw)) {
           if (!sd.isCustomProp || !isRealOpenTagAttrPos(rawMarkupCtx, sd.start)) continue;
@@ -5044,6 +5183,39 @@ export function scanTarget(targetPath, options = {}) {
         for (let k = 0; k < attrRep.length && attrStart + k < attrStart + val.length; k++) {
           nvChars[attrStart + k] = attrRep[k];
         }
+      }
+      const nvCssInJsSpans = cssInJsRanges.map((tr) => [tr.start, tr.end]);
+      const blankRawCssPropDeclsFromExpr = (spanS, spanE) => {
+        for (const sp of collectTopLevelJsCssStringSpans(linePreservingSurface, spanS, spanE)) {
+          if (sp.end <= sp.start) continue;
+          if (nvCssInJsSpans.some(([ts, te]) => sp.start >= ts && sp.end <= te)) continue;
+          const afterTok = linePreservingSurface.slice(sp.fullEnd, Math.min(linePreservingSurface.length, sp.fullEnd + 8));
+          if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(linePreservingSurface, sp.fullStart)) continue;
+          const rawSlice = linePreservingSurface.slice(sp.start, sp.end);
+          const noCmt = sp.isTemplate
+            ? normalizeJsCssQuoteEscapesPreservingOffsets(stripCssCommentsInTemplatePreservingLines(rawSlice))
+            : stripRawCssCommentsPreservingLines(normalizeJsCssQuoteEscapesPreservingOffsets(rawSlice));
+          const afterCust = blankCssCustomPropDeclsPreservingLines(noCmt, sp.isTemplate ? { allowTemplateExpr: true } : {});
+          for (let k = 0; k < rawSlice.length && sp.start + k < nvChars.length; k++) {
+            if (afterCust[k] !== noCmt[k] && nvChars[sp.start + k] !== "\n") {
+              nvChars[sp.start + k] = " ";
+            }
+          }
+        }
+      };
+      for (const sm of linePreservingSurface.matchAll(/(?<![a-zA-Z0-9_:-])(?:style|css|sx)\s*=\s*\{/g)) {
+        if (!isRealOpenTagAttrPos(nvMarkupCtx, sm.index)) continue;
+        const openB = linePreservingSurface.indexOf("{", sm.index);
+        const closeB = findBalIdx(linePreservingSurface, openB, "{", "}");
+        if (closeB !== -1) blankRawCssPropDeclsFromExpr(openB + 1, closeB);
+      }
+      for (const vm of linePreservingSurface.matchAll(/(?:^|\s)((?::|v-bind:)style)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+        const attrOff = vm.index + vm[0].indexOf(vm[1]);
+        if (!isRealOpenTagAttrPos(nvMarkupCtx, attrOff)) continue;
+        const qC = vm[2] !== undefined ? '"' : "'";
+        const vVal = vm[2] !== undefined ? vm[2] : vm[3];
+        const vStart = vm.index + vm[0].indexOf(qC) + 1;
+        blankRawCssPropDeclsFromExpr(vStart, vStart + vVal.length);
       }
       if (lowerCf.endsWith(".svelte")) {
         for (const sd of findSvelteStyleDirectives(linePreservingSurface)) {
@@ -5253,15 +5425,21 @@ export function scanTarget(targetPath, options = {}) {
         scanCssSpacingSlice(maskAtApplyDeclsPreservingLines(cssSpacingSeg), r.start);
         maskRangePreservingLines(jsChars, r.start, r.end);
       }
-      for (const r of cssInJsRanges) {
-        const rawTpl = linePreservingNonVar.slice(r.start, r.end);
-        const tplChars = rawTpl.split("");
+      const scanCssTemplateSpacingSlice = (rawTplText, baseOffset) => {
+        const cleanTpl = maskAtApplyDeclsPreservingLines(
+          normalizeJsCssQuoteEscapesPreservingOffsets(stripCssCommentsInTemplatePreservingLines(rawTplText))
+        );
+        const tplChars = cleanTpl.split("");
         const placeholders = [];
-        for (let k = 0; k < rawTpl.length; k++) {
-          if (rawTpl[k] === "$" && rawTpl[k + 1] === "{") {
-            const endB = findBalIdx(rawTpl, k + 1, "{", "}");
+        for (let k = 0; k < cleanTpl.length; k++) {
+          if (cleanTpl[k] === "\\" && k + 1 < cleanTpl.length) {
+            k++;
+            continue;
+          }
+          if (cleanTpl[k] === "$" && cleanTpl[k + 1] === "{") {
+            const endB = findBalIdx(cleanTpl, k + 1, "{", "}");
             if (endB === -1) break;
-            const expr = rawTpl.slice(k + 2, endB);
+            const expr = cleanTpl.slice(k + 2, endB);
             const resolved = stripCssVarNames(extractSpacingValueBranches(expr));
             placeholders.push({ start: k, end: endB + 1, val: resolved });
             maskRangePreservingLines(tplChars, k, endB + 1);
@@ -5288,7 +5466,7 @@ export function scanTarget(targetPath, options = {}) {
               fileOffGrid++;
               fileCiFindings.push({
                 file: rel,
-                line: offsetToLine(linePreservingNonVar, r.start + m.index),
+                line: offsetToLine(linePreservingNonVar, baseOffset + m.index),
                 ruleId: "dsaf/off-grid-spacing",
                 tier: "reflex",
                 severity: "warning",
@@ -5297,6 +5475,9 @@ export function scanTarget(targetPath, options = {}) {
             }
           }
         }
+      };
+      for (const r of cssInJsRanges) {
+        scanCssTemplateSpacingSlice(linePreservingNonVar.slice(r.start, r.end), r.start);
         maskRangePreservingLines(jsChars, r.start, r.end);
       }
       const spacingMarkupCtx = scanMarkupContexts(linePreservingNonVar, markupOpts);
@@ -5418,6 +5599,7 @@ export function scanTarget(targetPath, options = {}) {
           }
         }
         while (cur < jsSpacingSurface.length) {
+          cur = skipTsGenLocal(jsSpacingSurface, cur);
           const chainM = /^\s*\.(?:attrs|withConfig)\b\s*/.exec(jsSpacingSurface.slice(cur, cur + 64));
           if (!chainM) break;
           cur = skipTsGenLocal(jsSpacingSurface, cur + chainM[0].length);
@@ -5453,6 +5635,18 @@ export function scanTarget(targetPath, options = {}) {
                 message: `Off-grid inline spacing \`${n}px\`; use 4px/8px grid token.`,
               });
             }
+          }
+        }
+        for (const sp of collectTopLevelJsCssStringSpans(jsSpacingSurface, spStart, spEnd)) {
+          if (sp.end <= sp.start) continue;
+          const afterTok = jsSpacingSurface.slice(sp.fullEnd, Math.min(jsSpacingSurface.length, sp.fullEnd + 8));
+          if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(jsSpacingSurface, sp.fullStart)) continue;
+          const rawStrSlice = jsSpacingSurface.slice(sp.start, sp.end);
+          if (sp.isTemplate) {
+            scanCssTemplateSpacingSlice(rawStrSlice, sp.start);
+          } else {
+            const cleanCssStr = stripRawCssCommentsPreservingLines(normalizeJsCssQuoteEscapesPreservingOffsets(rawStrSlice));
+            scanCssSpacingSlice(maskAtApplyDeclsPreservingLines(cleanCssStr), sp.start);
           }
         }
       }
@@ -9375,6 +9569,117 @@ function runSelfTest() {
         true,
         "R82 sibling: extractAtThemeVars must not open JS regex on SCSS #{} slash"
       );
+
+      // Round 83 #4: customModes parity must credit mode-neutral aliases resolving through target's custom mode
+      const r83CmPos = analyzeDtcgModesAndContrast({
+        surface: {
+          bg: {
+            $type: "color",
+            $value: "#ffffff",
+            $extensions: { mode: { light: "#ffffff", dark: "#0b111b", "high-contrast": "#ffffff" } },
+          },
+          card: { $type: "color", $value: "{surface.bg}" },
+        },
+        text: {
+          primary: {
+            $type: "color",
+            $value: "#111111",
+            $extensions: { mode: { light: "#111111", dark: "#f5f5f5", "high-contrast": "#000000" } },
+          },
+        },
+      });
+      assert.deepEqual(
+        r83CmPos.parity.customModes,
+        [{ mode: "high-contrast", count: 3, missing: [] }],
+        `R83 #4: mode-neutral alias matching base must resolve in high-contrast, got ${JSON.stringify(r83CmPos.parity.customModes)}`
+      );
+      const r83CmNeg = analyzeDtcgModesAndContrast({
+        surface: {
+          bg: {
+            $type: "color",
+            $value: "#ffffff",
+            $extensions: { mode: { light: "#ffffff", dark: "#0b111b", "high-contrast": "#ffffff" } },
+          },
+        },
+        color: {
+          muted: { $type: "color", $value: "#666666", $extensions: { mode: { light: "#666666", dark: "#999999" } } },
+          caption: { $type: "color", $value: "{color.muted}" },
+        },
+        text: {
+          primary: {
+            $type: "color",
+            $value: "#111111",
+            $extensions: { mode: { light: "#111111", dark: "#f5f5f5", "high-contrast": "#000000" } },
+          },
+        },
+      });
+      assert.deepEqual(
+        r83CmNeg.parity.customModes,
+        [{ mode: "high-contrast", count: 2, missing: ["color.caption", "color.muted"] }],
+        `R83 #4 negative: missing custom-mode chain must stay reported, got ${JSON.stringify(r83CmNeg.parity.customModes)}`
+      );
+
+      // Round 83 #5: $extensions.mode + $root group must descend into $root and preserve $type/$value & modes
+      const r83RootTree = {
+        color: {
+          accent: {
+            $extensions: { mode: { light: "#111111", dark: "#eeeeee" } },
+            $root: { $type: "color", $value: "#111111" },
+          },
+        },
+      };
+      const r83RootVal = validateDtcgTokens(r83RootTree);
+      assert.equal(r83RootVal.tokenCount, 1);
+      assert.equal(r83RootVal.typedCount, 1);
+      assert.deepEqual(r83RootVal.missingTypeIssues, []);
+      const r83RootModes = analyzeDtcgModesAndContrast(r83RootTree);
+      assert.equal(r83RootModes.parity.lightCount, 1);
+      assert.equal(r83RootModes.parity.darkCount, 1);
+
+      // Round 83 #6, #7, #3 sibling: JSX braced style strings, .htm scanning, and styled<T>.attrs(...) chaining
+      const r83CodeDir = join(scratch, "r83-braced-htm-gen");
+      mkdirSync(r83CodeDir, { recursive: true });
+      const r83BracedTpl = join(r83CodeDir, "BracedTpl.tsx");
+      writeFileSync(r83BracedTpl, "export const C = () => <div style={`--accent: #123456; padding: 13px; color: var(--accent);`} />;\n");
+      const r83BracedTplScan = scanTarget(r83BracedTpl);
+      assert.equal(r83BracedTplScan.drift.hardcodedColorHits, 0);
+      assert.equal(r83BracedTplScan.drift.orphanCssVariableCount, 0);
+      assert.equal(r83BracedTplScan.drift.offGridSpacingHits, 1);
+      assert.equal(r83BracedTplScan.ciFindings.active.some((f) => f.ruleId === "dsaf/off-grid-spacing"), true);
+
+      const r83BracedStr = join(r83CodeDir, "BracedStr.tsx");
+      writeFileSync(r83BracedStr, 'export const C = () => <div style={"--accent: #123456; padding: 13px; color: var(--accent);"} />;\n');
+      const r83BracedStrScan = scanTarget(r83BracedStr);
+      assert.equal(r83BracedStrScan.drift.hardcodedColorHits, 0);
+      assert.equal(r83BracedStrScan.drift.orphanCssVariableCount, 0);
+      assert.equal(r83BracedStrScan.drift.offGridSpacingHits, 1);
+
+      const r83BracedNeg = join(r83CodeDir, "BracedNeg.tsx");
+      writeFileSync(r83BracedNeg, "export const C = () => <div style={`--gap: 13px; padding: var(--gap); color: #ff00aa;`} />;\n");
+      const r83BracedNegScan = scanTarget(r83BracedNeg);
+      assert.equal(r83BracedNegScan.drift.hardcodedColorHits, 1);
+      assert.equal(r83BracedNegScan.drift.offGridSpacingHits, 0);
+
+      const r83ObjNoDup = join(r83CodeDir, "ObjNoDup.tsx");
+      writeFileSync(r83ObjNoDup, 'export const C = () => <div style={{ padding: "13px" }} />;\n');
+      assert.equal(scanTarget(r83ObjNoDup).drift.offGridSpacingHits, 1);
+
+      const r83HtmFile = join(r83CodeDir, "Page.htm");
+      writeFileSync(r83HtmFile, '<div style="color: #ff00aa; padding: 13px;">hi</div>\n');
+      const r83HtmScan = scanTarget(r83HtmFile);
+      assert.equal(r83HtmScan.filesScanned.uiAndStyle, 1);
+      assert.equal(r83HtmScan.drift.hardcodedColorHits, 1);
+      assert.equal(r83HtmScan.drift.offGridSpacingHits, 1);
+
+      const r83StyledGenFile = join(r83CodeDir, "StyledGen.tsx");
+      writeFileSync(
+        r83StyledGenFile,
+        'import styled from "styled-components";\nexport const B = styled.div<{ $big?: boolean }>.attrs({ id: "x" })`padding: 13px; color: #ff00aa !important;`;\n'
+      );
+      const r83StyledGenScan = scanTarget(r83StyledGenFile);
+      assert.equal(r83StyledGenScan.drift.offGridSpacingHits, 1);
+      assert.equal(r83StyledGenScan.drift.hardcodedColorHits, 1);
+      assert.equal(r83StyledGenScan.drift.importantOverrides, 1);
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

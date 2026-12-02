@@ -612,7 +612,15 @@ function normalizeValue(val, mode = null) {
     const sorted = {};
     for (const k of Object.keys(val).sort()) {
       const sub = val[k];
-      sorted[k] = typeof sub === "number" && Number.isFinite(sub) ? (Object.is(sub, -0) ? 0 : sub) : normalizeValue(sub, mode);
+      const isFontWeightKey = /^(?:font-?weight|weight)$/i.test(k);
+      sorted[k] =
+        typeof sub === "number" && Number.isFinite(sub)
+          ? Object.is(sub, -0)
+            ? 0
+            : sub
+          : isFontWeightKey && typeof sub === "string"
+          ? normalizeWeightOrFont(sub)
+          : normalizeValue(sub, mode);
     }
     return JSON.stringify(sorted);
   }
@@ -1203,7 +1211,11 @@ export function valuesMatch(fVal, dVal, mode = null, options = {}) {
   if (pxA !== null && pxB !== null && (bothHaveUnits || eitherZero || numericInput) && Math.abs(pxA - pxB) <= 0.05) {
     return true;
   }
-  if (normalizeWeightOrFont(normA) === normalizeWeightOrFont(normB)) return true;
+  const rawWeightA =
+    typeof fVal === "string" || typeof fVal === "number" ? normalizeWeightOrFont(String(fVal)) : normalizeWeightOrFont(normA);
+  const rawWeightB =
+    typeof dVal === "string" || typeof dVal === "number" ? normalizeWeightOrFont(String(dVal)) : normalizeWeightOrFont(normB);
+  if (normalizeWeightOrFont(normA) === normalizeWeightOrFont(normB) || rawWeightA === rawWeightB) return true;
   const normAFontSrc = typeof normA === "string" ? normA : String(fVal);
   const normBFontSrc = typeof normB === "string" ? normB : String(dVal);
   const pfA = extractPrimaryFont(normAFontSrc);
@@ -1567,7 +1579,7 @@ function getExtModes(node) {
 function hasNonMetaObjectChild(node) {
   return Object.entries(node).some(
     ([k, v]) =>
-      !k.startsWith("$") &&
+      (!k.startsWith("$") || k === "$root") &&
       k !== "type" &&
       k !== "description" &&
       k !== "extensions" &&
@@ -1672,7 +1684,13 @@ function flattenGenericTokens(
       } else if ((typeof rawV === "object" && rawV !== null && containsTokenRef(rawV)) || (typeof rawV === "string" && /\{[^}]+\}/.test(rawV))) {
         compositeRaws.set(targetKey, rawV);
       } else {
-        const norm = normalizeValue(rawV);
+        const isFontWeightToken =
+          /^font-?weight$/i.test(String(entryType || "").trim()) ||
+          /(?:^|[._-])font-?weight(?:$|[._-])/i.test(targetKey);
+        const norm =
+          isFontWeightToken && typeof rawV === "string" && FONT_WEIGHT_NAMES[normalizeCssNumberString(rawV)]
+            ? FONT_WEIGHT_NAMES[normalizeCssNumberString(rawV)]
+            : normalizeValue(rawV);
         if (norm !== null) {
           out.set(targetKey, norm);
           if (
@@ -1738,7 +1756,29 @@ function flattenGenericTokens(
   }
   for (const [k, v] of Object.entries(node)) {
     if (k === "$root" && v && typeof v === "object" && !Array.isArray(v)) {
-      flattenGenericTokens(v, [...prefix], out, rawAliases, compositeRaws, modeSet, true, curType, treeRoot);
+      const parentExt = node.$extensions ?? node.extensions ?? null;
+      const rootExt = v.$extensions ?? v.extensions ?? null;
+      let mergedExt = parentExt;
+      if (parentExt && typeof parentExt === "object" && !Array.isArray(parentExt) && rootExt && typeof rootExt === "object" && !Array.isArray(rootExt)) {
+        mergedExt = { ...parentExt, ...rootExt };
+        for (const mk of ["mode", "modes", "com.figma.mode", "com.figma.modes", "org.designtokens.mode"]) {
+          if (
+            parentExt[mk] &&
+            typeof parentExt[mk] === "object" &&
+            !Array.isArray(parentExt[mk]) &&
+            rootExt[mk] &&
+            typeof rootExt[mk] === "object" &&
+            !Array.isArray(rootExt[mk])
+          ) {
+            mergedExt[mk] = { ...parentExt[mk], ...rootExt[mk] };
+          }
+        }
+      }
+      const mergedRoot =
+        mergedExt && typeof mergedExt === "object" && !Array.isArray(mergedExt)
+          ? { ...v, $extensions: mergedExt }
+          : v;
+      flattenGenericTokens(mergedRoot, [...prefix], out, rawAliases, compositeRaws, modeSet, true, curType, treeRoot);
       continue;
     }
     if (k.startsWith("$") || k === "extensions") continue;
@@ -2876,7 +2916,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
     if (modeObj && Object.keys(modeObj).some((mk) => /^(light|dark)$/i.test(mk))) {
       return true;
     }
-    return Object.entries(node).some(([k, v]) => !k.startsWith("$") && v && typeof v === "object" && hasExtensionThemeModes(v));
+    return Object.entries(node).some(([k, v]) => (!k.startsWith("$") || k === "$root") && v && typeof v === "object" && hasExtensionThemeModes(v));
   };
 
   const isRawTokenLeaf = (obj) => {
@@ -7764,6 +7804,59 @@ function runSelfTest() {
       const r79MissCmp = compareVertices({ figmaPath: r79FigMissing, tokensArg: r79TokPath });
       assert.equal(r79MissCmp.summary.codeOnlyCount, 1, `R79 #4 missing: card.bg must appear once, got ${JSON.stringify(r79MissCmp.codeOnlyTokens)}`);
       assert.equal(r79MissCmp.codeOnlyTokens[0].key, "card.bg");
+
+      // Round 83 #8 & #5 sibling: fontWeight "black" must match 900 without #000000 misconversion, and $extensions.mode + $root groups must flatten
+      assert.equal(valuesMatch(900, "black"), true, "R83 #8: bare valuesMatch(900, 'black') must return true");
+      assert.equal(
+        valuesMatch({ fontFamily: "Inter", fontWeight: 900 }, { fontFamily: "Inter", fontWeight: "black" }),
+        true,
+        "R83 #8: composite typography fontWeight 900 vs 'black' must match"
+      );
+      assert.equal(
+        valuesMatch(normalizeValue({ fontFamily: "Inter", fontWeight: 900 }), normalizeValue({ fontFamily: "Inter", fontWeight: "black" })),
+        true,
+        "R83 #8: normalized composite typography fontWeight 900 vs 'black' must match"
+      );
+      assert.equal(valuesMatch("#000000", "black"), true, "R83 #8: color '#000000' vs 'black' must still match");
+      assert.equal(valuesMatch("#000000", 900), false, "R83 #8 negative: color '#000000' vs weight 900 must not match");
+
+      const r83Dir = join(scratch, "r83-weight-root");
+      mkdirSync(r83Dir, { recursive: true });
+      const r83Fig = join(r83Dir, "figma.tokens.json");
+      const r83Code = join(r83Dir, "code.tokens.json");
+      writeFileSync(
+        r83Fig,
+        JSON.stringify({
+          typography: {
+            displayWeight: { $type: "fontWeight", $value: "black" },
+            card: { $type: "typography", $value: { fontFamily: "Inter", fontSize: "16px", fontWeight: "black", lineHeight: "24px" } },
+          },
+          color: {
+            accent: {
+              $extensions: { mode: { light: "#112233", dark: "#ddeeff" } },
+              $root: { $type: "color", $value: "#112233" },
+            },
+          },
+        })
+      );
+      writeFileSync(
+        r83Code,
+        JSON.stringify({
+          typography: {
+            displayWeight: { $type: "fontWeight", $value: 900 },
+            card: { $type: "typography", $value: { fontFamily: "Inter", fontSize: "16px", fontWeight: 900, lineHeight: "24px" } },
+          },
+          color: {
+            accent: {
+              $extensions: { mode: { light: "#112233", dark: "#ddeeff" } },
+              $root: { $type: "color", $value: "#112233" },
+            },
+          },
+        })
+      );
+      const r83Diff = compareVertices({ figmaPath: r83Fig, tokensArg: r83Code });
+      assert.equal(r83Diff.summary.valueDriftCount, 0, `R83 #8/#5: unexpected valueDrift: ${JSON.stringify(r83Diff.valueDrift)}`);
+      assert.ok(r83Diff.summary.matchedCount >= 3, `R83 #8/#5: expected matchedCount >= 3, got ${r83Diff.summary.matchedCount}`);
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

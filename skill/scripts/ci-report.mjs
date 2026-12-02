@@ -3200,6 +3200,9 @@ export function blankStyledTemplateCustomPropsPreservingLines(src, markupCtx = n
       }
     }
     while (cur < sForCtx.length) {
+      const gInter = skipTsGen(cur);
+      if (!gInter.ok) { cur = -1; break; }
+      cur = gInter.cur;
       const chainM = /^\s*\.(?:attrs|withConfig)\b\s*/.exec(sForCtx.slice(cur, cur + 64));
       if (!chainM) break;
       cur += chainM[0].length;
@@ -4468,11 +4471,19 @@ function isCssTaggedTemplateAt(s, btIdx, minStart) {
     }
     const preGenHead = s.slice(Math.max(minStart, preP - 48), preP + 1);
     if (/(?:^|[^A-Za-z0-9_$.])styled$/.test(preGenHead)) return true;
-    if (/\.(?:attrs|withConfig)\s*$/.test(prefix)) {
-      gk = k;
+    if (/\.(?:attrs|withConfig)\s*$/.test(preGenHead)) {
+      gk = preP;
       while (gk >= minStart && /\s/.test(s[gk])) gk--;
       const chainCut = s.slice(minStart, gk + 1).replace(/\s*\.(?:attrs|withConfig)\s*$/, "");
       gk = minStart + chainCut.length - 1;
+      while (gk >= minStart && /\s/.test(s[gk])) gk--;
+      if (gk >= minStart && s[gk] === ">" && gk - 1 >= minStart && s[gk - 1] !== "=") {
+        const genOpen = findBalancedOpenBack(s, gk, "<", ">", minStart);
+        if (genOpen !== -1) {
+          gk = genOpen - 1;
+          while (gk >= minStart && /\s/.test(s[gk])) gk--;
+        }
+      }
       continue;
     }
     break;
@@ -5967,6 +5978,9 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
       }
     }
     while (cur < sForCtx.length) {
+      const gInter = skipTsGenericArgs(cur);
+      if (!gInter.ok) { cur = -1; break; }
+      cur = gInter.cur;
       const chainM = /^\s*\.(?:attrs|withConfig)\b\s*/.exec(sForCtx.slice(cur, cur + 64));
       if (!chainM) break;
       cur += chainM[0].length;
@@ -6222,6 +6236,9 @@ export function findCssInJsTemplateRanges(src, markupCtx = null, scanOptions = {
       }
     }
     while (cur < s.length) {
+      const gInter = skipTsGen(cur);
+      if (!gInter.ok) { cur = -1; break; }
+      cur = gInter.cur;
       const chainM = /^\s*\.(?:attrs|withConfig)\b\s*/.exec(s.slice(cur, cur + 64));
       if (!chainM) break;
       cur += chainM[0].length;
@@ -7921,6 +7938,9 @@ export function parseInlineIgnores(raw, options = {}) {
         }
       }
       while (cur < cleaned.length) {
+        const gInter = skipTsGenericArgsInSrc(cleaned, cur);
+        if (!gInter.ok) { cur = -1; break; }
+        cur = gInter.cur;
         const chainM = /^\s*\.(?:attrs|withConfig)\b\s*/.exec(cleaned.slice(cur, cur + 64));
         if (!chainM) break;
         cur += chainM[0].length;
@@ -12159,6 +12179,32 @@ function runSelfTest() {
       ]) {
         assert.deepEqual(parseInlineIgnores(r79NegSrc, { filePath: "Neg.vue" }), [], `R79 negative: must reject spoof: ${r79NegSrc.trim()}`);
       }
+
+      // Round 83 #3: TS generic arguments between styled target and .attrs/.withConfig must preserve ranges, surfaces, and waivers
+      const r83ChainSrc = [
+        'import styled from "styled-components";',
+        'export const B = styled.div<{ $big?: boolean }>.attrs({',
+        '  style: { color: "#ff00aa", "--tok": "#123456" },',
+        '})`',
+        '  /* dsaf-ignore dsaf/important-override -- third-party tooltip specificity */',
+        '  background: #112233 !important;',
+        '  --priv: #654321;',
+        '`;',
+        'export const W = styled(Button)<{ $big?: boolean }>.withConfig({ shouldForwardProp: () => true })`',
+        '  color: #abcdef !important;',
+        '`;',
+        "",
+      ].join("\n");
+      const r83Ranges = findCssInJsTemplateRanges(r83ChainSrc);
+      assert.equal(r83Ranges.length, 2, `R83 #3: expected 2 template ranges, got ${r83Ranges.length}`);
+      const r83Imp = extractImportantStyleSurfacePreservingLines(r83ChainSrc, false, { filePath: "r83.tsx" });
+      assert.equal((r83Imp.match(/!\s*important/g) || []).length, 2);
+      assert.ok(r83Imp.includes("#ff00aa"), "R83 #3: .attrs style string must remain in reflex surface");
+      const r83NonVar = blankStyledTemplateCustomPropsPreservingLines(r83ChainSrc);
+      assert.ok(!r83NonVar.includes("#654321"), "R83 #3: custom prop inside styled.div<T>.attrs(...) template must be blanked");
+      const r83Waivers = parseInlineIgnores(r83ChainSrc, { filePath: "r83.tsx" });
+      assert.equal(r83Waivers.length, 1, "R83 #3: inline waiver inside styled.div<T>.attrs(...) template must be parsed");
+      assert.equal(r83Waivers[0].targetLine, 6);
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

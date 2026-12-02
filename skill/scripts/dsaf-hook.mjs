@@ -10665,9 +10665,67 @@ export function scanUiContent(raw, filePath, options = {}) {
       const styledTemplateRanges = [];
       const styledObjCallRanges = [];
       const pendingStyledCalls = [];
+      const pendingAttrsCalls = [];
       const isAlreadyScannedStyledSpan = (sOff, eOff) =>
         styledObjCallRanges.some(([os, oe]) => sOff >= os && eOff <= oe) ||
         styledTemplateRanges.some((r) => sOff >= r.start && eOff <= r.end);
+      const scanStyledAttrsArg = (argsStart, argsEnd) => {
+        const visit = (aStart, aEnd) => {
+          const [l, r] = trimAttrExprSpan(nonStyleClean, aStart, aEnd);
+          if (l >= r) return;
+          const arrowIdx = findTopLevelArrowInSpan(nonStyleClean, l, r);
+          if (arrowIdx !== -1) {
+            let bl = arrowIdx + 2;
+            let br = r;
+            let bodyWrapped = false;
+            while (true) {
+              while (bl < br && /\s/.test(nonStyleClean[bl])) bl++;
+              while (br > bl && /\s/.test(nonStyleClean[br - 1])) br--;
+              const nextR = stripTrailingTsCastEnd(nonStyleClean, bl, br);
+              if (nextR !== br) { br = nextR; continue; }
+              if (bl < br && nonStyleClean[bl] === "(" && findBal(nonStyleClean, bl, "(", ")") === br - 1) {
+                bl++;
+                br--;
+                bodyWrapped = true;
+                continue;
+              }
+              break;
+            }
+            if (bl < br && nonStyleClean[bl] === "{" && findBal(nonStyleClean, bl, "{", "}") === br - 1 && !bodyWrapped) {
+              for (const [rs, re] of extractJsBlockReturnSpans(nonStyleClean, bl + 1, br - 1)) visit(rs, re);
+            } else {
+              visit(arrowIdx + 2, r);
+            }
+            return;
+          }
+          if (nonStyleClean[l] === "{" && findBal(nonStyleClean, l, "{", "}") === r - 1) {
+            for (const ent of parseJsObjectEntries(l + 1, r - 1)) {
+              const keyLow = ent.key.toLowerCase();
+              if (keyLow === "style") {
+                scanJsStyleObjectSpan(ent.rhsStart, ent.rhsEnd);
+                for (const sp of collectTopLevelAttrCssStringSpans(nonStyleClean, ent.rhsStart, ent.rhsEnd)) {
+                  if (isAlreadyScannedStyledSpan(sp.fullStart, sp.fullEnd)) continue;
+                  const afterTok = nonStyleClean.slice(sp.fullEnd, Math.min(nonStyleClean.length, sp.fullEnd + 8));
+                  if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(nonStyleClean, sp.fullStart)) continue;
+                  if (sp.isTemplate) {
+                    scanCssTemplateSpanFloor(sp, { allowExternalFocus: false });
+                  } else {
+                    scanCssStringLiteralFloor(sp.start, sp.end, { allowExternalFocus: false, isJsString: true });
+                  }
+                }
+              } else if (keyLow === "sx" || keyLow === "css") {
+                scanCssInJsCallArgs(ent.rhsStart, ent.rhsEnd);
+              }
+            }
+            return;
+          }
+          const branches = splitTopLevelExprBranches(nonStyleClean, l, r);
+          if (branches) {
+            for (const [bs, be] of branches) visit(bs, be);
+          }
+        };
+        for (const [as, ae] of splitCommaTop(nonStyleClean, argsStart, argsEnd)) visit(as, ae);
+      };
       for (const m of nonStyleClean.matchAll(styledRe)) {
         if (isInNonCodeCssInJsCtx(m.index)) continue;
         const isBareHelper = !/^styled(?:\s|$)/.test(m[0]);
@@ -10695,9 +10753,14 @@ export function scanUiContent(raw, filePath, options = {}) {
             continue;
           }
         }
+        const localAttrsCalls = [];
         while (cur < nonStyleClean.length) {
+          const gInter = skipTsGen(nonStyleClean, cur);
+          if (!gInter.ok) { cur = -1; break; }
+          cur = gInter.cur;
           const chainM = /^\s*\.(?:attrs|withConfig)\b\s*/.exec(nonStyleClean.slice(cur, cur + 64));
           if (!chainM) break;
+          const isAttrsChain = /^\s*\.attrs\b/.test(chainM[0]);
           cur += chainM[0].length;
           const gC = skipTsGen(nonStyleClean, cur);
           if (!gC.ok) { cur = -1; break; }
@@ -10705,6 +10768,9 @@ export function scanUiContent(raw, filePath, options = {}) {
           if (nonStyleClean[cur] === "(") {
             const endP = findBal(nonStyleClean, cur, "(", ")");
             if (endP === -1) { cur = -1; break; }
+            if (isAttrsChain) {
+              localAttrsCalls.push({ callStart: cur, argsStart: cur + 1, argsEnd: endP, callEnd: endP + 1 });
+            }
             cur = endP + 1;
             while (cur < nonStyleClean.length && /\s/.test(nonStyleClean[cur])) cur++;
           }
@@ -10717,10 +10783,12 @@ export function scanUiContent(raw, filePath, options = {}) {
           const endObj = findBal(nonStyleClean, cur, "(", ")");
           if (endObj !== -1 && !(isBareHelper && isNonCallHelperDecl(nonStyleClean, m.index, cur, endObj, findBal))) {
             pendingStyledCalls.push({ callStart: m.index, argsStart: cur + 1, argsEnd: endObj, callEnd: endObj + 1, isKeyframesCall });
+            pendingAttrsCalls.push(...localAttrsCalls);
           }
           continue;
         }
         if (nonStyleClean[cur] !== "`") continue;
+        pendingAttrsCalls.push(...localAttrsCalls);
         const tStart = cur + 1;
         let ti = tStart;
         const exprSpans = [];
@@ -10747,6 +10815,11 @@ export function scanUiContent(raw, filePath, options = {}) {
         if (isAlreadyScannedStyledSpan(pc.callStart, pc.callEnd)) continue;
         scanCssInJsCallArgs(pc.argsStart, pc.argsEnd, pc.isKeyframesCall);
         styledObjCallRanges.push([pc.callStart, pc.callEnd]);
+      }
+      for (const ac of pendingAttrsCalls) {
+        if (isAlreadyScannedStyledSpan(ac.callStart, ac.callEnd)) continue;
+        scanStyledAttrsArg(ac.argsStart, ac.argsEnd);
+        styledObjCallRanges.push([ac.callStart, ac.callEnd]);
       }
 
       // Process innermost-safe CSS-in-JS template slices (masking child ${...} spans; inject dynamic value tokens only inside declaration values)
@@ -11149,7 +11222,11 @@ export function scanUiContent(raw, filePath, options = {}) {
             continue;
           }
         }
+        const localChainSpans = [];
         while (cur < baseSrc.length) {
+          const gInter = skipTsGen(baseSrc, cur);
+          if (!gInter.ok) { cur = -1; break; }
+          cur = gInter.cur;
           const chainM = /^\s*\.(?:attrs|withConfig)\b\s*/.exec(baseSrc.slice(cur, cur + 64));
           if (!chainM) break;
           cur += chainM[0].length;
@@ -11159,6 +11236,7 @@ export function scanUiContent(raw, filePath, options = {}) {
           if (baseSrc[cur] === "(") {
             const endP = findBal(baseSrc, cur, "(", ")");
             if (endP === -1) { cur = -1; break; }
+            localChainSpans.push([cur + 1, endP]);
             cur = endP + 1;
             while (cur < baseSrc.length && /\s/.test(baseSrc[cur])) cur++;
           }
@@ -11167,18 +11245,26 @@ export function scanUiContent(raw, filePath, options = {}) {
         const gRes = skipTsGen(baseSrc, cur);
         if (!gRes.ok) continue;
         cur = gRes.cur;
+        const pushSpansFromArgs = (argStart, argEnd) => {
+          for (const sp of collectTopLevelAttrCssStringSpans(baseSrc, argStart, argEnd)) {
+            if (sp.end <= sp.start || seenStarts.has(sp.start)) continue;
+            if (taggedTplRanges.some(([ts, te]) => sp.start >= ts && sp.end <= te)) continue;
+            const afterTok = baseSrc.slice(sp.fullEnd, Math.min(baseSrc.length, sp.fullEnd + 8));
+            if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(baseSrc, sp.fullStart)) continue;
+            seenStarts.add(sp.start);
+            outCallRanges.push({ start: sp.start, end: sp.end, isTemplate: Boolean(sp.isTemplate) });
+          }
+        };
+        if (baseSrc[cur] === "`") {
+          for (const [cs, ce] of localChainSpans) pushSpansFromArgs(cs, ce);
+          continue;
+        }
         if (baseSrc[cur] !== "(") continue;
         const endCall = findBal(baseSrc, cur, "(", ")");
         if (endCall === -1) continue;
         if (isBareHelper && isNonCallHelperDecl(baseSrc, m.index, cur, endCall, findBal)) continue;
-        for (const sp of collectTopLevelAttrCssStringSpans(baseSrc, cur + 1, endCall)) {
-          if (sp.end <= sp.start || seenStarts.has(sp.start)) continue;
-          if (taggedTplRanges.some(([ts, te]) => sp.start >= ts && sp.end <= te)) continue;
-          const afterTok = baseSrc.slice(sp.fullEnd, Math.min(baseSrc.length, sp.fullEnd + 8));
-          if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(baseSrc, sp.fullStart)) continue;
-          seenStarts.add(sp.start);
-          outCallRanges.push({ start: sp.start, end: sp.end, isTemplate: Boolean(sp.isTemplate) });
-        }
+        for (const [cs, ce] of localChainSpans) pushSpansFromArgs(cs, ce);
+        pushSpansFromArgs(cur + 1, endCall);
       }
       return outCallRanges;
     };
@@ -16519,6 +16605,61 @@ function runSelfTest() {
         assert.ok(res.active.some((f) => f.ruleId === "dsaf/hardcoded-color"), `R82 #1 SCSS (${tier}): expected hardcoded-color`);
         assert.ok(res.active.some((f) => f.ruleId === "dsaf/important-override"), `R82 #1 SCSS (${tier}): expected important-override`);
       }
+
+      // Round 83 #2 & #3: Floor must scan styled.attrs(...) style/css/sx AND skip TS generics before .attrs/.withConfig
+      const r83AttrsObj = [
+        'import styled from "styled-components";',
+        'export const X = styled.div.attrs({',
+        '  style: { color: "#ff00aa", transition: "all 0.2s", width: "100vw", outline: "none" }',
+        '})`padding: 4px;`;',
+        "",
+      ].join("\n");
+      const r83AttrsRes = scanUiContent(r83AttrsObj, "r83-attrs-obj.tsx", { tier: "all" });
+      assert.equal(r83AttrsRes.counts.floor, 3, `R83 #2 obj: expected 3 floor defects, got ${JSON.stringify(r83AttrsRes.active)}`);
+      assert.equal(r83AttrsRes.counts.reflex, 1);
+
+      const r83AttrsFn = [
+        'import styled from "styled-components";',
+        'export const Y = styled(Button).attrs((p) => ({',
+        '  style: { transition: "all 0.2s", width: "100vw", outline: "none" }',
+        '}))`padding: 4px;`;',
+        "",
+      ].join("\n");
+      assert.equal(scanUiContent(r83AttrsFn, "r83-attrs-fn.tsx", { tier: "all" }).counts.floor, 3, "R83 #2 fn: expected 3 floor defects");
+
+      const r83AttrsStr = [
+        'import styled from "styled-components";',
+        'export const Z = styled.div.attrs({',
+        '  style: "transition: all 0.2s; width: 100vw; outline: none; color: #ff00aa;"',
+        '})`padding: 4px;`;',
+        "",
+      ].join("\n");
+      const r83StrRes = scanUiContent(r83AttrsStr, "r83-attrs-str.tsx", { tier: "all" });
+      assert.equal(r83StrRes.counts.floor, 3, "R83 #2 string style: expected 3 floor defects");
+      assert.equal(r83StrRes.counts.reflex, 1);
+
+      const r83AttrsSafeProp = 'export const Img = styled.img.attrs({ width: "100vw", alt: "hero" })`display: block;`;\n';
+      assert.equal(scanUiContent(r83AttrsSafeProp, "r83-attrs-neg.tsx", { tier: "all" }).active.length, 0, "R83 #2 negative: non-style HTML prop width must not trigger");
+
+      const r83TsGenAttrs = [
+        'import styled from "styled-components";',
+        'export const B = styled.div<{ $big?: boolean }>.attrs({',
+        '  style: { color: "#ff00aa", width: "100vw", "--tok": "#123456" }',
+        '})`transition: all 0.2s; --priv: #654321; background: #112233 !important;`;',
+        'export const W = styled(Button)<{ $big?: boolean }>.withConfig({ shouldForwardProp: () => true })`',
+        '  transition: all 0.2s;',
+        '  color: #ff00aa !important;',
+        '`;',
+        "",
+      ].join("\n");
+      const r83GenRes = scanUiContent(r83TsGenAttrs, "r83-tsgen-chain.tsx", { tier: "all" });
+      assert.equal(r83GenRes.counts.floor, 3, `R83 #3: expected 3 floor defects, got ${JSON.stringify(r83GenRes.active)}`);
+      assert.equal(
+        r83GenRes.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length,
+        3,
+        `R83 #3: expected 3 hardcoded-color hits (not custom props), got ${JSON.stringify(r83GenRes.active)}`
+      );
+      assert.equal(r83GenRes.active.filter((f) => f.ruleId === "dsaf/important-override").length, 2);
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");
