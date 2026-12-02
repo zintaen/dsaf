@@ -3955,7 +3955,7 @@ function copyStringLiteralsPreservingLines(s, start, end, copySpan, opts = {}) {
         continue;
       }
       if (quote === "`" && ch === "$" && next === "{") {
-        if (!skipQuote) copySpan(segStart, i, quoteState);
+        if (!skipQuote) copySpan(segStart, i, quoteState, true);
         tplBraces.push(0);
         tplSkips.push(skipQuote);
         tplQuoteStates.push(quoteState);
@@ -3976,7 +3976,7 @@ function copyStringLiteralsPreservingLines(s, start, end, copySpan, opts = {}) {
           (topEntry.b === 0
             ? /^[ \t\r\n]*:(?!:)/.test(s.slice(i + 1, Math.min(end, i + 16)))
             : /^[ \t\r\n]*\][ \t\r\n]*:(?!:)/.test(s.slice(i + 1, Math.min(end, i + 24))));
-        if (!skipQuote && !isCompRhsCompare && !isObjKey) copySpan(segStart, i, quoteState);
+        if (!skipQuote && !isCompRhsCompare && !isObjKey) copySpan(segStart, i, quoteState, true);
         if (ch !== "\n") lastSig = ch;
         quote = null;
         quoteState = null;
@@ -4088,7 +4088,61 @@ function copyStringLiteralsPreservingLines(s, start, end, copySpan, opts = {}) {
     }
     i++;
   }
-  if (quote && !skipQuote) copySpan(segStart, end, quoteState);
+  if (quote && !skipQuote) copySpan(segStart, end, quoteState, true);
+}
+
+export function normalizeJsCssQuoteEscapesPreservingOffsets(src) {
+  const s = String(src || "");
+  if (!s.includes("\\")) return s;
+  const chars = s.split("");
+  let i = 0;
+  while (i < s.length) {
+    if (s[i] !== "\\") {
+      i++;
+      continue;
+    }
+    const runStart = i;
+    while (i < s.length && s[i] === "\\") i++;
+    const bs = i - runStart;
+    const nextCh = i < s.length ? s[i] : "";
+    if ((nextCh === '"' || nextCh === "'") && (bs % 4 === 1 || bs % 4 === 2)) {
+      if (chars[runStart] !== "\n") chars[runStart] = " ";
+    }
+  }
+  return chars.join("");
+}
+
+export function stripRawCssCommentsPreservingLines(cssStr) {
+  const s = String(cssStr || "");
+  if (!s.includes("/*")) return s;
+  const chars = s.split("");
+  let q = null;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < s.length) {
+        i++;
+        continue;
+      }
+      if (ch === q || ch === "\n") q = null;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      q = ch;
+      continue;
+    }
+    if (ch === "/" && s[i + 1] === "*") {
+      const ce = s.indexOf("*/", i + 2);
+      const stop = ce === -1 ? s.length : ce + 2;
+      maskRangePreservingLines(chars, i, stop);
+      i = stop - 1;
+    }
+  }
+  return chars.join("");
 }
 
 function maskCssQuotedStringsWithStatePreservingLines(src, fillChar = " ", initialQuote = null, opts = {}) {
@@ -4376,7 +4430,7 @@ export function findScriptCloseRaw(src, bodyStart, allowJsx = false) {
       }
       const tagObj = parseMarkupOpenTagCore(s, i, true, false, {
         fullSrc: s,
-        fullOffset: i,
+        fullOffset: 0,
         preCtx: s.slice(Math.max(bodyStart, i - 32), i),
       });
       if (tagObj) {
@@ -4980,6 +5034,7 @@ export function cleanStyleBlockTextPreservingLines(blkText, isJsxStyle = false, 
     (btStart, btEnd, chunks) => {
       let innerStripped = stripCssCommentsInTemplatePreservingLines(s.slice(btStart + 1, btEnd - 1));
       if (maskCssStrings) innerStripped = maskCssQuotedStringsInTemplatePreservingLines(innerStripped);
+      else innerStripped = normalizeJsCssQuoteEscapesPreservingOffsets(innerStripped);
       const baseOff = btStart + 1;
       for (const [cs, ce] of chunks) {
         for (let k = cs; k < ce; k++) {
@@ -4990,7 +5045,7 @@ export function cleanStyleBlockTextPreservingLines(blkText, isJsxStyle = false, 
     },
     (strStart, strEnd, inCssQuote) => {
       if (inCssQuote) return;
-      let innerStripped = stripCssCommentsInTemplatePreservingLines(s.slice(strStart, strEnd));
+      let innerStripped = stripRawCssCommentsPreservingLines(normalizeJsCssQuoteEscapesPreservingOffsets(s.slice(strStart, strEnd)));
       if (maskCssStrings) innerStripped = maskCssQuotedStringsPreservingLines(innerStripped);
       for (let k = strStart; k < strEnd; k++) {
         const ch = innerStripped[k - strStart];
@@ -5014,9 +5069,18 @@ export function transformStyleJsxCssSpansPreservingJs(blkText, transformCssFn) {
       for (let ci = 0; ci < chunks.length; ci++) {
         const [cs, ce] = chunks[ci];
         for (let k = cs; k < ce; k++) {
-          if (out[k] !== "\n" && transformed[k] !== undefined && transformed[k] !== s[k]) {
-            out[k] = transformed[k];
+          if (out[k] === "\n" || transformed[k] === undefined || transformed[k] === s[k]) continue;
+          if (
+            transformed[k] === cleaned[k] &&
+            s[k] === "\\" &&
+            cleaned[k] === " " &&
+            k + 1 < ce &&
+            (s[k + 1] === '"' || s[k + 1] === "'") &&
+            transformed[k + 1] === cleaned[k + 1]
+          ) {
+            continue;
           }
+          out[k] = transformed[k];
         }
         if (ci + 1 < chunks.length) {
           const nextCs = chunks[ci + 1][0];
@@ -5037,6 +5101,16 @@ export function transformStyleJsxCssSpansPreservingJs(blkText, transformCssFn) {
       const outerQ = strStart > 0 ? s[strStart - 1] : "";
       for (let k = strStart; k < strEnd; k++) {
         if (out[k] === "\n" || transformed[k] === undefined || transformed[k] === s[k]) continue;
+        if (
+          transformed[k] === cleaned[k] &&
+          s[k] === "\\" &&
+          cleaned[k] === " " &&
+          k + 1 < strEnd &&
+          (s[k + 1] === '"' || s[k + 1] === "'") &&
+          transformed[k + 1] === cleaned[k + 1]
+        ) {
+          continue;
+        }
         if (s[k] === "\\" && k + 1 < strEnd && (s[k + 1] === outerQ || s[k + 1] === "\\")) {
           if (transformed[k + 1] !== undefined && transformed[k + 1] !== s[k + 1]) {
             out[k] = transformed[k];
@@ -5133,9 +5207,11 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
   const copySpan = (start, end) => {
     for (let k = start; k < end && k < sForCtx.length; k++) chars[k] = sForCtx[k];
   };
-  const copyCssSpanMasked = (start, end, quoteState = null) => {
+  const copyCssSpanMasked = (start, end, quoteState = null, isJsString = false) => {
+    const rawSeg = sForCtx.slice(start, end);
+    const normSeg = isJsString ? normalizeJsCssQuoteEscapesPreservingOffsets(rawSeg) : rawSeg;
     const res = maskCssQuotedStringsWithStatePreservingLines(
-      sForCtx.slice(start, end),
+      normSeg,
       " ",
       quoteState ? quoteState.cssQuote : null,
       { stripCssComments: true, initialInComment: Boolean(quoteState && quoteState.inCssComment) }
@@ -5400,7 +5476,7 @@ function advanceTemplateEscapeOutsideQuote(s, idx, end) {
   if (bs === 0) return idx;
   const afterBs = idx + bs < end ? s[idx + bs] : "";
   if (afterBs === "'" || afterBs === '"') {
-    return idx + (bs % 4 === 0 ? bs : bs + 1);
+    return idx + (bs % 4 === 0 || bs % 4 === 1 ? bs : bs + 1);
   }
   return idx + (bs % 2 === 1 && idx + bs < end ? bs + 1 : bs);
 }
@@ -10377,6 +10453,50 @@ function runSelfTest() {
         });
         assert.doesNotMatch(impOut, /#ff0000|!important/, `R71 #4 (${label}): CSS block comment must stay masked`);
       }
+
+      // Round 72 (#4 findScriptCloseRaw fullOffset, #5 JS-escaped CSS quote strings, #6 template opening \"/\' escape):
+      const r72ScriptEarly = [
+        '<script lang="tsx">',
+        "const fn = <T>(x: T) => x;",
+        "// do not write </script> in raw html",
+        "// dsaf-ignore dsaf/hardcoded-color -- valid long brand color waiver",
+        'const ui = () => <div style={{ color: "#ff00aa" }} />;',
+        "</script>",
+      ].join("\n");
+      const r72Close1 = findScriptCloseRaw(r72ScriptEarly, r72ScriptEarly.indexOf(">") + 1, true);
+      assert.equal(r72Close1?.closeStart, r72ScriptEarly.lastIndexOf("</script>"), "R72 #4: generic <T>(x: T) in <script lang='tsx'> must not misclassify as JSX tag and close early");
+      assert.equal(parseInlineIgnores(r72ScriptEarly, { filePath: "A.svelte" }).length, 1, "R72 #4: dsaf-ignore after <T>(x: T) must stay intact");
+
+      const r72ScriptComment = [
+        '<script lang="tsx">',
+        "const fn = <T>(x: T) => x;",
+        'const marker = "<!--";',
+        "</script>",
+        "Don't break `",
+      ].join("\n");
+      const r72Close2 = findScriptCloseRaw(r72ScriptComment, r72ScriptComment.indexOf(">") + 1, true);
+      assert.equal(r72Close2?.closeStart, r72ScriptComment.indexOf("</script>"), "R72 #4: string '<!--' after <T>(x: T) must not make findScriptCloseRaw return null");
+
+      for (const [label, jsStyleSrc] of [
+        ["<style jsx> double-quoted", 'export const A = () => <style jsx>{".a::after { content: \\"transition: all; #ff00aa !important\\"; }"}</style>;\n'],
+        ["<style jsx> single-quoted", "export const A = () => <style jsx>{'.a::after { content: \\'transition: all; #ff00aa !important\\'; }'}</style>;\n"],
+        ["<style dangerouslySetInnerHTML>", 'export const A = () => <style dangerouslySetInnerHTML={{ __html: ".a::after { content: \\"transition: all; #ff00aa !important\\"; }" }} />;\n'],
+        ["style={{}} escaped CSS quotes", 'export const A = () => <div style={{ fontFamily: "\\"\\\\!important\\\\\\"#ff00aa\\"" }} />;\n'],
+      ]) {
+        const surf = extractImportantStyleSurfacePreservingLines(jsStyleSrc, false, { filePath: "A.tsx" });
+        assert.doesNotMatch(surf, /transition: all|#ff00aa|!important/, `R72 #5 (${label}): JS-escaped CSS string content must stay masked`);
+      }
+
+      const r72OpenCmtJsx = 'export const A = () => <style jsx>{".a::after { content: \\"/*\\"; } .b { transition: all; color: #ff00aa !important; }"}</style>;\n';
+      const r72OpenCmtBlk = extractRealStyleBlocks(r72OpenCmtJsx, null, { isMarkupSfc: false })[0];
+      const r72OpenCmtClean = cleanStyleBlockTextPreservingLines(r72OpenCmtBlk.text, true, true);
+      assert.match(r72OpenCmtClean, /\.b \{ transition: all; color: #ff00aa !important; \}/, "R72 #5: content: \\\"/*\\\" must not swallow trailing rules");
+
+      const r72TplSrc = 'const Box = styled.div`\n  .a::after { content: \\"transition: all; #ff00aa !important /*\\"; }\n  /* dsaf-ignore dsaf/hardcoded-color -- brand hex after escaped quote */\n  .b { color: #123456; }\n`;\n';
+      const r72TplImp = extractImportantStyleSurfacePreservingLines(r72TplSrc, false, { filePath: "Box.tsx" });
+      assert.doesNotMatch(r72TplImp, /transition: all|#ff00aa|!important/, "R72 #6: template \\\" opening CSS string must mask contents");
+      assert.match(r72TplImp, /#123456/, "R72 #6: content: \\\"/*\\\" in template literal must not swallow trailing .b rule");
+      assert.equal(parseInlineIgnores(r72TplSrc, { filePath: "Box.tsx" }).length, 1, "R72 #6: dsaf-ignore after content: \\\"/*\\\" in template literal must stay active");
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

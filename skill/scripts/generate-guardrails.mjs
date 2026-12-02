@@ -4261,6 +4261,142 @@ function maskCssQuotedStrings(cssSrc) {
   return chars.join("");
 }
 
+function extractAtApplyStatements(cssStr) {
+  const s = String(cssStr || "");
+  if (!/@apply\\b/i.test(s)) return [];
+  const out = [];
+  let i = 0;
+  let quote = null;
+  let interpDepth = 0;
+  let brDepth = 0;
+  let parenDepth = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === "\\\\" && i + 1 < s.length) { i += 2; continue; }
+      if (ch === quote || ch === "\\n") quote = null;
+      i++;
+      continue;
+    }
+    if (ch === "\\\\" && i + 1 < s.length) { i += 2; continue; }
+    if (ch === "/" && s[i + 1] === "*") {
+      const ce = s.indexOf("*/", i + 2);
+      i = ce === -1 ? s.length : ce + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; i++; continue; }
+    if ((ch === "#" || ch === "@") && s[i + 1] === "{") { interpDepth++; i += 2; continue; }
+    if (interpDepth > 0) {
+      if (ch === "{") interpDepth++;
+      else if (ch === "}") interpDepth--;
+      i++;
+      continue;
+    }
+    if ((ch === "u" || ch === "U") && (i === 0 || !/[A-Za-z0-9_$-]/.test(s[i - 1])) && /^url\\s*\\(/i.test(s.slice(i, i + 16))) {
+      const openP = s.indexOf("(", i + 3);
+      let uj = openP + 1;
+      let ud = 1;
+      let uq = null;
+      while (uj < s.length && ud > 0) {
+        const uc = s[uj];
+        if (uq) {
+          if (uc === "\\\\" && uj + 1 < s.length) { uj += 2; continue; }
+          if (uc === uq || uc === "\\n") uq = null;
+          uj++;
+          continue;
+        }
+        if (uc === "\\\\" && uj + 1 < s.length) { uj += 2; continue; }
+        if (uc === '"' || uc === "'") { uq = uc; uj++; continue; }
+        if (uc === "(") ud++;
+        else if (uc === ")") ud--;
+        uj++;
+      }
+      if (ud === 0) { i = uj; continue; }
+    }
+    if (ch === "[") { brDepth++; i++; continue; }
+    if (ch === "]") { brDepth = Math.max(0, brDepth - 1); i++; continue; }
+    if (ch === "(") { parenDepth++; i++; continue; }
+    if (ch === ")") { parenDepth = Math.max(0, parenDepth - 1); i++; continue; }
+    if (brDepth === 0 && parenDepth === 0 && ch === "@" && (i === 0 || !/[a-zA-Z0-9_$-]/.test(s[i - 1]))) {
+      const m = /^@apply(?=\\s)/i.exec(s.slice(i, i + 12));
+      if (m) {
+        let wsEnd = i + 6;
+        while (wsEnd < s.length && /\\s/.test(s[wsEnd])) wsEnd++;
+        const stmtStart = i;
+        const bodyStart = wsEnd;
+        let k = wsEnd;
+        let sq = null;
+        let sInterp = 0;
+        let sBr = 0;
+        let sPar = 0;
+        let bodyEnd = s.length;
+        let stmtEnd = s.length;
+        while (k < s.length) {
+          const kc = s[k];
+          if (sq) {
+            if (kc === "\\\\" && k + 1 < s.length) { k += 2; continue; }
+            if (kc === sq || kc === "\\n") sq = null;
+            k++;
+            continue;
+          }
+          if (kc === "\\\\" && k + 1 < s.length) { k += 2; continue; }
+          if (kc === "/" && s[k + 1] === "*") {
+            const ce = s.indexOf("*/", k + 2);
+            k = ce === -1 ? s.length : ce + 2;
+            continue;
+          }
+          if (kc === '"' || kc === "'") { sq = kc; k++; continue; }
+          if ((kc === "#" || kc === "@") && s[k + 1] === "{") { sInterp++; k += 2; continue; }
+          if (sInterp > 0) {
+            if (kc === "{") sInterp++;
+            else if (kc === "}") sInterp--;
+            k++;
+            continue;
+          }
+          if ((kc === "u" || kc === "U") && (k === 0 || !/[A-Za-z0-9_$-]/.test(s[k - 1])) && /^url\\s*\\(/i.test(s.slice(k, k + 16))) {
+            const openP = s.indexOf("(", k + 3);
+            let uj = openP + 1;
+            let ud = 1;
+            let uq = null;
+            while (uj < s.length && ud > 0) {
+              const uc = s[uj];
+              if (uq) {
+                if (uc === "\\\\" && uj + 1 < s.length) { uj += 2; continue; }
+                if (uc === uq || uc === "\\n") uq = null;
+                uj++;
+                continue;
+              }
+              if (uc === "\\\\" && uj + 1 < s.length) { uj += 2; continue; }
+              if (uc === '"' || uc === "'") { uq = uc; uj++; continue; }
+              if (uc === "(") ud++;
+              else if (uc === ")") ud--;
+              uj++;
+            }
+            if (ud === 0) { k = uj; continue; }
+          }
+          if (kc === "[") { sBr++; k++; continue; }
+          if (kc === "]") { sBr = Math.max(0, sBr - 1); k++; continue; }
+          if (kc === "(") { sPar++; k++; continue; }
+          if (kc === ")") { sPar = Math.max(0, sPar - 1); k++; continue; }
+          if (sBr === 0 && sPar === 0 && (kc === ";" || kc === "{" || kc === "}")) {
+            bodyEnd = k;
+            stmtEnd = kc === ";" ? k + 1 : k;
+            break;
+          }
+          k++;
+        }
+        if (bodyEnd > bodyStart) {
+          out.push({ start: stmtStart, end: stmtEnd, bodyStart, bodyEnd, body: s.slice(bodyStart, bodyEnd) });
+        }
+        i = stmtEnd;
+        continue;
+      }
+    }
+    i++;
+  }
+  return out;
+}
+
 function projectExprChunksPreservingLines(rawSpan, exprSlice, transformChunk, fallbackToken = " ", onCssChunk = null, transformRawTpl = null) {
   const countNl = (str) => {
     let n = 0;
@@ -6876,8 +7012,8 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     ? styleChunksOrSurface
     : [{ text: String(styleChunksOrSurface || ""), baseLine: 1 }];
   for (const sc of styleChunkList) {
-    for (const m of maskCssQuotedStrings(sc.text).matchAll(/@apply\\b[^;{}]+/g)) {
-      pushTwChunk(m[0], (sc.baseLine || 1) + lineAtOff(sc.text, m.index) - 1);
+    for (const st of extractAtApplyStatements(sc.text)) {
+      pushTwChunk(maskCssQuotedStrings(sc.text.slice(st.start, st.bodyEnd)), (sc.baseLine || 1) + lineAtOff(sc.text, st.start) - 1);
     }
   }
 
@@ -7554,13 +7690,21 @@ if (isStyle) {
     const surface = stripTokenBlocks(raw, lowerRel.endsWith(".scss"));
     const nonVars = stripCssCustomPropDefs(surface, false);
     const nonVarsNoQ = maskCssQuotedStrings(nonVars);
-    const applyChunks = [];
-    for (const m of nonVarsNoQ.matchAll(/@apply\\b[^;{}]+/g)) {
-      applyChunks.push({ text: m[0], baseLine: lineAtOff(nonVarsNoQ, m.index) });
+    const cssApplies = extractAtApplyStatements(nonVarsNoQ);
+    const applyChunks = cssApplies.map((st) => ({
+      text: nonVarsNoQ.slice(st.start, st.bodyEnd),
+      baseLine: lineAtOff(nonVarsNoQ, st.start),
+    }));
+    let nonTwCss = nonVarsNoQ;
+    if (${checkTailwind} && cssApplies.length > 0) {
+      const twChars = nonVarsNoQ.split("");
+      for (const st of cssApplies) {
+        const seg = nonVarsNoQ.slice(st.start, st.bodyEnd);
+        const cleanSeg = seg.replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) ? t.replace(/[^\\n]/g, " ") : t));
+        for (let k = 0; k < cleanSeg.length && st.start + k < twChars.length; k++) twChars[st.start + k] = cleanSeg[k];
+      }
+      nonTwCss = twChars.join("");
     }
-    const nonTwCss = ${checkTailwind}
-      ? nonVarsNoQ.replace(/@apply\\b[^;{}]+/g, (seg) => seg.replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) ? t.replace(/[^\\n]/g, " ") : t)))
-      : nonVarsNoQ;
     sHits = countStyleColorsUnwaived([{ text: maskCssNonColorHashes(nonTwCss), baseLine: 1 }], waivedByRule);
     iHits = countChunksUnwaived([{ text: maskCssUrls(nonVarsNoQ, false), baseLine: 1 }], /!\\s*important\\b/gi, "dsaf/important-override", waivedByRule);
     var twHits = ${checkTailwind} ? countChunksUnwaived(applyChunks, TW_ARB_RE, "dsaf/tailwind-arbitrary", waivedByRule) : 0;
@@ -7605,10 +7749,17 @@ if (isStyle) {
       }
     }
     const nonTwStyleChunks = ${checkTailwind}
-      ? styleChunks.map((ch) => ({
-          text: ch.text.replace(/@apply\\b[^;{}]+/g, (seg) => seg.replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) ? t.replace(/[^\\n]/g, " ") : t))),
-          baseLine: ch.baseLine,
-        }))
+      ? styleChunks.map((ch) => {
+          const aps = extractAtApplyStatements(ch.text);
+          if (aps.length === 0) return ch;
+          const chChars = ch.text.split("");
+          for (const st of aps) {
+            const seg = ch.text.slice(st.start, st.bodyEnd);
+            const cleanSeg = seg.replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) ? t.replace(/[^\\n]/g, " ") : t));
+            for (let k = 0; k < cleanSeg.length && st.start + k < chChars.length; k++) chChars[st.start + k] = cleanSeg[k];
+          }
+          return { text: chChars.join(""), baseLine: ch.baseLine };
+        })
       : styleChunks;
     sHits = countStyleColorsUnwaived(nonTwStyleChunks, waivedByRule);
     iHits = countChunksUnwaived(
@@ -11595,6 +11746,25 @@ export const Logo = () => (
         '<div>\n  {/* dsaf-ignore dsaf/tailwind-arbitrary -- valid waiver for legacy card brand accent */}\n\n  <span class="bg-[#ff00aa]" />\n</div>\n'
       );
       assert.equal(runGate(checker, r69SingleSvelte).status, 0, "R69 #4: single-line {/* dsaf-ignore ... */} + blank line must waive Svelte class");
+
+      // Round 72 (#1 CSS @apply with [&_svg{stroke:red}] and unquoted url(data:...;...)):
+      const r72Dir = join(scratch, "r72-apply");
+      mkdirSync(r72Dir, { recursive: true });
+      const r72BraceCss = join(r72Dir, "brace.css");
+      writeFileSync(r72BraceCss, ".btn { @apply [&_svg{stroke:red}]:text-sm p-[13px] bg-[#ff00aa]; }\n");
+      assert.match(runGate(checker, r72BraceCss).stdout, /styleColors=0.*twArbitrary=2/, "R72 #1: @apply with [&_svg{stroke:red}] must classify p-[13px] and bg-[#ff00aa] under twArbitrary");
+
+      const r72UrlCss = join(r72Dir, "url.css");
+      writeFileSync(r72UrlCss, ".btn { @apply bg-[url(data:image/svg+xml;utf8,<svg/>)] p-[13px]; }\n");
+      assert.match(runGate(checker, r72UrlCss).stdout, /styleColors=0.*twArbitrary=1/, "R72 #1: @apply with unquoted url(data:...;...) must not truncate at semicolon");
+
+      const r72WaivedCss = join(r72Dir, "waived.css");
+      writeFileSync(r72WaivedCss, "/* dsaf-ignore dsaf/tailwind-arbitrary -- custom gradient badge color */\n.btn { @apply [&_svg{stroke:red}]:bg-[#ff00aa]; }\n");
+      assert.equal(runGate(checker, r72WaivedCss).status, 0, "R72 #1: waived @apply [&_svg{stroke:red}]:bg-[#ff00aa] must pass without leaking to styleColors");
+
+      const r72WaivedSfc = join(r72Dir, "waived.vue");
+      writeFileSync(r72WaivedSfc, "<template><div /></template>\n<style>\n/* dsaf-ignore dsaf/tailwind-arbitrary -- custom gradient badge color */\n.btn { @apply [&_svg{stroke:red}]:bg-[#ff00aa]; }\n</style>\n");
+      assert.equal(runGate(checker, r72WaivedSfc).status, 0, "R72 #1: SFC waived @apply [&_svg{stroke:red}]:bg-[#ff00aa] must pass");
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

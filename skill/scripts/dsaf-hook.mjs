@@ -44,6 +44,7 @@ import {
   maskCssUrlsPreservingLines,
   maskProseAndDocStringsPreservingLines,
   maskRangePreservingLines,
+  normalizeJsCssQuoteEscapesPreservingOffsets,
   unwrapStaticJsPropKey,
   offsetToLine,
   scanMarkupContexts,
@@ -51,6 +52,7 @@ import {
   splitTopLevelCommas,
   stripCommentsPreservingLines,
   stripCssCommentsInTemplatePreservingLines,
+  stripRawCssCommentsPreservingLines,
   stripTokenBlocksPreservingLines,
   stripTrailingTsCastEnd as ciStripTrailingTsCastEnd,
   transformStyleJsxCssSpansPreservingJs,
@@ -146,6 +148,7 @@ export function extractCssRuleBlocks(cleanedCss) {
   let quote = null;
   let interpDepth = 0;
   let parenDepth = 0;
+  let bracketDepth = 0;
   const stack = [];
   const layerTree = { orderIndex: 0, children: new Map() };
   let anonLayerSeq = 0;
@@ -224,17 +227,22 @@ export function extractCssRuleBlocks(cleanedCss) {
       parenDepth++;
     } else if (ch === ")" && interpDepth === 0) {
       parenDepth = Math.max(0, parenDepth - 1);
+    } else if (ch === "[" && interpDepth === 0) {
+      bracketDepth++;
+    } else if (ch === "]" && interpDepth === 0) {
+      bracketDepth = Math.max(0, bracketDepth - 1);
     } else if (ch === "{") {
       if (interpDepth > 0 || (idx > 0 && (cleanedCss[idx - 1] === "#" || cleanedCss[idx - 1] === "@"))) {
         interpDepth++;
         idx++;
         continue;
       }
-      if (parenDepth > 0) {
+      if (parenDepth > 0 || bracketDepth > 0) {
         idx++;
         continue;
       }
       parenDepth = 0;
+      bracketDepth = 0;
       const header = cleanedCss.slice(headerStart, idx);
       const selector = header.trim();
       const parent = stack.length > 0 ? stack[stack.length - 1] : null;
@@ -279,7 +287,7 @@ export function extractCssRuleBlocks(cleanedCss) {
         idx++;
         continue;
       }
-      if (parenDepth > 0) {
+      if (parenDepth > 0 || bracketDepth > 0) {
         idx++;
         continue;
       }
@@ -317,8 +325,9 @@ export function extractCssRuleBlocks(cleanedCss) {
       }
       headerStart = idx + 1;
       parenDepth = 0;
+      bracketDepth = 0;
     } else if (ch === ";") {
-      if (interpDepth === 0 && parenDepth === 0) {
+      if (interpDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
         const stmt = cleanedCss.slice(headerStart, idx).trim();
         if (/^@layer\s+[\s\S]+$/i.test(stmt)) {
           const pref = currentLayerPath();
@@ -1126,11 +1135,235 @@ function classifyBorderDecl(propLower, rawVal) {
   return { state: inv ? "invisible" : "visible", isImportant, suppressedProps };
 }
 
+export function extractAtApplyStatements(cssStr) {
+  const s = String(cssStr || "");
+  if (!/@apply\b/i.test(s)) return [];
+  const out = [];
+  let i = 0;
+  let quote = null;
+  let interpDepth = 0;
+  let brDepth = 0;
+  let parenDepth = 0;
+  while (i < s.length) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === "\\" && i + 1 < s.length) {
+        i += 2;
+        continue;
+      }
+      if (ch === quote || ch === "\n") quote = null;
+      i++;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      i += 2;
+      continue;
+    }
+    if (ch === "/" && s[i + 1] === "*") {
+      const ce = s.indexOf("*/", i + 2);
+      i = ce === -1 ? s.length : ce + 2;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i++;
+      continue;
+    }
+    if ((ch === "#" || ch === "@") && s[i + 1] === "{") {
+      interpDepth++;
+      i += 2;
+      continue;
+    }
+    if (interpDepth > 0) {
+      if (ch === "{") interpDepth++;
+      else if (ch === "}") interpDepth--;
+      i++;
+      continue;
+    }
+    if ((ch === "u" || ch === "U") && (i === 0 || !/[A-Za-z0-9_$-]/.test(s[i - 1])) && /^url\s*\(/i.test(s.slice(i, i + 16))) {
+      const openP = s.indexOf("(", i + 3);
+      let uj = openP + 1;
+      let ud = 1;
+      let uq = null;
+      while (uj < s.length && ud > 0) {
+        const uc = s[uj];
+        if (uq) {
+          if (uc === "\\" && uj + 1 < s.length) {
+            uj += 2;
+            continue;
+          }
+          if (uc === uq || uc === "\n") uq = null;
+          uj++;
+          continue;
+        }
+        if (uc === "\\" && uj + 1 < s.length) {
+          uj += 2;
+          continue;
+        }
+        if (uc === '"' || uc === "'") {
+          uq = uc;
+          uj++;
+          continue;
+        }
+        if (uc === "(") ud++;
+        else if (uc === ")") ud--;
+        uj++;
+      }
+      if (ud === 0) {
+        i = uj;
+        continue;
+      }
+    }
+    if (ch === "[") {
+      brDepth++;
+      i++;
+      continue;
+    }
+    if (ch === "]") {
+      brDepth = Math.max(0, brDepth - 1);
+      i++;
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth++;
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      parenDepth = Math.max(0, parenDepth - 1);
+      i++;
+      continue;
+    }
+    if (brDepth === 0 && parenDepth === 0 && ch === "@" && (i === 0 || !/[a-zA-Z0-9_$-]/.test(s[i - 1]))) {
+      const m = /^@apply(?=\s)/i.exec(s.slice(i, i + 12));
+      if (m) {
+        let wsEnd = i + 6;
+        while (wsEnd < s.length && /\s/.test(s[wsEnd])) wsEnd++;
+        const stmtStart = i;
+        const bodyStart = wsEnd;
+        let k = wsEnd;
+        let sq = null;
+        let sInterp = 0;
+        let sBr = 0;
+        let sPar = 0;
+        let bodyEnd = s.length;
+        let stmtEnd = s.length;
+        while (k < s.length) {
+          const kc = s[k];
+          if (sq) {
+            if (kc === "\\" && k + 1 < s.length) {
+              k += 2;
+              continue;
+            }
+            if (kc === sq || kc === "\n") sq = null;
+            k++;
+            continue;
+          }
+          if (kc === "\\" && k + 1 < s.length) {
+            k += 2;
+            continue;
+          }
+          if (kc === "/" && s[k + 1] === "*") {
+            const ce = s.indexOf("*/", k + 2);
+            k = ce === -1 ? s.length : ce + 2;
+            continue;
+          }
+          if (kc === '"' || kc === "'") {
+            sq = kc;
+            k++;
+            continue;
+          }
+          if ((kc === "#" || kc === "@") && s[k + 1] === "{") {
+            sInterp++;
+            k += 2;
+            continue;
+          }
+          if (sInterp > 0) {
+            if (kc === "{") sInterp++;
+            else if (kc === "}") sInterp--;
+            k++;
+            continue;
+          }
+          if ((kc === "u" || kc === "U") && (k === 0 || !/[A-Za-z0-9_$-]/.test(s[k - 1])) && /^url\s*\(/i.test(s.slice(k, k + 16))) {
+            const openP = s.indexOf("(", k + 3);
+            let uj = openP + 1;
+            let ud = 1;
+            let uq = null;
+            while (uj < s.length && ud > 0) {
+              const uc = s[uj];
+              if (uq) {
+                if (uc === "\\" && uj + 1 < s.length) {
+                  uj += 2;
+                  continue;
+                }
+                if (uc === uq || uc === "\n") uq = null;
+                uj++;
+                continue;
+              }
+              if (uc === "\\" && uj + 1 < s.length) {
+                uj += 2;
+                continue;
+              }
+              if (uc === '"' || uc === "'") {
+                uq = uc;
+                uj++;
+                continue;
+              }
+              if (uc === "(") ud++;
+              else if (uc === ")") ud--;
+              uj++;
+            }
+            if (ud === 0) {
+              k = uj;
+              continue;
+            }
+          }
+          if (kc === "[") {
+            sBr++;
+            k++;
+            continue;
+          }
+          if (kc === "]") {
+            sBr = Math.max(0, sBr - 1);
+            k++;
+            continue;
+          }
+          if (kc === "(") {
+            sPar++;
+            k++;
+            continue;
+          }
+          if (kc === ")") {
+            sPar = Math.max(0, sPar - 1);
+            k++;
+            continue;
+          }
+          if (sBr === 0 && sPar === 0 && (kc === ";" || kc === "{" || kc === "}")) {
+            bodyEnd = k;
+            stmtEnd = kc === ";" ? k + 1 : k;
+            break;
+          }
+          k++;
+        }
+        if (bodyEnd > bodyStart) {
+          out.push({ start: stmtStart, end: stmtEnd, bodyStart, bodyEnd, body: s.slice(bodyStart, bodyEnd) });
+        }
+        i = stmtEnd;
+        continue;
+      }
+    }
+    i++;
+  }
+  return out;
+}
+
 export function maskAtApplyDeclsPreservingLines(cssBody) {
-  return String(cssBody || "").replace(
-    /(?<![a-zA-Z0-9_$-])@apply\s+(?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+;?/gi,
-    (m) => m.replace(/[^\n]/g, " ")
-  );
+  const s = String(cssBody || "");
+  const stmts = extractAtApplyStatements(s);
+  if (stmts.length === 0) return s;
+  const chars = s.split("");
+  for (const st of stmts) maskRangePreservingLines(chars, st.start, st.end);
+  return chars.join("");
 }
 
 export function findOutlineRemovals(body) {
@@ -1654,6 +1887,180 @@ const TW_OUTLINE_VIS_BODY =
   `(?:outline(?![a-zA-Z0-9_-])|outline-(?!none\\b|0\\b|hidden\\b|transparent\\b|offset-|opacity-|\\[${TW_ZERO_LEN_OR_NONE}\\])${TW_VAL_CHAR}|\\[outline(?:-(?:style|width|color))?:(?!${TW_ZERO_LEN_OR_NONE}\\])[^\\]\\s\`;]+\\])`;
 const TW_ARB_COLOR_PREFIX_RE =
   "(?:bg|text|border(?:-(?:t|r|b|l|x|y|s|e))?|divide|fill|stroke|(?:inset-)?ring(?:-offset)?|from|to|via|accent|outline|decoration|shadow|caret|placeholder)";
+
+function findTwBalancedEnd(s, openIdx, openCh, closeCh) {
+  let depth = 1;
+  let q = null;
+  for (let i = openIdx + 1; i < s.length; i++) {
+    const ch = s[i];
+    if (q) {
+      if (ch === "\\" && i + 1 < s.length) {
+        i++;
+        continue;
+      }
+      if (ch === q) q = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      q = ch;
+    } else if (ch === openCh) {
+      depth++;
+    } else if (ch === closeCh) {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+export function scanTwTokensWithOffsets(str) {
+  const s = String(str || "");
+  const tokens = [];
+  let i = 0;
+  while (i < s.length) {
+    while (i < s.length && (/\s/.test(s[i]) || s[i] === '"' || s[i] === "'" || s[i] === "`" || s[i] === ";")) {
+      i++;
+    }
+    if (i >= s.length) break;
+    const tokStart = i;
+    let br = 0;
+    let par = 0;
+    let q = null;
+    while (i < s.length) {
+      const ch = s[i];
+      if (q) {
+        if (ch === "\\" && i + 1 < s.length) {
+          i += 2;
+          continue;
+        }
+        if (ch === q || ch === "\n") q = null;
+        i++;
+        continue;
+      }
+      if (ch === '"' || ch === "'" || ch === "`") {
+        if (br === 0 && par === 0) break;
+        q = ch;
+        i++;
+        continue;
+      }
+      if (br === 0 && par === 0 && (/\s/.test(ch) || ch === ";")) break;
+      if (ch === "[") br++;
+      else if (ch === "]") br = Math.max(0, br - 1);
+      else if (ch === "(") par++;
+      else if (ch === ")") par = Math.max(0, par - 1);
+      i++;
+    }
+    if (i > tokStart) {
+      tokens.push({ tok: s.slice(tokStart, i), index: tokStart, end: i });
+    }
+  }
+  return tokens;
+}
+
+function isValidTwVariantSegment(seg) {
+  if (!seg || /[\s`]/.test(seg)) return false;
+  if (seg === "*" || seg === "**") return true;
+  let p = seg.startsWith("@") ? 1 : 0;
+  if (seg[p] === "[") {
+    const endBr = findTwBalancedEnd(seg, p, "[", "]");
+    if (endBr <= p + 1) return false;
+    p = endBr + 1;
+    if (p === seg.length) return true;
+    return /^\/[a-zA-Z0-9_-]+$/.test(seg.slice(p));
+  }
+  const nameM = /^[a-zA-Z0-9_-]+/.exec(seg.slice(p));
+  if (!nameM) return false;
+  p += nameM[0].length;
+  if (p < seg.length && (seg[p] === "[" || seg[p] === "(")) {
+    if (seg[p - 1] !== "-") return false;
+    const closeCh = seg[p] === "[" ? "]" : ")";
+    const endDel = findTwBalancedEnd(seg, p, seg[p], closeCh);
+    if (endDel <= p + 1) return false;
+    p = endDel + 1;
+  }
+  if (p === seg.length) return true;
+  return /^\/[a-zA-Z0-9_-]+$/.test(seg.slice(p));
+}
+
+export function splitTwTokenParts(rawTok) {
+  const tok = String(rawTok || "");
+  if (!tok || /[\s`]/.test(tok)) {
+    return { valid: false, tok, prefix: "", variantCount: 0, core: "", coreStart: 0, coreEnd: 0, leadBang: false, coreBang: false, trailBang: "" };
+  }
+  let i = 0;
+  let leadBang = false;
+  if (i < tok.length && tok[i] === "!") {
+    leadBang = true;
+    i++;
+  }
+  const bodyStart = i;
+  const sepCols = [];
+  let br = 0;
+  let par = 0;
+  let q = null;
+  for (let k = bodyStart; k < tok.length; k++) {
+    const ch = tok[k];
+    if (q) {
+      if (ch === "\\" && k + 1 < tok.length) {
+        k++;
+        continue;
+      }
+      if (ch === q) q = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") q = ch;
+    else if (ch === "[") br++;
+    else if (ch === "]") br = Math.max(0, br - 1);
+    else if (ch === "(") par++;
+    else if (ch === ")") par = Math.max(0, par - 1);
+    else if (ch === ":" && br === 0 && par === 0) sepCols.push(k);
+  }
+  if (br !== 0 || par !== 0 || q !== null) {
+    return { valid: false, tok, prefix: "", variantCount: 0, core: "", coreStart: 0, coreEnd: 0, leadBang, coreBang: false, trailBang: "" };
+  }
+  let prevStart = bodyStart;
+  for (const colIdx of sepCols) {
+    const seg = tok.slice(prevStart, colIdx);
+    if (!isValidTwVariantSegment(seg)) {
+      return { valid: false, tok, prefix: "", variantCount: 0, core: "", coreStart: 0, coreEnd: 0, leadBang, coreBang: false, trailBang: "" };
+    }
+    prevStart = colIdx + 1;
+  }
+  let coreStart = prevStart;
+  let coreBang = false;
+  if (sepCols.length > 0 && coreStart < tok.length && tok[coreStart] === "!") {
+    coreBang = true;
+    coreStart++;
+  }
+  let coreEnd = tok.length;
+  if (coreEnd > coreStart && tok[coreEnd - 1] === "!") coreEnd--;
+  const core = tok.slice(coreStart, coreEnd);
+  if (!core || core.startsWith("!") || core.endsWith("!")) {
+    return { valid: false, tok, prefix: "", variantCount: 0, core: "", coreStart: 0, coreEnd: 0, leadBang, coreBang, trailBang: "" };
+  }
+  return {
+    valid: true,
+    tok,
+    prefix: tok.slice(0, coreStart),
+    variantCount: sepCols.length,
+    core,
+    coreStart,
+    coreEnd,
+    leadBang,
+    coreBang,
+    trailBang: tok.slice(coreEnd),
+  };
+}
+
+const TW_OUTLINE_REM_CORE_RE = new RegExp(`^${TW_OUTLINE_REM_BODY}$`, "i");
+const TW_FOCUS_REP_CORE_RE = new RegExp(`^(?:${TW_RING_VIS_BODY}|${TW_OUTLINE_VIS_BODY}|${TW_BORDER_VIS_BODY}|${TW_SHADOW_VIS_BODY})$`, "i");
+const TW_OUTLINE_VIS_CORE_RE = new RegExp(`^${TW_OUTLINE_VIS_BODY}$`, "i");
+const TW_RING_BORDER_CORE_RE = new RegExp(
+  `^(?:(?:inset-ring|ring|border|outline|shadow)(?:-[^\\s"'\`;]+)?|\\[(?:inset-ring|ring|border${TW_ARB_BORDER_SIDE}|outline|box-shadow)(?:-(?:style|width|color))?:[^\\]\\s\`;]+\\])$`,
+  "i"
+);
+const TW_TRANS_ALL_CORE_RE = new RegExp(`^${TW_TRANS_ALL_CORE}$`, "i");
+const TW_VW_CORE_RE = new RegExp(`^${TW_VW_CORE}$`, "i");
 
 function parseSimpleCompoundAtoms(rawSel) {
   const s = String(rawSel || "")
@@ -2245,20 +2652,19 @@ function classifyTwRingOrBorder(tok) {
 export function findAtApplyOutlineRemovals(body) {
   const blkBody = String(body || "");
   if (!blkBody || !/@apply\b/i.test(blkBody)) return [];
-  const maskedBlkBody = maskCssQuotedStringsPreservingLines(blkBody);
-  const blkApplies = [...maskedBlkBody.matchAll(/(?<![a-zA-Z0-9_$-])@apply\s+((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/gi)].map((m) => {
-    const off = m.index + m[0].indexOf(m[1]);
-    return { rawStmt: blkBody.slice(off, off + m[1].length), baseOffset: off };
-  });
+  const blkApplies = extractAtApplyStatements(blkBody).map((st) => ({
+    rawStmt: st.body,
+    baseOffset: st.bodyStart,
+  }));
   if (blkApplies.length === 0) return [];
-  const twAppRemRe = new RegExp(`(?:^|[\\s"'\`])(!?(?:${TW_VARIANT_SEG})*!?${TW_OUTLINE_REM_BODY}!?)(?=$|[\\s"'\`;])`, "gi");
   const out = [];
   for (const { rawStmt, baseOffset } of blkApplies) {
-    const safeStmt = maskTailwindQuotedContentPreservingLines(rawStmt, "_", false);
+    const safeStmt = maskCssQuotedStringsPreservingLines(maskTailwindQuotedContentPreservingLines(rawStmt, "_", false), "_");
     const stmtImp = /\s*!\s*important\s*$/i.test(safeStmt);
     const appNoImp = stmtImp ? safeStmt.replace(/\s*!\s*important\s*$/i, "") : safeStmt;
-    for (const m of appNoImp.matchAll(twAppRemRe)) {
-      const tok = m[1];
+    for (const { tok, index } of scanTwTokensWithOffsets(appNoImp)) {
+      const parts = splitTwTokenParts(tok);
+      if (!parts.valid || !TW_OUTLINE_REM_CORE_RE.test(parts.core)) continue;
       if (!isTwOutlineRemoval(tok)) continue;
       const info = splitTailwindVariants(tok);
       if (info.condPrefixes.size > 0 || (info.targetPrefixes && info.targetPrefixes.size > 0)) continue;
@@ -2268,10 +2674,9 @@ export function findAtApplyOutlineRemovals(body) {
       if (rb ? rb.killsStyle : true) suppressedProps.push("style");
       if (rb ? rb.killsWidth : true) suppressedProps.push("width");
       if (rb ? rb.killsColor : true) suppressedProps.push("color");
-      const tokOff = m.index + m[0].indexOf(tok);
       out.push({
         token: tok,
-        index: baseOffset + tokOff,
+        index: baseOffset + index,
         focusKind: info.focusKind,
         suppressedProps,
         isImportant: stmtImp || /(?:^|:)!|!$/.test(tok),
@@ -2284,20 +2689,11 @@ export function findAtApplyOutlineRemovals(body) {
 export function analyzeTailwindOutline(classes, extraReplacementClasses = "", prevSameRuleClasses = "", options = {}) {
   const s = String(classes || "");
   const forceMainImportant = Boolean(options?.forceMainImportant);
-  const twOutlineRemovalAllRe = new RegExp(`(?:^|\\s)(!?(?:${TW_VARIANT_SEG})*!?${TW_OUTLINE_REM_BODY}!?)(?=$|[\\s;])`, "gi");
-  const twFocusReplacementRe = new RegExp(
-    `(?:^|\\s)(!?(?:${TW_VARIANT_SEG})+!?(?:${TW_RING_VIS_BODY}|${TW_OUTLINE_VIS_BODY}|${TW_BORDER_VIS_BODY}|${TW_SHADOW_VIS_BODY})!?)(?=$|[\\s;])`,
-    "gi"
-  );
-  const twRingBorderAllRe = new RegExp(
-    `(?:^|\\s)(!?(?:${TW_VARIANT_SEG})*!?(?:(?:inset-ring|ring|border|outline|shadow)(?:-[^\\s"'\`;]+)?|\\[(?:inset-ring|ring|border${TW_ARB_BORDER_SIDE}|outline|box-shadow)(?:-(?:style|width|color))?:[^\\]\\s\`;]+\\])!?)(?=$|[\\s;])`,
-    "gi"
-  );
   const removals = [];
-  for (const m of s.matchAll(twOutlineRemovalAllRe)) {
-    const tokStr = m[1];
+  for (const { tok: tokStr, index: tokIdx } of scanTwTokensWithOffsets(s)) {
+    const parts = splitTwTokenParts(tokStr);
+    if (!parts.valid || !TW_OUTLINE_REM_CORE_RE.test(parts.core)) continue;
     if (!isTwOutlineRemoval(tokStr)) continue;
-    const tokIdx = m.index + m[0].lastIndexOf(tokStr);
     removals.push({
       tokStr,
       tokIdx,
@@ -2317,34 +2713,37 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
     const chunkStr = String(chunk || "");
     if (!chunkStr) return;
     const impMain = fromSource === "main" && forceMainImportant;
-    for (const m of chunkStr.matchAll(twFocusReplacementRe)) {
-      const tok = m[1];
-      if (isInvisibleTwFocusUtility(tok)) continue;
+    for (const { tok, index: tokIdx } of scanTwTokensWithOffsets(chunkStr)) {
+      const parts = splitTwTokenParts(tok);
+      if (!parts.valid) continue;
       const info = splitTailwindVariants(tok);
-      if (info.focusKind !== "focus" && info.focusKind !== "focus-visible" && info.focusKind !== "focus-within" && info.focusKind !== "has-focus") continue;
-      const tokIdx = m.index + m[0].lastIndexOf(tok);
-      replacements.push({
-        tokIdx,
-        fromSource,
-        isImportant: impMain || /(?:^|:)!|!$/.test(tok),
-        isOutlineProp: /(?:^|:)!?(?:outline(?:-|$|!)|\[outline(?:-(?:style|width|color))?:)/i.test(tok),
-        rbInfo: classifyTwRingOrBorder(tok),
-        ...info,
-      });
-    }
-    for (const m of chunkStr.matchAll(twRingBorderAllRe)) {
-      const tok = m[1];
-      const rbInfo = classifyTwRingOrBorder(tok);
-      if (!rbInfo) continue;
-      const info = splitTailwindVariants(tok);
-      const tokIdx = m.index + m[0].lastIndexOf(tok);
-      rbEvents.push({
-        tokIdx,
-        fromSource,
-        isImportant: impMain || /(?:^|:)!|!$/.test(tok),
-        ...rbInfo,
-        ...info,
-      });
+      if (
+        parts.variantCount >= 1 &&
+        TW_FOCUS_REP_CORE_RE.test(parts.core) &&
+        !isInvisibleTwFocusUtility(tok) &&
+        (info.focusKind === "focus" || info.focusKind === "focus-visible" || info.focusKind === "focus-within" || info.focusKind === "has-focus")
+      ) {
+        replacements.push({
+          tokIdx,
+          fromSource,
+          isImportant: impMain || /(?:^|:)!|!$/.test(tok),
+          isOutlineProp: /(?:^|:)!?(?:outline(?:-|$|!)|\[outline(?:-(?:style|width|color))?:)/i.test(tok),
+          rbInfo: classifyTwRingOrBorder(tok),
+          ...info,
+        });
+      }
+      if (TW_RING_BORDER_CORE_RE.test(parts.core)) {
+        const rbInfo = classifyTwRingOrBorder(tok);
+        if (rbInfo) {
+          rbEvents.push({
+            tokIdx,
+            fromSource,
+            isImportant: impMain || /(?:^|:)!|!$/.test(tok),
+            ...rbInfo,
+            ...info,
+          });
+        }
+      }
     }
   };
   collectRepls(s, "main");
@@ -4416,11 +4815,11 @@ export function maskTailwindQuotedContentPreservingLines(src, fillChar = "_", is
 export function buildTailwindScanSurfacePreservingLines(surface, isStyle = false, markupOpts = null, styleTagRanges = []) {
   const s = String(surface || "");
   const extractApplyOnlyPreservingLines = (cssStr) => {
-    const masked = maskCssQuotedStringsPreservingLines(stripCssCommentsInTemplatePreservingLines(cssStr));
+    const masked = maskCssQuotedStringsPreservingLines(stripRawCssCommentsPreservingLines(cssStr));
     const applyOut = masked.split("").map((c) => (c === "\n" ? "\n" : " "));
-    for (const am of masked.matchAll(/(?<![a-zA-Z0-9_$-])@apply\b[^;{}]+/gi)) {
-      for (let k = 0; k < am[0].length && am.index + k < applyOut.length; k++) {
-        if (applyOut[am.index + k] !== "\n") applyOut[am.index + k] = am[0][k];
+    for (const st of extractAtApplyStatements(masked)) {
+      for (let k = st.start; k < st.bodyEnd && k < applyOut.length; k++) {
+        if (applyOut[k] !== "\n") applyOut[k] = masked[k];
       }
     }
     return applyOut.join("");
@@ -4856,10 +5255,9 @@ function collectRuleBorderAndShadowFromRawBody(rawBody, options = {}) {
     events.push({ kind: "box", offset: baseOffset + bm.index, imp, vis, fromRingFamily: null, spec: cssDeclSpec });
   }
 
-  const applyMask = maskCssQuotedStringsPreservingLines(rawStr, "_");
-  for (const am of masked.matchAll(/(?<![a-zA-Z0-9_$-])@apply\s+((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/gi)) {
-    const appStart = am.index + am[0].indexOf(am[1]);
-    const rawStmt = applyMask.slice(appStart, appStart + am[1].length);
+  for (const st of extractAtApplyStatements(rawStr)) {
+    const appStart = st.bodyStart;
+    const rawStmt = maskCssQuotedStringsPreservingLines(st.body, "_");
     const stmtImp = /\s*!\s*important\s*$/i.test(rawStmt);
     const appNoImp = stmtImp ? rawStmt.replace(/\s*!\s*important\s*$/i, "") : rawStmt;
     let tokSeq = 0;
@@ -5053,24 +5451,21 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
       ? reqRemovalInfo.focusKind
       : null;
   const condsCovered = (tokConds) => [...tokConds].every((c) => reqConds.has(c));
-  const applyReG = /(?<![a-zA-Z0-9_$-])@apply\s+((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/gi;
   const applyMaskedBody = maskCssQuotedStringsPreservingLines(rawBody, "_");
-  const applyMatches = [...maskedBody.matchAll(applyReG)];
+  const applyStmts = extractAtApplyStatements(maskedBody);
   const events = [];
-  if (applyMatches.length > 0) {
+  if (applyStmts.length > 0) {
     const nonOutlineEntries = [];
-    const appOutlineRemRe = new RegExp(`(?:^|\\s)(!?(?:${TW_VARIANT_SEG})*!?${TW_OUTLINE_REM_BODY}!?)(?=$|[\\s;])`, "gi");
-    const appOutlineVisRe = new RegExp(`(?:^|\\s)(!?(?:${TW_VARIANT_SEG})*!?${TW_OUTLINE_VIS_BODY}!?(?=$|[\\s;]))`, "gi");
     const extBorderImpSet = new Set(options.borderImportantSuppressedProps || []);
     const extBorderNormSet = new Set(options.borderSuppressedProps || []);
     const borderUnrecoverable = (options.borderUnrecoverableProps || []).length > 0;
     const borderNeedsImpReq = Boolean(options.requireImportantOnly || (options.requireImportantOutlineOnly && options.borderSuppressedBySrc));
-    for (const am of applyMatches) {
-      const appStart = am.index + am[0].indexOf(am[1]);
-      const rawStmt = applyMaskedBody.slice(appStart, appStart + am[1].length);
+    for (const am of applyStmts) {
+      const appStart = am.bodyStart;
+      const rawStmt = applyMaskedBody.slice(appStart, am.bodyEnd);
       const stmtImp = /\s*!\s*important\s*$/i.test(rawStmt);
       const appNoImp = stmtImp ? rawStmt.replace(/\s*!\s*important\s*$/i, "") : rawStmt;
-      for (const rawTok of appNoImp.trim().split(/\s+/).filter(Boolean)) {
+      for (const { tok: rawTok } of scanTwTokensWithOffsets(appNoImp)) {
         const info = splitTailwindVariants(rawTok);
         if (info.targetPrefixes.size > 0) continue;
         if (options.forWrapperChildFocus && (info.focusKind === "focus" || info.focusKind === "focus-visible")) continue;
@@ -5148,13 +5543,14 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
           nonOutlineEntries.push({ tok, isBorderCand: false });
         }
       }
-      for (const m of appNoImp.matchAll(appOutlineRemRe)) {
-        const tok = m[1];
+      for (const { tok, index: tokIdx } of scanTwTokensWithOffsets(appNoImp)) {
+        const parts = splitTwTokenParts(tok);
+        if (!parts.valid || !TW_OUTLINE_REM_CORE_RE.test(parts.core)) continue;
         if (!isTwOutlineRemoval(tok)) continue;
         const info = splitTailwindVariants(tok);
         if (condsCovered(info.condPrefixes) && info.targetPrefixes.size === 0 && (reqRemovalInfo?.relScope ? (!info.relScope || info.relScope === reqRemovalInfo.relScope) : !info.relScope) && (isFocusSelector || info.focusKind === null || info.focusKind === "focus" || info.focusKind === "focus-visible" || (reqHasFocusKind !== null && info.focusKind === reqHasFocusKind))) {
           events.push({
-            offset: appStart + m.index,
+            offset: appStart + tokIdx,
             kind: "apply-outline",
             state: "invisible",
             isImportant: stmtImp || /(?:^|:)!|!$/.test(tok),
@@ -5164,14 +5560,15 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
         }
       }
       if (!options.ignoreApplyOutline && !options.outlineUnrecoverable) {
-        for (const m of appNoImp.matchAll(appOutlineVisRe)) {
-          const tok = m[1];
+        for (const { tok, index: tokIdx } of scanTwTokensWithOffsets(appNoImp)) {
+          const parts = splitTwTokenParts(tok);
+          if (!parts.valid || !TW_OUTLINE_VIS_CORE_RE.test(parts.core)) continue;
           if (isInvisibleTwFocusUtility(tok)) continue;
           const info = splitTailwindVariants(tok);
           if (options.forWrapperChildFocus && (info.focusKind === "focus" || info.focusKind === "focus-visible")) continue;
           if (condsCovered(info.condPrefixes) && info.targetPrefixes.size === 0 && (reqRemovalInfo?.relScope ? info.relScope === reqRemovalInfo.relScope : true) && (isFocusSelector || info.focusKind === "focus" || info.focusKind === "focus-visible" || (reqHasFocusKind !== null && (info.focusKind === reqHasFocusKind || (reqHasFocusKind === "has-focus" && info.focusKind === "focus-within"))))) {
             events.push({
-              offset: appStart + m.index,
+              offset: appStart + tokIdx,
               kind: "apply-outline",
               state: "visible",
               isImportant: stmtImp || /(?:^|:)!|!$/.test(tok),
@@ -5863,9 +6260,9 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     const rawBody = String(b?.body || "");
     if (!/@apply\b/i.test(rawBody)) return kinds;
     const masked = maskCssQuotedStringsPreservingLines(rawBody, "_");
-    for (const am of masked.matchAll(/(?<![a-zA-Z0-9_$-])@apply\s+((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/gi)) {
-      const stmt = am[1].replace(/\s*!\s*important\s*$/i, "");
-      for (const tok of stmt.trim().split(/\s+/).filter(Boolean)) {
+    for (const am of extractAtApplyStatements(masked)) {
+      const stmt = am.body.replace(/\s*!\s*important\s*$/i, "");
+      for (const { tok } of scanTwTokensWithOffsets(stmt)) {
         const info = splitTailwindVariants(tok);
         if (info.targetPrefixes.size > 0) continue;
         if (info.focusKind === "focus" || info.focusKind === "focus-visible" || info.focusKind === "focus-within" || info.focusKind === "has-focus") {
@@ -6050,8 +6447,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     const body = String(rawBody || "");
     const maskedBody = maskCssQuotedStringsPreservingLines(body);
     const applyEvents = [];
-    const applyRe = /(?<![a-zA-Z0-9_$-])@apply\s+((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/gi;
-    const rawNoApply = maskedBody.replace(/(?<![a-zA-Z0-9_$-])@apply\s+(?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+;?/gi, (m) => m.replace(/[^\n]/g, " "));
+    const rawNoApply = maskAtApplyDeclsPreservingLines(maskedBody);
     for (const m of rawNoApply.matchAll(/(?<![a-zA-Z0-9_$@-])(outline|outline-style|outline-width|outline-color)\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/gi)) {
       const prop = m[1].toLowerCase();
       const info = classifyOutlineDecl(prop, m[2]);
@@ -6059,18 +6455,12 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
       if (impFilter === "important-only" && !info.isImportant) continue;
       applyEvents.push({ offset: m.index, kind: "css", prop, info });
     }
-    const appOutlineVisRe = new RegExp(`(?:^|\\s)(!?(?:${TW_VARIANT_SEG})*!?${TW_OUTLINE_VIS_BODY}!?(?=$|[\\s;]))`, "gi");
-    for (const am of maskedBody.matchAll(applyRe)) {
-      const appStart = am.index + am[0].indexOf(am[1]);
-      const rawStmt = body.slice(appStart, appStart + am[1].length);
+    for (const am of extractAtApplyStatements(maskedBody)) {
+      const appStart = am.bodyStart;
+      const rawStmt = maskedBody.slice(appStart, am.bodyEnd);
       const stmtImp = /\s*!\s*important\s*$/i.test(rawStmt);
       const appNoImp = stmtImp ? rawStmt.replace(/\s*!\s*important\s*$/i, "") : rawStmt;
-      let tokCursor = 0;
-      for (const rawTok of appNoImp.split(/\s+/).filter(Boolean)) {
-        const tokPos = appNoImp.indexOf(rawTok, tokCursor);
-        if (tokPos !== -1) tokCursor = tokPos + rawTok.length;
-        const tok = rawTok.replace(/;+$/, "");
-        if (!tok) continue;
+      for (const { tok, index: tokPos } of scanTwTokensWithOffsets(appNoImp)) {
         const info = splitTailwindVariants(tok);
         if (info.condPrefixes.size > 0 || (info.targetPrefixes && info.targetPrefixes.size > 0)) continue;
         if (info.focusKind !== null && info.focusKind !== "focus" && info.focusKind !== "focus-visible") continue;
@@ -6080,7 +6470,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
         const rb = classifyTwRingOrBorder(tok);
         if (isTwOutlineRemoval(tok)) {
           applyEvents.push({
-            offset: appStart + Math.max(0, tokPos),
+            offset: appStart + tokPos,
             kind: "tw",
             state: "invisible",
             styleFlag: rb ? rb.killsStyle : true,
@@ -6088,10 +6478,10 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
             colorFlag: rb ? rb.killsColor : true,
           });
         } else {
-          appOutlineVisRe.lastIndex = 0;
-          if (appOutlineVisRe.test(` ${tok}`) && !isInvisibleTwFocusUtility(tok)) {
+          const parts = splitTwTokenParts(tok);
+          if (parts.valid && TW_OUTLINE_VIS_CORE_RE.test(parts.core) && !isInvisibleTwFocusUtility(tok)) {
             applyEvents.push({
-              offset: appStart + Math.max(0, tokPos),
+              offset: appStart + tokPos,
               kind: "tw",
               state: "visible",
               styleFlag: rb ? rb.setsStyle : true,
@@ -7429,9 +7819,9 @@ export function scanUiContent(raw, filePath, options = {}) {
 
     // Tailwind @apply utilities inside CSS/SCSS rule bodies
     const applyMaskedBody = maskCssQuotedStringsPreservingLines(String(body || ""), "_");
-    const applyMatches = [...maskedBody.matchAll(/(?<![a-zA-Z0-9_$-])@apply\s+((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/gi)].map((am) => {
-      const appRelStart = am.index + am[0].indexOf(am[1]);
-      const appText = applyMaskedBody.slice(appRelStart, appRelStart + am[1].length);
+    const applyMatches = extractAtApplyStatements(maskedBody).map((am) => {
+      const appRelStart = am.bodyStart;
+      const appText = applyMaskedBody.slice(appRelStart, am.bodyEnd);
       const stmtImp = /\s*!\s*important\s*$/i.test(appText);
       const cleanAppText = stmtImp ? appText.replace(/\s*!\s*important\s*$/i, "") : appText;
       return {
@@ -7443,17 +7833,12 @@ export function scanUiContent(raw, filePath, options = {}) {
     });
     const formatSiblingApply = (entry) => {
       if (!entry.stmtImp) return entry.cleanAppText;
-      return entry.cleanAppText
-        .trim()
-        .split(/\s+/)
-        .filter(Boolean)
-        .map((tok) => (/(?:^|:)!|!$/.test(tok) ? tok : `!${tok}`))
+      return scanTwTokensWithOffsets(entry.cleanAppText)
+        .map(({ tok }) => (/(?:^|:)!|!$/.test(tok) ? tok : `!${tok}`))
         .join(" ");
     };
-    const applyTransRe = new RegExp(`(?<=^|\\s)!?(?:${TW_VARIANT_SEG})*!?${TW_TRANS_ALL_CORE}!?(?=$|[\\s;])`, "gi");
-    const applyVwRe = new RegExp(`(?<=^|\\s)!?(?:${TW_VARIANT_SEG})*!?${TW_VW_CORE}!?(?=$|[\\s;])`, "gi");
     for (let amIdx = 0; amIdx < applyMatches.length; amIdx++) {
-      const { appBase, appText, cleanAppText, stmtImp } = applyMatches[amIdx];
+      const { appBase, cleanAppText, stmtImp } = applyMatches[amIdx];
       const afterApplyText = applyMatches
         .slice(amIdx + 1)
         .map(formatSiblingApply)
@@ -7462,25 +7847,28 @@ export function scanUiContent(raw, filePath, options = {}) {
         .slice(0, amIdx)
         .map(formatSiblingApply)
         .join(" ");
-      for (const tm of appText.matchAll(applyTransRe)) {
-        findings.push({
-          file: filePath,
-          line: offsetToLine(cleanComments, appBase + tm.index),
-          ruleId: "dsaf/no-transition-all",
-          tier: "floor",
-          severity: "error",
-          message: `Disallowed Tailwind \`@apply ${tm[0].trim()}\`; use \`transition-colors\` or \`transition-transform\`.`,
-        });
-      }
-      for (const vm of appText.matchAll(applyVwRe)) {
-        findings.push({
-          file: filePath,
-          line: offsetToLine(cleanComments, appBase + vm.index),
-          ruleId: "dsaf/no-100vw",
-          tier: "floor",
-          severity: "error",
-          message: "Disallowed Tailwind `@apply w-[100vw]`; use `w-full`.",
-        });
+      for (const { tok, index: tokIdx } of scanTwTokensWithOffsets(cleanAppText)) {
+        const parts = splitTwTokenParts(tok);
+        if (!parts.valid) continue;
+        if (TW_TRANS_ALL_CORE_RE.test(parts.core)) {
+          findings.push({
+            file: filePath,
+            line: offsetToLine(cleanComments, appBase + tokIdx),
+            ruleId: "dsaf/no-transition-all",
+            tier: "floor",
+            severity: "error",
+            message: `Disallowed Tailwind \`@apply ${tok}\`; use \`transition-colors\` or \`transition-transform\`.`,
+          });
+        } else if (TW_VW_CORE_RE.test(parts.core)) {
+          findings.push({
+            file: filePath,
+            line: offsetToLine(cleanComments, appBase + tokIdx),
+            ruleId: "dsaf/no-100vw",
+            tier: "floor",
+            severity: "error",
+            message: "Disallowed Tailwind `@apply w-[100vw]`; use `w-full`.",
+          });
+        }
       }
       const appTwOutline = !inKeyframes
         ? analyzeTailwindOutline(cleanAppText, afterApplyText, prevApplyText, { forceMainImportant: stmtImp })
@@ -7832,12 +8220,13 @@ export function scanUiContent(raw, filePath, options = {}) {
     const isRealOpenTagAttrPos = (idx) => ciIsRealOpenTagAttrPos(markupCtx, idx);
     const tailwindSpans = extractTailwindClassSpans(nonStyleClean, { ...markupOpts, markupCtx, includeAllCvaArgs: true });
     // 1b. Tailwind transition-all / transition-[all] / [transition:all]
-    const twSpanTransRe = new RegExp(`(?<=^|\\s)(!?(?:${TW_VARIANT_SEG})*!?${TW_TRANS_ALL_CORE})(!?)(?=$|[\\s;])`, "gi");
     const seenTransOffsets = new Set();
     for (const span of tailwindSpans) {
       const maskedSpan = maskTailwindQuotedContentPreservingLines(span.content, "_", Boolean(span.isJsString));
-      for (const m of maskedSpan.matchAll(twSpanTransRe)) {
-        const absOff = span.contentStart + m.index;
+      for (const { tok, index: tokIdx } of scanTwTokensWithOffsets(maskedSpan)) {
+        const parts = splitTwTokenParts(tok);
+        if (!parts.valid || !TW_TRANS_ALL_CORE_RE.test(parts.core)) continue;
+        const absOff = span.contentStart + tokIdx;
         if (seenTransOffsets.has(absOff)) continue;
         seenTransOffsets.add(absOff);
         findings.push({
@@ -7851,12 +8240,13 @@ export function scanUiContent(raw, filePath, options = {}) {
       }
     }
     // 3b. Tailwind w-[100vw] / math 100vw / [inline-size:100vw]
-    const twSpanVwRe = new RegExp(`(?<=^|\\s)(!?(?:${TW_VARIANT_SEG})*!?${TW_VW_CORE})(!?)(?=$|[\\s;])`, "gi");
     const seenVwOffsets = new Set();
     for (const span of tailwindSpans) {
       const maskedSpan = maskTailwindQuotedContentPreservingLines(span.content, "_", Boolean(span.isJsString));
-      for (const m of maskedSpan.matchAll(twSpanVwRe)) {
-        const absOff = span.contentStart + m.index;
+      for (const { tok, index: tokIdx } of scanTwTokensWithOffsets(maskedSpan)) {
+        const parts = splitTwTokenParts(tok);
+        if (!parts.valid || !TW_VW_CORE_RE.test(parts.core)) continue;
+        const absOff = span.contentStart + tokIdx;
         if (seenVwOffsets.has(absOff)) continue;
         seenVwOffsets.add(absOff);
         findings.push({
@@ -7897,8 +8287,6 @@ export function scanUiContent(raw, filePath, options = {}) {
         }
         arr.push({ cls: dir.cls, rhs: dir.rhs, index: dir.index });
       }
-      const dirTwVwRe = new RegExp(`^!?(?:${TW_VARIANT_SEG})*!?${TW_VW_CORE}!?(?:$|\\s)`, "i");
-      const dirTwTransRe = new RegExp(`^!?(?:${TW_VARIANT_SEG})*!?${TW_TRANS_ALL_CORE}!?(?:$|\\s)`, "i");
       for (const [enc, dirs] of svelteClassDirsByTag.entries()) {
         for (const dir of dirs) {
           if (isTwOutlineRemoval(dir.cls)) {
@@ -7924,24 +8312,27 @@ export function scanUiContent(raw, filePath, options = {}) {
                 message: "Svelte `class:outline-none`/`outline-0` without paired `focus-visible:ring-*` or focus `outline-*`.",
               });
             }
-          } else if (dirTwTransRe.test(dir.cls)) {
-            findings.push({
-              file: filePath,
-              line: offsetToLine(nonStyleClean, dir.index),
-              ruleId: "dsaf/no-transition-all",
-              tier: "floor",
-              severity: "error",
-              message: "Disallowed Svelte `class:transition-all`; transition explicit composited properties instead.",
-            });
-          } else if (dirTwVwRe.test(dir.cls)) {
-            findings.push({
-              file: filePath,
-              line: offsetToLine(nonStyleClean, dir.index),
-              ruleId: "dsaf/no-100vw",
-              tier: "floor",
-              severity: "error",
-              message: "Disallowed Svelte `class:w-[100vw]`; use `w-full`.",
-            });
+          } else {
+            const dirParts = splitTwTokenParts(String(dir.cls || "").trim());
+            if (dirParts.valid && TW_TRANS_ALL_CORE_RE.test(dirParts.core)) {
+              findings.push({
+                file: filePath,
+                line: offsetToLine(nonStyleClean, dir.index),
+                ruleId: "dsaf/no-transition-all",
+                tier: "floor",
+                severity: "error",
+                message: "Disallowed Svelte `class:transition-all`; transition explicit composited properties instead.",
+              });
+            } else if (dirParts.valid && TW_VW_CORE_RE.test(dirParts.core)) {
+              findings.push({
+                file: filePath,
+                line: offsetToLine(nonStyleClean, dir.index),
+                ruleId: "dsaf/no-100vw",
+                tier: "floor",
+                severity: "error",
+                message: "Disallowed Svelte `class:w-[100vw]`; use `w-full`.",
+              });
+            }
           }
         }
       }
@@ -9499,7 +9890,9 @@ export function scanUiContent(raw, filePath, options = {}) {
         const allowExternal = scanOpts.allowExternalFocus !== false;
         const extBlocks = allowExternal && Array.isArray(options.externalCssBlocks) ? options.externalCssBlocks : [];
         const extraSafety = Array.isArray(scanOpts.extraSafetyBlocks) ? scanOpts.extraSafetyBlocks : [];
-        const cleanLit = blankCssCustomPropDeclsPreservingLines(stripCssCommentsInTemplatePreservingLines(nonStyleClean.slice(strStart, strEnd)));
+        const rawLit = nonStyleClean.slice(strStart, strEnd);
+        const normLit = scanOpts.isJsString ? normalizeJsCssQuoteEscapesPreservingOffsets(rawLit) : rawLit;
+        const cleanLit = blankCssCustomPropDeclsPreservingLines(stripRawCssCommentsPreservingLines(normLit));
         const WRAP_PRE = ".dsaf-styled-root{";
         const cBlocks = extractCssRuleBlocks(`${WRAP_PRE}${cleanLit}}`);
         if (scanOpts.inKeyframes) {
@@ -9544,7 +9937,7 @@ export function scanUiContent(raw, filePath, options = {}) {
           tplExprMeta.push({ es, ee, sRel, eRel, inDeclVal });
         }
         const WRAP_PRE = ".dsaf-styled-root{";
-        const commentFreeTpl = innerChars.join("");
+        const commentFreeTpl = normalizeJsCssQuoteEscapesPreservingOffsets(innerChars.join(""));
         const wrapped = `${WRAP_PRE}${commentFreeTpl}}`;
         const cBlocks = extractCssRuleBlocks(wrapped);
         if (tr.inKeyframes) {
@@ -9670,7 +10063,9 @@ export function scanUiContent(raw, filePath, options = {}) {
               const { values } = extractJsStyleExprValues(expr, offset, null);
               for (const item of values) {
                 if (!item.val || !item.val.includes(":")) continue;
-                const cleanLit = blankCssCustomPropDeclsPreservingLines(stripCssCommentsInTemplatePreservingLines(item.val));
+                const cleanLit = blankCssCustomPropDeclsPreservingLines(
+                  stripRawCssCommentsPreservingLines(normalizeJsCssQuoteEscapesPreservingOffsets(item.val))
+                );
                 if (/\{/.test(cleanLit)) {
                   const subBlocks = extractCssRuleBlocks(`.dsaf-styled-root{${cleanLit}}`);
                   for (const sb of subBlocks) sb.bodyStart += item.offset - WRAP_PRE.length;
@@ -9992,7 +10387,7 @@ export function scanUiContent(raw, filePath, options = {}) {
           } else if (item.kind === "cssStr") {
             item.blocks = item.isTemplate
               ? scanCssTemplateSpanFloor(item, { emitFindings: false })
-              : scanCssStringLiteralFloor(item.start, item.end, { emitFindings: false, inKeyframes });
+              : scanCssStringLiteralFloor(item.start, item.end, { emitFindings: false, inKeyframes, isJsString: true });
           } else if (item.kind === "styledTpl") {
             item.blocks = scanCssTemplateSpanFloor(item.tr, { emitFindings: false });
           }
@@ -10011,7 +10406,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             if (item.isTemplate) {
               scanCssTemplateSpanFloor(item, { allowExternalFocus, extraSafetyBlocks: itemSafeBlocks });
             } else {
-              scanCssStringLiteralFloor(item.start, item.end, { allowExternalFocus, inKeyframes, extraSafetyBlocks: itemSafeBlocks });
+              scanCssStringLiteralFloor(item.start, item.end, { allowExternalFocus, inKeyframes, isJsString: true, extraSafetyBlocks: itemSafeBlocks });
             }
           } else if (item.kind === "styledTpl") {
             if (!Array.isArray(item.tr.extraSafetyBlocks)) item.tr.extraSafetyBlocks = [];
@@ -10309,7 +10704,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             if (sp.isTemplate) {
               scanCssTemplateSpanFloor(sp, { allowExternalFocus: false });
             } else {
-              scanCssStringLiteralFloor(sp.start, sp.end, { allowExternalFocus: false });
+              scanCssStringLiteralFloor(sp.start, sp.end, { allowExternalFocus: false, isJsString: true });
             }
           }
         }
@@ -15245,6 +15640,113 @@ function runSelfTest() {
         0,
         "R71 #4: React style={{}} / style={} string and template CSS comments (including ${} inside /* */) must produce 0 findings"
       );
+
+      // Round 72 (#1 @apply with braces/url semicolons, #2 3-level Tailwind v4 variants, #4 Svelte <script lang="tsx"> generics, #5 JS CSS string escapes, #6 bs % 4 === 1 template quotes)
+      const r72ApplyBrace = scanUiContent(
+        ".btn { @apply [&_svg{stroke:red}]:text-sm transition-all w-[100vw] outline-none bg-[#ff00aa]; }\n",
+        "r72-apply-brace.css",
+        { tier: "all" }
+      );
+      assert.equal(r72ApplyBrace.counts.floor, 3, "R72 #1: @apply [&_svg{stroke:red}] must not abort before transition-all/w-[100vw]/outline-none");
+      assert.equal(r72ApplyBrace.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 1);
+      assert.equal(r72ApplyBrace.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 0);
+
+      assert.equal(
+        scanUiContent(
+          ".btn { @apply bg-[url(data:image/svg+xml;utf8,<svg/>)] transition-all w-[100vw] outline-none; }\n",
+          "r72-apply-url.css",
+          { tier: "all" }
+        ).counts.floor,
+        3,
+        "R72 #1: @apply unquoted url(data:...;...) must not truncate statement at semicolon"
+      );
+      assert.equal(
+        scanUiContent(
+          ".btn { @apply focus-visible:ring-2 [&_svg{stroke:red}]:text-sm; outline: none; }\n",
+          "r72-apply-safe.css",
+          { tier: "all" }
+        ).counts.floor,
+        0,
+        "R72 #1: focus-visible:ring-2 before [&_svg{stroke:red}] must cover rule outline:none"
+      );
+      const r72ApplyWaiveRes = scanUiContent(
+        ".btn {\n  /* dsaf-ignore dsaf/tailwind-arbitrary -- approved showcase swatch */\n  @apply [&_svg{stroke:red}]:text-sm bg-[#ff00aa];\n}\n",
+        "r72-apply-waive.css",
+        { tier: "all" }
+      );
+      assert.equal(r72ApplyWaiveRes.active.length, 0, "R72 #1: waived @apply containing [&_svg{stroke:red}] must stay waived");
+      assert.equal(r72ApplyWaiveRes.counts.waived, 1);
+
+      assert.equal(
+        scanUiContent(
+          '<div className="supports-(selector(:has(*))):transition-all supports-(selector(:has(*))):w-[100vw] [a[b[c]]]:transition-all" />\n',
+          "r72-deep-tw.tsx",
+          { tier: "floor" }
+        ).counts.floor,
+        3,
+        "R72 #2: 3-level nested Tailwind v4 variants must be caught for transition-all and w-[100vw]"
+      );
+      assert.equal(
+        scanUiContent(
+          '<button className="supports-(selector(:has(*))):outline-none supports-(selector(:has(*))):focus-visible:ring-2">Go</button>\n',
+          "r72-deep-focus-safe.tsx",
+          { tier: "floor" }
+        ).counts.floor,
+        0,
+        "R72 #2: 3-level supports-(selector(:has(*))):focus-visible:ring-2 must cover outline-none"
+      );
+      assert.equal(
+        scanUiContent(
+          '<button className="supports-(selector(:has(*))):outline-none">Go</button>\n',
+          "r72-deep-focus-bad.tsx",
+          { tier: "floor" }
+        ).counts.floor,
+        1,
+        "R72 #2: 3-level naked supports-(selector(:has(*))):outline-none must fail"
+      );
+      assert.equal(
+        scanUiContent(
+          '<div class:supports-[selector(:has(*))]:transition-all={on} class:[a[b[c]]]:w-[100vw]={on2} />\n',
+          "r72-dir.svelte",
+          { tier: "floor" }
+        ).counts.floor,
+        2,
+        "R72 #2: Svelte class: directives with 3-level nested variants must fail"
+      );
+
+      const r72SvelteTsx = scanUiContent(
+        '<script lang="tsx">\nconst id = <T>(x: T) => x;\nconst s = "<style>.a{color:#ff0000}</style>";\n</script>\n<style>.b { color: #00ff00; }</style>\n',
+        "r72-tsx.svelte",
+        { tier: "all" }
+      );
+      const r72SvelteHex = r72SvelteTsx.active.filter((f) => f.ruleId === "dsaf/hardcoded-color");
+      assert.equal(r72SvelteHex.length, 1, "R72 #4: Svelte <script lang='tsx'> generic <T> must not leak inner <style> string");
+      assert.equal(r72SvelteHex[0].line, 5);
+
+      const r72JsEscBad = [
+        ['<style jsx>{".b { content: \\"/*\\"; color: #ff0000 !important; outline: none; }"}</style>\n', "r72-jsx.tsx"],
+        ['<div css={".b { content: \\"/*\\"; color: #ff0000 !important; outline: none; }"} />\n', "r72-cssprop.tsx"],
+        ['<div style={"content: \\"/*\\"; color: #ff0000 !important; outline: none;"} />\n', "r72-styleprop.tsx"],
+        ['export const C = styled.div`${c ? "content: \\"/*\\"; color: #ff0000 !important; outline: none;" : "color: var(--ink);"}`;\n', "r72-dynstr.tsx"],
+        ['export const T = styled.div`content: \\"/*\\"; color: #ff0000 !important; outline: none;`;\n', "r72-tpl.tsx"],
+      ];
+      for (const [src, fn] of r72JsEscBad) {
+        const res = scanUiContent(src, fn, { tier: "all" });
+        assert.equal(res.counts.floor, 1, `R72 #5/#6 (${fn}): JS-escaped \\"/*\\" must not swallow outline:none`);
+        assert.equal(res.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 1, `R72 #5/#6 (${fn}): must still catch #ff0000`);
+        assert.equal(res.active.filter((f) => f.ruleId === "dsaf/important-override").length, 1, `R72 #5/#6 (${fn}): must still catch !important`);
+      }
+
+      const r72JsEscSafe = [
+        ['<style jsx>{".b { content: \\"#ff0000 !important outline: none\\"; color: var(--ink); }"}</style>\n', "r72-jsx-safe.tsx"],
+        ['<div css={".b { content: \\"#ff0000 !important outline: none\\"; color: var(--ink); }"} />\n', "r72-cssprop-safe.tsx"],
+        ['<div style={"content: \\"#ff0000 !important outline: none\\"; color: var(--ink);"} />\n', "r72-styleprop-safe.tsx"],
+        ['export const D = styled.div`${c ? "content: \\"#ff0000 !important outline: none\\"; color: var(--ink);" : "color: var(--ink);"}`;\n', "r72-dynstr-safe.tsx"],
+        ['export const TS = styled.div`content: \\"#ff0000 !important outline: none\\"; color: var(--ink);`;\n', "r72-tpl-safe.tsx"],
+      ];
+      for (const [src, fn] of r72JsEscSafe) {
+        assert.equal(scanUiContent(src, fn, { tier: "all" }).active.length, 0, `R72 #5/#6 (${fn}): JS-escaped CSS string content must not leak fake findings`);
+      }
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

@@ -22,6 +22,7 @@ import {
   createCascadeLayerComparator,
   createFocusSafetyChecker,
   discoverExternalDsCss,
+  extractAtApplyStatements,
   extractClassAttributes,
   extractCssRuleBlocks,
   extractSubjectSelector,
@@ -36,13 +37,14 @@ import {
   maskAtApplyDeclsPreservingLines,
   maskCssQuotedStringsPreservingLines,
   maskTailwindQuotedContentPreservingLines,
+  scanTwTokensWithOffsets,
   scanUiContent,
   splitTailwindVariants,
+  splitTwTokenParts,
   stripCssParens,
   stripNotPseudo,
   stripQuotedAttrValues,
   TW_TRANS_ALL_CORE,
-  TW_VARIANT_SEG,
   TW_VW_CORE,
 } from "./dsaf-hook.mjs";
 
@@ -330,6 +332,10 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
     const selEndAbs = bodyStartAbs - 1 - trailingWs;
     if (/\/\*|\/\//.test(raw.slice(selStartAbs, selEndAbs))) {
       skipped.push({ line: ruleLine, ruleId: "dsaf/no-outline-none-naked", reason: "selector contains inline comment — review manually" });
+      continue;
+    }
+    if (opts.isJsxStyle && /\\["']/.test(raw.slice(selStartAbs, selEndAbs))) {
+      skipped.push({ line: ruleLine, ruleId: "dsaf/no-outline-none-naked", reason: "JS-escaped quote in selector — review manually" });
       continue;
     }
     const rawSelector = cleanSpan.trim();
@@ -1031,14 +1037,13 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       }
 
       if (transLines.size > 0 || vwLines.size > 0 || outLines.size > 0) {
-        const applyMatches = [...maskedBody.matchAll(/(?<![a-zA-Z0-9_$-])@apply\s+((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/gi)].map((am) => {
-          const appRelStart = am.index + am[0].indexOf(am[1]);
-          const rawAppText = String(blk.body || "").slice(appRelStart, appRelStart + am[1].length);
+        const applyMatches = extractAtApplyStatements(String(blk.body || "")).map((st) => {
+          const rawAppText = st.body;
           const appText = maskCssQuotedStringsPreservingLines(rawAppText, "_");
           const stmtImp = /\s*!\s*important\s*$/i.test(appText);
           const cleanAppText = stmtImp ? appText.replace(/\s*!\s*important\s*$/i, "") : appText;
           return {
-            appBase: bodyOffset + appRelStart,
+            appBase: bodyOffset + st.bodyStart,
             rawAppText,
             appText,
             cleanAppText,
@@ -1047,15 +1052,12 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         });
         const formatSiblingApply = (entry) => {
           if (!entry.stmtImp) return entry.cleanAppText;
-          return entry.cleanAppText
-            .trim()
-            .split(/\s+/)
-            .filter(Boolean)
-            .map((tok) => (/(?:^|:)!|!$/.test(tok) ? tok : `!${tok}`))
+          return scanTwTokensWithOffsets(entry.cleanAppText)
+            .map(({ tok }) => (/(?:^|:)!|!$/.test(tok) ? tok : `!${tok}`))
             .join(" ");
         };
-        const applyTransRe = new RegExp(`(?<=^|\\s)(!?(?:${TW_VARIANT_SEG})*!?)(${TW_TRANS_ALL_CORE})(!?)(?=$|[\\s;])`, "gi");
-        const applyVwRe = new RegExp(`(?<=^|\\s)(!?(?:${TW_VARIANT_SEG})*!?)(${TW_VW_CORE})(!?)(?=$|[\\s;])`, "gi");
+        const applyTransCoreRe = new RegExp(`^${TW_TRANS_ALL_CORE}$`, "i");
+        const applyVwCoreRe = new RegExp(`^${TW_VW_CORE}$`, "i");
         for (let amIdx = 0; amIdx < applyMatches.length; amIdx++) {
           const { appBase, rawAppText, appText, cleanAppText, stmtImp } = applyMatches[amIdx];
           const prevApplyText = applyMatches
@@ -1066,19 +1068,21 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             .slice(amIdx + 1)
             .map(formatSiblingApply)
             .join(" ");
+          const appTokens = transLines.size > 0 || vwLines.size > 0 ? scanTwTokensWithOffsets(appText) : [];
           if (transLines.size > 0) {
-            for (const tm of appText.matchAll(applyTransRe)) {
-              const tokStart = appBase + tm.index;
+            for (const { tok, index, end } of appTokens) {
+              const parts = splitTwTokenParts(tok);
+              if (!parts.valid || !applyTransCoreRe.test(parts.core)) continue;
+              const tokStart = appBase + index;
               const ln = offsetToLine(cleanComments, tokStart);
               if (!transLines.has(ln)) continue;
-              const fullLen = tm[0].length;
-              const rawPref = rawAppText.slice(tm.index, tm.index + tm[1].length);
-              const rawCore = rawAppText.slice(tm.index + tm[1].length, tm.index + tm[1].length + tm[2].length);
-              const rawSuf = rawAppText.slice(tm.index + tm[1].length + tm[2].length, tm.index + fullLen);
+              const rawPref = rawAppText.slice(index, index + parts.coreStart);
+              const rawCore = rawAppText.slice(index + parts.coreStart, index + parts.coreEnd);
+              const rawSuf = rawAppText.slice(index + parts.coreEnd, end);
               if (/^(?:transition-all|transition-\[all\]|\[transition(?:-property)?:all\])$/i.test(rawCore)) {
                 edits.push({
                   start: tokStart,
-                  end: tokStart + fullLen,
+                  end: appBase + end,
                   replacement: `${rawPref}transition-colors${rawSuf}`,
                   ruleId: "dsaf/no-transition-all",
                   line: ln,
@@ -1094,20 +1098,21 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             }
           }
           if (vwLines.size > 0) {
-            for (const vm of appText.matchAll(applyVwRe)) {
-              const tokStart = appBase + vm.index;
+            for (const { tok, index, end } of appTokens) {
+              const parts = splitTwTokenParts(tok);
+              if (!parts.valid || !applyVwCoreRe.test(parts.core)) continue;
+              const tokStart = appBase + index;
               const ln = offsetToLine(cleanComments, tokStart);
               if (!vwLines.has(ln)) continue;
-              const fullLen = vm[0].length;
-              const rawPref = rawAppText.slice(vm.index, vm.index + vm[1].length);
-              const rawCore = rawAppText.slice(vm.index + vm[1].length, vm.index + vm[1].length + vm[2].length);
-              const rawSuf = rawAppText.slice(vm.index + vm[1].length + vm[2].length, vm.index + fullLen);
+              const rawPref = rawAppText.slice(index, index + parts.coreStart);
+              const rawCore = rawAppText.slice(index + parts.coreStart, index + parts.coreEnd);
+              const rawSuf = rawAppText.slice(index + parts.coreEnd, end);
               const stdM = /^((?:min-|max-)?w)-(?:\[100vw\]|screen)$/i.exec(rawCore);
               const arbM = /^\[((?:min-|max-)?(?:width|inline-size)):100vw\]$/i.exec(rawCore);
               if (stdM) {
                 edits.push({
                   start: tokStart,
-                  end: tokStart + fullLen,
+                  end: appBase + end,
                   replacement: `${rawPref}${stdM[1].toLowerCase()}-full${rawSuf}`,
                   ruleId: "dsaf/no-100vw",
                   line: ln,
@@ -1116,7 +1121,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
               } else if (arbM) {
                 edits.push({
                   start: tokStart,
-                  end: tokStart + fullLen,
+                  end: appBase + end,
                   replacement: `${rawPref}[${arbM[1].toLowerCase()}:100%]${rawSuf}`,
                   ruleId: "dsaf/no-100vw",
                   line: ln,
@@ -1376,26 +1381,28 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   }
 
   if (!isStyle) {
-    const twSpanTransRe = new RegExp(`(?<=^|\\s)(!?(?:${TW_VARIANT_SEG})*!?)(${TW_TRANS_ALL_CORE})(!?)(?=$|[\\s;])`, "gi");
-    const twSpanVwRe = new RegExp(`(?<=^|\\s)(!?(?:${TW_VARIANT_SEG})*!?)(${TW_VW_CORE})(!?)(?=$|[\\s;])`, "gi");
+    const twTransCoreRe = new RegExp(`^${TW_TRANS_ALL_CORE}$`, "i");
+    const twVwCoreRe = new RegExp(`^${TW_VW_CORE}$`, "i");
     const tailwindSpans = (transLines.size > 0 || vwLines.size > 0) ? extractTailwindClassSpans(nonStyleClean, { ...markupOpts, includeAllCvaArgs: true }) : [];
     if (transLines.size > 0) {
       const seenTrans = new Set();
       for (const span of tailwindSpans) {
         const maskedContent = maskTailwindQuotedContentPreservingLines(span.content, "_", Boolean(span.isJsString));
-        for (const m of maskedContent.matchAll(twSpanTransRe)) {
-          const absOff = span.contentStart + m.index;
+        for (const { tok, index, end } of scanTwTokensWithOffsets(maskedContent)) {
+          const parts = splitTwTokenParts(tok);
+          if (!parts.valid || !twTransCoreRe.test(parts.core)) continue;
+          const absOff = span.contentStart + index;
           if (seenTrans.has(absOff)) continue;
           const ln = offsetToLine(nonStyleClean, absOff);
           if (!transLines.has(ln)) continue;
           seenTrans.add(absOff);
-          const rawPref = span.content.slice(m.index, m.index + m[1].length);
-          const rawCore = span.content.slice(m.index + m[1].length, m.index + m[1].length + m[2].length);
-          const rawSuf = span.content.slice(m.index + m[1].length + m[2].length, m.index + m[0].length);
+          const rawPref = span.content.slice(index, index + parts.coreStart);
+          const rawCore = span.content.slice(index + parts.coreStart, index + parts.coreEnd);
+          const rawSuf = span.content.slice(index + parts.coreEnd, end);
           if (/^(?:transition-all|transition-\[all\]|\[transition(?:-property)?:all\])$/i.test(rawCore)) {
             edits.push({
               start: absOff,
-              end: absOff + m[0].length,
+              end: span.contentStart + end,
               replacement: `${rawPref}transition-colors${rawSuf}`,
               ruleId: "dsaf/no-transition-all",
               line: ln,
@@ -1416,21 +1423,23 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       const seenVw = new Set();
       for (const span of tailwindSpans) {
         const maskedContent = maskTailwindQuotedContentPreservingLines(span.content, "_", Boolean(span.isJsString));
-        for (const m of maskedContent.matchAll(twSpanVwRe)) {
-          const absOff = span.contentStart + m.index;
+        for (const { tok, index, end } of scanTwTokensWithOffsets(maskedContent)) {
+          const parts = splitTwTokenParts(tok);
+          if (!parts.valid || !twVwCoreRe.test(parts.core)) continue;
+          const absOff = span.contentStart + index;
           if (seenVw.has(absOff)) continue;
           const ln = offsetToLine(nonStyleClean, absOff);
           if (!vwLines.has(ln)) continue;
           seenVw.add(absOff);
-          const rawPref = span.content.slice(m.index, m.index + m[1].length);
-          const rawCore = span.content.slice(m.index + m[1].length, m.index + m[1].length + m[2].length);
-          const rawSuf = span.content.slice(m.index + m[1].length + m[2].length, m.index + m[0].length);
+          const rawPref = span.content.slice(index, index + parts.coreStart);
+          const rawCore = span.content.slice(index + parts.coreStart, index + parts.coreEnd);
+          const rawSuf = span.content.slice(index + parts.coreEnd, end);
           const stdM = /^((?:min-|max-)?w)-(?:\[100vw\]|screen)$/i.exec(rawCore);
           const arbM = /^\[((?:min-|max-)?(?:width|inline-size)):100vw\]$/i.exec(rawCore);
           if (stdM) {
             edits.push({
               start: absOff,
-              end: absOff + m[0].length,
+              end: span.contentStart + end,
               replacement: `${rawPref}${stdM[1].toLowerCase()}-full${rawSuf}`,
               ruleId: "dsaf/no-100vw",
               line: ln,
@@ -1439,7 +1448,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           } else if (arbM) {
             edits.push({
               start: absOff,
-              end: absOff + m[0].length,
+              end: span.contentStart + end,
               replacement: `${rawPref}[${arbM[1].toLowerCase()}:100%]${rawSuf}`,
               ruleId: "dsaf/no-100vw",
               line: ln,
@@ -3492,6 +3501,65 @@ function runSelfTest() {
           `R71 #1 (${label}): patched JSX style expression must remain syntactically valid JS without raw string newlines: ${afterTxt}`
         );
       }
+
+      // Round 72 (#1 @apply with [&_svg{stroke:red}] / url(data:...;...), #2 3-level Tailwind v4 variants):
+      const r72Dir = join(scratch, "r72-apply-tw");
+      mkdirSync(r72Dir, { recursive: true });
+      const r72BraceCss = join(r72Dir, "brace-apply.css");
+      writeFileSync(r72BraceCss, ".btn { @apply [&_svg{stroke:red}]:text-sm transition-all w-[100vw] outline-none; }\n");
+      const r72BraceRes = applyFloorFixes(r72BraceCss, { dryRun: false });
+      assert.equal(r72BraceRes.beforeFloor, 3, "R72 #1: @apply [&_svg{stroke:red}] must not swallow following utilities");
+      assert.equal(r72BraceRes.afterFloor, 0);
+
+      const r72DataUrlCss = join(r72Dir, "dataurl-apply.css");
+      writeFileSync(r72DataUrlCss, ".btn { @apply bg-[url(data:image/svg+xml;utf8,<svg/>)] transition-all w-[100vw] outline-none; }\n");
+      const r72DataUrlRes = applyFloorFixes(r72DataUrlCss, { dryRun: false });
+      assert.equal(r72DataUrlRes.beforeFloor, 3, "R72 #1: @apply url(data:...;...) must not truncate at semicolon");
+      assert.equal(r72DataUrlRes.afterFloor, 0);
+
+      const r72FocusSafeCss = join(r72Dir, "focus-safe.css");
+      writeFileSync(r72FocusSafeCss, ".btn { @apply focus-visible:ring-2 [&_svg{stroke:red}]:text-sm; outline: none; }\n");
+      const r72FocusSafeRes = applyFloorFixes(r72FocusSafeCss, { dryRun: false });
+      assert.equal(r72FocusSafeRes.beforeFloor, 0, "R72 #1: focus-visible:ring-2 before [&_svg{stroke:red}] must keep rule safe");
+      assert.equal(r72FocusSafeRes.patchesApplied, 0);
+
+      const r72DeepVarTsx = join(r72Dir, "deep-variant.tsx");
+      writeFileSync(
+        r72DeepVarTsx,
+        '<div className="supports-(selector(:has(*))):transition-all supports-(selector(:has(*))):w-[100vw] [a[b[c]]]:transition-all" />\n'
+      );
+      const r72DeepRes = applyFloorFixes(r72DeepVarTsx, { dryRun: false });
+      assert.equal(r72DeepRes.beforeFloor, 3, "R72 #2: 3-level Tailwind v4 variants must all be detected");
+      assert.equal(r72DeepRes.afterFloor, 0);
+      assert.equal(
+        readFileSync(r72DeepVarTsx, "utf8"),
+        '<div className="supports-(selector(:has(*))):transition-colors supports-(selector(:has(*))):w-full [a[b[c]]]:transition-colors" />\n'
+      );
+
+      const r72DeepFocusSafeTsx = join(r72Dir, "deep-focus-safe.tsx");
+      writeFileSync(
+        r72DeepFocusSafeTsx,
+        '<button className="supports-(selector(:has(*))):outline-none supports-(selector(:has(*))):focus-visible:ring-2">Go</button>\n'
+      );
+      const r72DeepFocusSafeRes = applyFloorFixes(r72DeepFocusSafeTsx, { dryRun: false });
+      assert.equal(
+        r72DeepFocusSafeRes.beforeFloor,
+        0,
+        "R72 #2: 3-level supports-(selector(:has(*))):focus-visible:ring-2 must cover supports-(selector(:has(*))):outline-none"
+      );
+      assert.equal(r72DeepFocusSafeRes.patchesApplied, 0);
+
+      const r72DeepFocusNakedTsx = join(r72Dir, "deep-focus-naked.tsx");
+      writeFileSync(r72DeepFocusNakedTsx, '<button className="supports-(selector(:has(*))):outline-none">Go</button>\n');
+      const r72DeepFocusNakedRes = applyFloorFixes(r72DeepFocusNakedTsx, { dryRun: false });
+      assert.equal(r72DeepFocusNakedRes.beforeFloor, 1, "R72 #2: 3-level naked supports-(selector(:has(*))):outline-none must fail");
+      assert.equal(r72DeepFocusNakedRes.afterFloor, 0);
+
+      const r72DeepBracketNakedTsx = join(r72Dir, "deep-bracket-naked.tsx");
+      writeFileSync(r72DeepBracketNakedTsx, '<button className="[a[b[c]]]:outline-none">Go</button>\n');
+      const r72DeepBracketNakedRes = applyFloorFixes(r72DeepBracketNakedTsx, { dryRun: false });
+      assert.equal(r72DeepBracketNakedRes.beforeFloor, 1, "R72 #2: 3-level naked [a[b[c]]]:outline-none must fail");
+      assert.equal(r72DeepBracketNakedRes.afterFloor, 0);
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

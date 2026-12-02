@@ -2070,8 +2070,48 @@ function selectLightDarkBranches(cssStr, mode) {
   return cur;
 }
 
-function extractPointerValue(ref, byPath, mode = null) {
-  const info = resolveJsonPointerRef(ref, byPath);
+function resolveModeScopedJsonPointerRef(ref, byPath, pickModeTarget, stack = []) {
+  if (typeof ref === "string" && ref.startsWith("#/") && typeof pickModeTarget === "function") {
+    const segs = ref
+      .slice(2)
+      .split("/")
+      .filter(Boolean)
+      .map((p) => p.replaceAll("~1", "/").replaceAll("~0", "~"));
+    for (let i = segs.length; i > 0; i--) {
+      const rawCandidate = segs.slice(0, i).filter((seg) => seg !== "$root").join(".");
+      if (!rawCandidate) continue;
+      const modeTarget = pickModeTarget(rawCandidate);
+      const candidates = [];
+      if (modeTarget) candidates.push(modeTarget);
+      if (byPath.has(rawCandidate) && !stack.includes(rawCandidate) && rawCandidate !== modeTarget) {
+        candidates.push(rawCandidate);
+      }
+      for (const cand of candidates) {
+        const tok = byPath.get(cand);
+        const rest = segs.slice(i);
+        if (rest.length === 0) {
+          return { valid: true, path: cand, subPath: [], extSubPath: null };
+        }
+        if (rest[0] === "$value" || rest[0] === "value") {
+          const sub = rest.slice(1);
+          if (sub.length === 0) return { valid: true, path: cand, subPath: [], extSubPath: null };
+          const trav = traversePointerSubPath(tok?.value, sub);
+          if (trav.found) return { valid: true, path: cand, subPath: sub, extSubPath: null };
+          continue;
+        }
+        if (rest[0] === "$extensions" || rest[0] === "extensions") {
+          const sub = rest.slice(1);
+          const trav = traversePointerSubPath(tok?.rawExtensions, sub);
+          if (trav.found) return { valid: true, path: cand, subPath: [], extSubPath: sub };
+        }
+      }
+    }
+  }
+  return resolveJsonPointerRef(ref, byPath);
+}
+
+function extractPointerValue(ref, byPath, mode = null, resolvedInfo = null) {
+  const info = resolvedInfo || resolveJsonPointerRef(ref, byPath);
   if (!info.valid || !info.path) return undefined;
   const tTok = byPath.get(info.path);
   if (!tTok) return undefined;
@@ -2148,10 +2188,10 @@ function resolveColorToCssExpr(val, byPath, stack = [], mode = null) {
   }
   if (val && typeof val === "object") {
     if (val.$ref) {
-      const ptrInfo = resolveJsonPointerRef(val.$ref, byPath);
+      const ptrInfo = resolveModeScopedJsonPointerRef(val.$ref, byPath, pickModeTarget, stack);
       if (ptrInfo.valid && ptrInfo.path && !stack.includes(ptrInfo.path)) {
         if (ptrInfo.subPath.length > 0 || ptrInfo.extSubPath) {
-          const subVal = extractPointerValue(val.$ref, byPath, mode);
+          const subVal = extractPointerValue(val.$ref, byPath, mode, ptrInfo);
           return subVal != null ? resolveColorToCssExpr(subVal, byPath, [...stack, ptrInfo.path], mode) : null;
         }
         const pt = pickModeTarget(ptrInfo.path);
@@ -2279,10 +2319,10 @@ function resolveColorRgba(val, byPath, stack = [], mode = null) {
   }
   if (val && typeof val === "object") {
     if (val.$ref) {
-      const ptrInfo = resolveJsonPointerRef(val.$ref, byPath);
+      const ptrInfo = resolveModeScopedJsonPointerRef(val.$ref, byPath, pickModeTarget, stack);
       if (ptrInfo.valid && ptrInfo.path && !stack.includes(ptrInfo.path)) {
         if (ptrInfo.subPath.length > 0 || ptrInfo.extSubPath) {
-          const subVal = extractPointerValue(val.$ref, byPath, mode);
+          const subVal = extractPointerValue(val.$ref, byPath, mode, ptrInfo);
           return subVal != null ? resolveColorRgba(subVal, byPath, [...stack, ptrInfo.path], mode) : null;
         }
         const pt = pickModeTarget(ptrInfo.path);
@@ -8862,6 +8902,58 @@ function runSelfTest() {
       const r71Scan = scanTarget(r71Dir);
       assert.equal(r71Scan.drift.hardcodedColorHits, 2, "R71 #2-#4: only #ff0000 inside dangerouslySetInnerHTML and #00ff00 after /* --x: */ must report");
       assert.equal(r71Scan.drift.importantOverrides, 1, "R71 #2/#4: only real !important inside dangerouslySetInnerHTML must report");
+
+      // Round 72 (#3 mode-scoped JSON Pointer $ref tokens must resolve during Light/Dark contrast analysis):
+      const r72SplitDir = join(scratch, "r72-ptr-modes");
+      mkdirSync(join(r72SplitDir, "tokens"), { recursive: true });
+      writeFileSync(
+        join(r72SplitDir, "tokens/light.tokens.json"),
+        JSON.stringify({ palette: { bg: { $type: "color", $value: "#ffffff" }, fg: { $type: "color", $value: "#111111" } } })
+      );
+      writeFileSync(
+        join(r72SplitDir, "tokens/dark.tokens.json"),
+        JSON.stringify({ palette: { bg: { $type: "color", $value: "#09090b" }, fg: { $type: "color", $value: "#18181b" } } })
+      );
+      writeFileSync(
+        join(r72SplitDir, "tokens/semantic.tokens.json"),
+        JSON.stringify({
+          surface: {
+            bg: { $type: "color", $ref: "#/palette/bg" },
+            tint: { $type: "color", $value: "color-mix(in oklch, {surface.bg} 80%, #000000 20%)" },
+          },
+          text: { fg: { $type: "color", $value: { $ref: "#/palette/fg/$value" } } },
+        })
+      );
+      const r72Scan = scanTarget(r72SplitDir);
+      assert.ok(r72Scan.dtcgModes.contrast.pairsEvaluated >= 2, "R72 #3: mode-scoped $ref tokens must evaluate contrast pairs");
+      assert.ok(r72Scan.dtcgModes.contrast.wcagFailures >= 1, "R72 #3: dark-mode #18181b on #09090b via $ref must fail WCAG");
+      assert.ok(
+        r72Scan.ciFindings.active.some((f) => f.ruleId === "dsaf/dtcg-contrast-fail"),
+        "R72 #3: mode-scoped $ref contrast fail must emit dsaf/dtcg-contrast-fail Floor finding"
+      );
+
+      const r72SingleTree = {
+        light: {
+          palette: {
+            bg: { $type: "color", $value: { colorSpace: "srgb", components: [1, 1, 1], hex: "#ffffff" } },
+            fg: { $type: "color", $value: "#111111" },
+          },
+        },
+        dark: {
+          palette: {
+            bg: { $type: "color", $value: { colorSpace: "srgb", components: [0.035, 0.035, 0.043], hex: "#09090b" } },
+            fg: { $type: "color", $value: "#18181b" },
+          },
+        },
+        surface: { bg: { $type: "color", $ref: "#/palette/bg/$value/hex" } },
+        text: { fg: { $type: "color", $ref: "#/palette/fg" } },
+        loop: { a: { $type: "color", $ref: "#/loop/b" }, b: { $type: "color", $ref: "#/loop/a" } },
+      };
+      const r72SingleModes = analyzeDtcgModesAndContrast(r72SingleTree);
+      assert.ok(r72SingleModes.contrast.pairsEvaluated >= 2);
+      assert.ok(r72SingleModes.contrast.wcagFailures >= 1, "R72 #3: single-file mode-scoped $ref with $value/hex must catch dark contrast fail");
+      const r72Map = new Map(flattenTokens(r72SingleTree).map((t) => [t.path, t]));
+      assert.equal(resolveColorRgba({ $ref: "#/loop/a" }, r72Map, ["loop.a"], "dark"), null, "R72 #3: cyclic $ref must terminate cleanly with null");
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");
