@@ -1171,6 +1171,14 @@ function hasUntokenizedColorFnExpr(norm) {
       continue;
     }
     if (fnName === "color-mix" && (!/^in\\s+[a-z0-9-]+\\b/i.test(innerFn) || !innerFn.includes(","))) continue;
+    if (
+      fnName !== "color" &&
+      fnName !== "color-mix" &&
+      fnName !== "light-dark" &&
+      !/(?:\\d|from\\s+|none\\b|calc\\(|var\\()/i.test(innerFn)
+    ) {
+      continue;
+    }
     cur = i;
     fnRe.lastIndex = cur;
     if (!isTokenizedColorFnExpr(full)) return true;
@@ -13257,6 +13265,32 @@ export const Logo = () => (
       );
       const r92WaivedRes = runGate(checker, r92WaivedOk, { DSAF_MAX_HARDCODED_COLORS: "0" });
       assert.equal(r92WaivedRes.status, 0, `R92 A3-M1 negative waived: ${r92WaivedRes.stdout}`);
+
+      // Round 93 A3-L1: hasUntokenizedColorFnExpr must match style-scanner / hook filter for symbolic args
+      for (const [label, fn, cls] of [
+        ["symbolic rgb", "r93-sym-rgb.tsx", "bg-[rgb(x,y,z)]"],
+        ["symbolic hsl", "r93-sym-hsl.tsx", "bg-[hsl(token)]"],
+        ["symbolic oklch", "r93-sym-oklch.tsx", "bg-[oklch(l_c_h)]"],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, `export const Ok = () => <div className="${cls}" />;\n`);
+        const res = runGate(checker, fp, { DSAF_MAX_TW_ARBITRARY: "0", DSAF_MAX_HARDCODED_COLORS: "0" });
+        assert.equal(res.status, 0, `R93 A3-L1 allowed (${label}): ${res.stdout}`);
+        assert.match(res.stdout, /twArbitrary=0\b/);
+      }
+
+      for (const [label, fn, cls] of [
+        ["numeric rgb", "r93-bad-rgb.tsx", "bg-[rgb(255,0,0)]"],
+        ["numeric oklch", "r93-bad-oklch.tsx", "bg-[oklch(0.6_0.2_240)]"],
+        ["hex light-dark", "r93-bad-ld.tsx", "bg-[light-dark(#fff,#000)]"],
+        ["named light-dark", "r93-bad-ld-named.tsx", "bg-[light-dark(red,blue)]"],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, `export const Bad = () => <div className="${cls}" />;\n`);
+        const res = runGate(checker, fp, { DSAF_MAX_TW_ARBITRARY: "0", DSAF_MAX_HARDCODED_COLORS: "0" });
+        assert.equal(res.status, 1, `R93 A3-L1 flagged (${label}): ${res.stdout}`);
+        assert.match(res.stdout, /twArbitrary=1\b/, `R93 A3-L1 flagged (${label}): expected twArbitrary=1, got ${res.stdout}`);
+      }
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

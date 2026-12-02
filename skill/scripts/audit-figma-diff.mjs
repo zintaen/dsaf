@@ -2596,7 +2596,7 @@ function isRootDarkSelectorHeader(hdr, parentIsRoot = false) {
 }
 
 function extractSplitCssText(cssText) {
-  const cleaned = stripCommentsPreservingLines(cssText, { allowJsx: false });
+  const cleaned = stripCommentsPreservingLines(cssText, { allowJsx: false, isCssOnly: true });
   const rootOut = [];
   const scopedOut = [];
   const darkRootOut = [];
@@ -2950,7 +2950,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
     if (
       Object.prototype.hasOwnProperty.call(obj, "$value") ||
       typeof obj.$ref === "string" ||
-      isW3cStructuredValueObj(obj) ||
+      (isW3cStructuredValueObj(obj) && !hasNestedTokenDescendant(obj)) ||
       (Boolean(getExtModes(obj)) && !hasNonMetaObjectChild(obj))
     ) {
       return true;
@@ -8120,6 +8120,69 @@ function runSelfTest() {
       assert.equal(r90RevModeCmp.summary.designOnlyCount, 0);
       assert.equal(r90RevModeCmp.summary.codeOnlyCount, 0);
       assert.equal(r90RevModeCmp.summary.valueDriftCount, 0);
+    }
+
+    // Round 93 A2-M1 (CSS-only comment scan) & A2-L1 (split DTCG shadow/transition group merging)
+    {
+      const r93Dir = join(scratch, "r93-diff");
+      mkdirSync(r93Dir, { recursive: true });
+
+      const r93Css1 = join(r93Dir, "contraction.css");
+      writeFileSync(r93Css1, '.a { content: "a" \'90s /* icons\'; }\n:root { --brand: #112233; }\n');
+      assert.equal(loadDefinedTokens(r93Css1).get("brand"), "#112233", "R93 A2-M1: CSS contraction must not break comment scan");
+
+      const r93Css2 = join(r93Dir, "slash.css");
+      writeFileSync(r93Css2, ":root { --sep: /; --bg: 'a/ /*'; }\n:root { --brand: #112233; }\n");
+      assert.equal(loadDefinedTokens(r93Css2).get("brand"), "#112233", "R93 A2-M1: CSS slash value must not trigger JS regex mode");
+
+      const r93Scss = join(r93Dir, "interp.scss");
+      writeFileSync(r93Scss, ".card { font: #{$x} / 1.5 'a/ /*'; }\n:root { --brand: #223344; }\n");
+      assert.equal(loadDefinedTokens(r93Scss).get("brand"), "#223344", "R93 A2-M1: SCSS interpolation slash must not trigger JS regex mode");
+
+      const r93ShadowDir = join(r93Dir, "split-shadows");
+      mkdirSync(r93ShadowDir, { recursive: true });
+      writeFileSync(
+        join(r93ShadowDir, "shadows-base.tokens.json"),
+        JSON.stringify({
+          shadow: {
+            card: {
+              offsetX: { $type: "dimension", $value: "0px" },
+              offsetY: { $type: "dimension", $value: "4px" },
+              color: { $type: "color", $value: "#000000" },
+            },
+          },
+        })
+      );
+      writeFileSync(
+        join(r93ShadowDir, "shadows-blur.tokens.json"),
+        JSON.stringify({
+          shadow: {
+            card: {
+              blur: { $type: "dimension", $value: "12px" },
+            },
+          },
+        })
+      );
+      const r93ShadowDef = loadDefinedTokens(r93ShadowDir);
+      assert.equal(r93ShadowDef.get("shadow.card.offset.x"), "0px");
+      assert.equal(r93ShadowDef.get("shadow.card.offset.y"), "4px");
+      assert.equal(r93ShadowDef.get("shadow.card.color"), "#000000");
+      assert.equal(r93ShadowDef.get("shadow.card.blur"), "12px", "R93 A2-L1: split shadow group must merge blur token");
+
+      const r93FlatShadow = join(r93Dir, "flat-shadow.tokens.json");
+      writeFileSync(
+        r93FlatShadow,
+        JSON.stringify({
+          shadow: {
+            flat: {
+              offsetX: { value: 0, unit: "px" },
+              offsetY: { value: 4, unit: "px" },
+              color: { colorSpace: "srgb", components: [0, 0, 0] },
+            },
+          },
+        })
+      );
+      assert.ok(loadDefinedTokens(r93FlatShadow).has("shadow.flat"), "R93 A2-L1 negative: unwrapped structured shadow leaf must remain flat token");
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");
