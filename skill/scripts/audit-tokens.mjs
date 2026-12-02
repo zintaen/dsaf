@@ -1194,14 +1194,12 @@ export function labToSrgb(L, a, b) {
 }
 
 function hwbToSrgbFloat(hDeg, wPct, bPct) {
-  const w = Math.max(0, wPct);
-  const b = Math.max(0, bPct);
-  if (w + b >= 1) {
-    const v = clamp01(w / (w + b));
+  if (wPct + bPct >= 1) {
+    const v = wPct / (wPct + bPct);
     return [v, v, v];
   }
   const base = hslToSrgbFloat(hDeg, 1, 0.5);
-  return base.map((c) => clamp01(c * (1 - w - b) + w));
+  return base.map((c) => c * (1 - wPct - bPct) + wPct);
 }
 
 export function hwbToSrgb(hDeg, wPct, bPct) {
@@ -4074,6 +4072,23 @@ export function scanTarget(targetPath, options = {}) {
       const relPath = relative(ciFs ? rootReal.toLowerCase() : rootReal, ciFs ? candidateReal.toLowerCase() : candidateReal);
       return relPath === "" || (!(relPath === ".." || relPath.startsWith(`..${sep}`)) && !isAbsolute(relPath));
     };
+    const testVendorSkipRe =
+      /(\.test\.|\.spec\.|__tests__\/|(^|\/)(?:tests?|fixtures|__fixtures__|_audit|_vendor|storybook-static|src-tauri\/target)\/|\.min\.(css|js)$|\.bundle\.(css|js|mjs)$|(^|\/)(public\/assets|static\/chunks|vendor|ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)\/)/i;
+    const demoSkipRe = /(^|\/)(?:demos?|demo\d+|examples?|samples?|docs\/status)\//i;
+    const isExcludedTokenRel = (relPath, isDirEntry = false, countDemoSkip = false) => {
+      const norm = String(relPath || "").replace(/\\/g, "/").replace(/\/+$/, "");
+      if (!norm || norm === ".") return false;
+      const segs = norm.split("/").filter(Boolean);
+      const dirSegs = isDirEntry ? segs : segs.slice(0, -1);
+      if (dirSegs.some((seg) => SKIP_DIRS.has(seg) || seg.startsWith("."))) return true;
+      const probe = isDirEntry ? `${norm}/` : norm;
+      if (testVendorSkipRe.test(probe)) return true;
+      if (!isDirEntry && !options.includeDemos && demoSkipRe.test(probe)) {
+        if (countDemoSkip) demoFilesSkipped.push(norm);
+        return true;
+      }
+      return false;
+    };
     const visitedDirs = new Set();
     function walk(dir) {
       const realDir = safeReal(dir);
@@ -4086,8 +4101,10 @@ export function scanTarget(targetPath, options = {}) {
         const full = join(dir, entry.name);
         let isDir = entry.isDirectory();
         let isFile = entry.isFile();
+        let resolvedEntry = null;
         if (entry.isSymbolicLink()) {
-          if (!isInsideRoot(safeReal(full))) continue;
+          resolvedEntry = safeReal(full);
+          if (!isInsideRoot(resolvedEntry)) continue;
           try {
             const fst = statSync(full);
             isDir = fst.isDirectory();
@@ -4097,20 +4114,22 @@ export function scanTarget(targetPath, options = {}) {
           }
         }
         if (isDir) {
-          if (!entry.name.startsWith(".")) walk(full);
+          if (entry.name.startsWith(".")) continue;
+          const dirRel = relative(resolved, full).replace(/\\/g, "/");
+          if (isExcludedTokenRel(dirRel, true, false)) continue;
+          const realEntryDir = resolvedEntry || safeReal(full);
+          if (!isInsideRoot(realEntryDir)) continue;
+          const realDirRel = relative(rootReal, realEntryDir).replace(/\\/g, "/");
+          if (isExcludedTokenRel(realDirRel, true, false)) continue;
+          walk(full);
           continue;
         }
         if (!isFile) continue;
         const rel = relative(resolved, full).replace(/\\/g, "/");
-        if (
-          /(\.test\.|\.spec\.|__tests__\/|(^|\/)(?:tests?|fixtures|__fixtures__|_audit|_vendor|storybook-static|src-tauri\/target)\/|\.min\.(css|js)$|\.bundle\.(css|js|mjs)$|(^|\/)(public\/assets|static\/chunks|vendor|ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)\/)/i.test(
-            rel
-          )
-        ) {
-          continue;
-        }
-        if (!options.includeDemos && /(^|\/)(?:demos?|demo\d+|examples?|samples?|docs\/status)\//i.test(rel)) {
-          demoFilesSkipped.push(rel);
+        const realFile = resolvedEntry || safeReal(full);
+        if (!isInsideRoot(realFile)) continue;
+        const realRel = relative(rootReal, realFile).replace(/\\/g, "/");
+        if (isExcludedTokenRel(rel, false, true) || isExcludedTokenRel(realRel, false, false)) {
           continue;
         }
         const lower = entry.name.toLowerCase();
@@ -4849,7 +4868,7 @@ export function scanTarget(targetPath, options = {}) {
     }
     hardcodedColorHits += fileColorDrift;
 
-    const impSurface = extractImportantStyleSurfacePreservingLines(linePreservingNonVar, isStyle, markupOpts || {});
+    const impSurface = maskCssUrlsPreservingLines(extractImportantStyleSurfacePreservingLines(linePreservingNonVar, isStyle, markupOpts || {}));
     const impMatches = impSurface.match(/!\s*important\b/gi) || [];
     importantCount += impMatches.length;
     for (const m of impSurface.matchAll(/!\s*important\b/gi)) {
@@ -8530,6 +8549,42 @@ function runSelfTest() {
       writeFileSync(join(r67RealDir, "real.tsx"), 'export const R = () => <div style={{ color: "#ff00aa" }} />;\n');
       const r67RealScan = scanTarget(r67RealDir);
       assert.equal(r67RealScan.drift.hardcodedColorHits, 1, "R67 #6: real inline style hardcoded color must still report");
+    }
+
+    // Round 68 (#6 CSS Color 4 negative whiteness/blackness hwb() precision, #3 symlink exclusion parity, #4 url(!important) parity)
+    {
+      assert.deepEqual(
+        parseCssColorToRgba("hwb(30 -20% 50%)"),
+        [127, 38, 0, 1],
+        "R68 #6: hwb(30 -20% 50%) must not prematurely clamp negative whiteness"
+      );
+      assert.deepEqual(
+        parseCssColorToRgba("hwb(30 50% -30%)"),
+        [255, 230, 128, 1],
+        "R68 #6: hwb(30 50% -30%) must not prematurely clamp negative blackness"
+      );
+      assert.deepEqual(
+        parseCssColorToRgba("color-mix(in srgb, hwb(0 -20% 0%) 50%, rgb(50% 50% 50%))"),
+        [191, 38, 38, 1],
+        "R68 #6: color-mix with negative-whiteness hwb() must interpolate unclipped channel"
+      );
+      assert.deepEqual(
+        parseCssColorToRgba("color-mix(in srgb, hwb(0 -20% -20%) 50%, rgb(50% 50% 50%))"),
+        [217, 38, 38, 1],
+        "R68 #6: color-mix with negative whiteness and blackness hwb() must resolve [217,38,38,1]"
+      );
+
+      const r68Dir = join(scratch, "r68-parity");
+      mkdirSync(join(r68Dir, "node_modules/pkg"), { recursive: true });
+      mkdirSync(join(r68Dir, "src"), { recursive: true });
+      writeFileSync(join(r68Dir, "node_modules/pkg/ui.css"), ".bad { color: #ff00aa !important; }\n");
+      symlinkSync(join(r68Dir, "node_modules/pkg"), join(r68Dir, "src/vendor-link"));
+      writeFileSync(join(r68Dir, "src/ok.css"), ".a { background: url(/img?x=!important); }\n");
+      writeFileSync(join(r68Dir, "src/ok.tsx"), 'export const A = () => <div style={{ background: "url(/img?x=!important)" }} />;\n');
+      const r68Scan = scanTarget(r68Dir);
+      assert.equal(r68Scan.filesScanned.uiAndStyle, 2, "R68 #3 parity: internal symlink into node_modules must be excluded");
+      assert.equal(r68Scan.drift.hardcodedColorHits, 0);
+      assert.equal(r68Scan.drift.importantOverrides, 0, "R68 #4 parity: url(/img?x=!important) must not count as importantOverride");
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

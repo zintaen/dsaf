@@ -1536,7 +1536,9 @@ async function auditLiveInteractions(page, themeToggleSelector = null) {
   for (const t of tabs) {
     const isOrig = await t
       .evaluate((el) => {
-        if (el.disabled || el.getAttribute("aria-disabled") === "true") return false;
+        if (Boolean(el.disabled) || Boolean(el.matches?.(":disabled")) || Boolean(el.closest?.('[inert], [aria-disabled="true"]'))) {
+          return false;
+        }
         return el.getAttribute("aria-selected") === "true";
       })
       .catch(() => false);
@@ -1547,7 +1549,10 @@ async function auditLiveInteractions(page, themeToggleSelector = null) {
     if (!(await tab.isVisible().catch(() => false))) continue;
     const meta = await tab
       .evaluate((el) => {
-        const disabled = Boolean(el.disabled) || el.getAttribute("aria-disabled") === "true";
+        const disabled =
+          Boolean(el.disabled) ||
+          Boolean(el.matches?.(":disabled")) ||
+          Boolean(el.closest?.('[inert], [aria-disabled="true"]'));
         let externalNav = false;
         if (el.tagName === "A") {
           if (el.getAttribute("target") === "_blank") externalNav = true;
@@ -1611,7 +1616,9 @@ async function auditLiveInteractions(page, themeToggleSelector = null) {
   // 2. Probe first visible collapsed <details> summary
   let detSummary = null;
   for (const h of await page.$$("details:not([open]) > summary")) {
-    if (await h.isVisible().catch(() => false)) {
+    if (!(await h.isVisible().catch(() => false))) continue;
+    const isInert = await h.evaluate((el) => Boolean(el.closest?.('[inert], [aria-disabled="true"]'))).catch(() => false);
+    if (!isInert) {
       detSummary = h;
       break;
     }
@@ -1640,21 +1647,23 @@ async function auditLiveInteractions(page, themeToggleSelector = null) {
   const toggleSel = themeToggleSelector || "#theme-toggle-btn, [data-theme-toggle]";
   let tog = null;
   for (const h of await page.$$(toggleSel)) {
-    if (await h.isVisible().catch(() => false)) {
-      tog = h;
-      break;
-    }
-  }
-  if (tog) {
-    const canToggle = await tog
+    if (!(await h.isVisible().catch(() => false))) continue;
+    const ok = await h
       .evaluate((el) => {
-        if (el.disabled || el.getAttribute("aria-disabled") === "true") return false;
+        if (Boolean(el.disabled) || Boolean(el.matches?.(":disabled")) || Boolean(el.closest?.('[inert], [aria-disabled="true"]'))) {
+          return false;
+        }
         if (el.tagName === "SELECT") return false;
         const hp = (el.getAttribute("aria-haspopup") || "").toLowerCase();
         return !["menu", "listbox", "dialog"].includes(hp);
       })
       .catch(() => false);
-    if (canToggle) {
+    if (ok) {
+      tog = h;
+      break;
+    }
+  }
+  if (tog) {
       const snapThemeState = () =>
         page.evaluate(() => {
           const root = document.documentElement;
@@ -1705,7 +1714,6 @@ async function auditLiveInteractions(page, themeToggleSelector = null) {
           summary.failures.push("Theme toggle did not restore original theme state after second click");
         }
       } catch {}
-    }
   }
 
   return summary;
@@ -4278,6 +4286,13 @@ async function runSelfTest() {
       mainSrc,
       /cdpShellThemeClicked[\s\S]{0,250}else\s*\{\s*await\s+applyDomThemeFallback\(m\.theme\);/,
       "CDP/default shell theme path in main() must fall back to DOM theme switching"
+    );
+    const liveStart = selfSrc.indexOf("\nasync function auditLiveInteractions(");
+    assert.ok(liveStart > 0 && liveStart < mainStart, "auditLiveInteractions must exist in audit-runtime.mjs");
+    const liveSrc = selfSrc.slice(liveStart, mainStart);
+    assert.ok(
+      (liveSrc.match(/\[inert\],\s*\[aria-disabled="true"\]/g) || []).length >= 4,
+      "R68 #8: auditLiveInteractions must filter [inert] and ancestor [aria-disabled=\"true\"] across tabs, details, and theme toggle"
     );
 
     // Round 15 regressions (R15-A3-01): backdrop-filter must not be conflated with background-image inside opacity group

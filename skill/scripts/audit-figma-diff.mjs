@@ -6671,6 +6671,28 @@ function runSelfTest() {
         false,
         "R67 #10: mismatched embedded light-dark() must still report drift"
       );
+
+      // Round 68 (#6 CSS Color 4 negative whiteness/blackness hwb() precision & color-mix)
+      assert.equal(
+        valuesMatch("color-mix(in srgb, hwb(0 -20% 0%) 50%, rgb(50% 50% 50%))", "#bf2626"),
+        true,
+        "R68 #6: color-mix with negative-whiteness hwb(0 -20% 0%) must equal #bf2626"
+      );
+      assert.equal(
+        valuesMatch("color-mix(in srgb, hwb(0 -20% -20%) 50%, rgb(50% 50% 50%))", "#d92626"),
+        true,
+        "R68 #6: color-mix with negative whiteness & blackness hwb(0 -20% -20%) must equal #d92626"
+      );
+      assert.equal(
+        valuesMatch("hwb(30 -20% 50%)", { colorSpace: "hwb", components: [30, -20, 50] }),
+        true,
+        "R68 #6: out-of-gamut negative-whiteness hwb(30 -20% 50%) must match DTCG hwb object cleanly"
+      );
+      assert.equal(
+        valuesMatch("hwb(30 -20% 50%)", "#804000"),
+        false,
+        "R68 #6: out-of-gamut negative-whiteness hwb must not collapse to clamped sRGB #804000"
+      );
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

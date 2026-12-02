@@ -10701,7 +10701,7 @@ export function scanUiContent(raw, filePath, options = {}) {
         message: `Hardcoded functional color \`${m.text}\` outside token block; bind to \`var(--*)\`.`,
       });
     }
-    const impSurface = extractImportantStyleSurfacePreservingLines(nonVars, isStyle, markupOpts || {});
+    const impSurface = maskCssUrlsPreservingLines(extractImportantStyleSurfacePreservingLines(nonVars, isStyle, markupOpts || {}));
     for (const m of impSurface.matchAll(/!\s*important\b/gi)) {
       findings.push({
         file: filePath,
@@ -10793,6 +10793,19 @@ export function collectUiFiles(targetPath, options = {}) {
     const relPath = relative(ciFs ? rootReal.toLowerCase() : rootReal, ciFs ? candidateReal.toLowerCase() : candidateReal);
     return relPath === "" || (!(relPath === ".." || relPath.startsWith(`..${sep}`)) && !isAbsolute(relPath));
   };
+  const skipDemoDirs = includeDemos ? "" : "|demos?|demo\\d+|examples?|samples?";
+  const skipRe = new RegExp(
+    `(\\.test\\.|\\.spec\\.|__tests__\\/|(?:^|\\/)(?:tests?|fixtures|__fixtures__|storybook-static|_audit|_vendor|vendor|docs\\/status|public\\/assets|static\\/chunks${skipDemoDirs}|ios\\/App\\/App\\/public|android\\/app\\/src\\/main\\/assets\\/public|src-tauri\\/target)\\/|\\.min\\.(?:css|js)$|\\.bundle\\.(?:css|js|mjs)$)`,
+    "i"
+  );
+  const isExcludedRelPath = (relPath, isDirEntry = false) => {
+    const norm = String(relPath || "").replace(/\\/g, "/").replace(/\/+$/, "");
+    if (!norm || norm === ".") return false;
+    const segs = norm.split("/").filter(Boolean);
+    const dirSegs = isDirEntry ? segs : segs.slice(0, -1);
+    if (dirSegs.some((seg) => SKIP_DIRS.has(seg) || seg.startsWith("."))) return true;
+    return isDirEntry ? skipRe.test(`${norm}/`) : skipRe.test(norm);
+  };
   const visitedDirs = new Set();
   function walk(dir) {
     const realDir = safeReal(dir);
@@ -10805,8 +10818,10 @@ export function collectUiFiles(targetPath, options = {}) {
       const full = join(dir, e.name);
       let isDir = e.isDirectory();
       let isFile = e.isFile();
+      let resolvedEntry = null;
       if (e.isSymbolicLink()) {
-        if (!isInsideRoot(safeReal(full))) continue;
+        resolvedEntry = safeReal(full);
+        if (!isInsideRoot(resolvedEntry)) continue;
         try {
           const fst = statSync(full);
           isDir = fst.isDirectory();
@@ -10816,18 +10831,23 @@ export function collectUiFiles(targetPath, options = {}) {
         }
       }
       if (isDir) {
-        if (!e.name.startsWith(".")) walk(full);
+        if (e.name.startsWith(".")) continue;
+        const dirRel = relative(abs, full).replace(/\\/g, "/");
+        if (isExcludedRelPath(dirRel, true)) continue;
+        const realEntryDir = resolvedEntry || safeReal(full);
+        if (!isInsideRoot(realEntryDir)) continue;
+        const realDirRel = relative(rootReal, realEntryDir).replace(/\\/g, "/");
+        if (isExcludedRelPath(realDirRel, true)) continue;
+        walk(full);
         continue;
       }
       if (!isFile) continue;
       if (UI_EXTS.has(extname(e.name).toLowerCase())) {
         const rel = relative(abs, full).replace(/\\/g, "/");
-        const skipDemoDirs = includeDemos ? "" : "|demos?|demo\\d+|examples?|samples?";
-        const skipRe = new RegExp(
-          `(\\.test\\.|\\.spec\\.|__tests__\\/|(?:^|\\/)(?:tests?|fixtures|__fixtures__|storybook-static|_audit|_vendor|vendor|docs\\/status|public\\/assets|static\\/chunks${skipDemoDirs}|ios\\/App\\/App\\/public|android\\/app\\/src\\/main\\/assets\\/public|src-tauri\\/target)\\/|\\.min\\.(?:css|js)$|\\.bundle\\.(?:css|js|mjs)$)`,
-          "i"
-        );
-        if (!skipRe.test(rel)) {
+        const realFile = resolvedEntry || safeReal(full);
+        if (!isInsideRoot(realFile)) continue;
+        const realRel = relative(rootReal, realFile).replace(/\\/g, "/");
+        if (!isExcludedRelPath(rel, false) && !isExcludedRelPath(realRel, false)) {
           out.push({ full, rel });
         }
       }
@@ -14951,6 +14971,39 @@ function runSelfTest() {
         scanUiContent('<div class="btn {ok ? \'outline-none\' : \'\'}">x</div>\n', "a.svelte", { tier: "floor" }).active.length,
         1,
         "R67 #5: Svelte quoted class {expr} interpolation must continue working"
+      );
+
+      // Round 68 (#3 internal directory/leaf symlinks into SKIP_DIRS/skipRe, #4 url(!important))
+      const r68SymDir = join(scratch, "r68-sym-excl");
+      mkdirSync(join(r68SymDir, "node_modules/pkg"), { recursive: true });
+      mkdirSync(join(r68SymDir, "dist/sub"), { recursive: true });
+      mkdirSync(join(r68SymDir, "tests"), { recursive: true });
+      mkdirSync(join(r68SymDir, "src"), { recursive: true });
+      writeFileSync(join(r68SymDir, "node_modules/pkg/ui.css"), ".a { transition: all 0.2s; }\n");
+      writeFileSync(join(r68SymDir, "dist/sub/out.css"), ".b { width: 100vw; }\n");
+      writeFileSync(join(r68SymDir, "tests/t.css"), ".c { outline: none; }\n");
+      writeFileSync(join(r68SymDir, "src/ok.css"), "/* ok */\n");
+      symlinkSync(join(r68SymDir, "node_modules/pkg"), join(r68SymDir, "src/vendor-link"));
+      symlinkSync(join(r68SymDir, "dist/sub"), join(r68SymDir, "src/dist-link"));
+      symlinkSync(join(r68SymDir, "tests"), join(r68SymDir, "src/a-test-link"));
+      symlinkSync(join(r68SymDir, "node_modules/pkg/ui.css"), join(r68SymDir, "src/leaf-link.css"));
+      assert.deepEqual(
+        collectUiFiles(r68SymDir).map((f) => f.rel),
+        ["src/ok.css"],
+        "R68 #3: collectUiFiles must exclude internal symlinks resolving into SKIP_DIRS or skipRe directories"
+      );
+
+      assert.equal(
+        scanUiContent(".a { background: url(/img?x=!important); }\n", "r68ImpUrl.css", { tier: "all" })
+          .active.filter((f) => f.ruleId === "dsaf/important-override").length,
+        0,
+        "R68 #4: url(/img?x=!important) in CSS must not emit dsaf/important-override"
+      );
+      assert.equal(
+        scanUiContent('export const A = () => <div style={{ background: "url(/img?x=!important)" }} />;\n', "r68ImpUrl.tsx", { tier: "all" })
+          .active.filter((f) => f.ruleId === "dsaf/important-override").length,
+        0,
+        "R68 #4: url(/img?x=!important) in JSX style must not emit dsaf/important-override"
       );
     }
 

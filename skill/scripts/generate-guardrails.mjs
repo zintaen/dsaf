@@ -2750,6 +2750,46 @@ function stripCssCustomPropDefs(text, isJsx = false, allowBackticks = isJsx) {
           continue;
         }
         if (vc === "\\n") out.push("\\n");
+        if (
+          (vc === "u" || vc === "U") &&
+          (j === 0 || !/[A-Za-z0-9_$-]/.test(text[j - 1])) &&
+          /^url\\s*\\(/i.test(text.slice(j, j + 16))
+        ) {
+          const openP = text.indexOf("(", j + 3);
+          let uj = openP + 1;
+          let ud = 1;
+          let uq = null;
+          while (uj < text.length && ud > 0) {
+            const uc = text[uj];
+            if (uq) {
+              if (uc === "\\\\" && uj + 1 < text.length) {
+                uj += 2;
+                continue;
+              }
+              if (uc === uq || (uq !== BT && uc === "\\n")) uq = null;
+              uj++;
+              continue;
+            }
+            if (uc === "\\\\" && uj + 1 < text.length) {
+              uj += 2;
+              continue;
+            }
+            if (uc === '"' || uc === "'" || (allowBackticks && isJsx && uc === BT)) {
+              uq = uc;
+              uj++;
+              continue;
+            }
+            if (uc === "(") ud++;
+            else if (uc === ")") ud--;
+            uj++;
+          }
+          if (ud === 0) {
+            for (let uk = j + 1; uk < uj; uk++) if (text[uk] === "\\n") out.push("\\n");
+            vRootLastSig = ")";
+            j = uj;
+            continue;
+          }
+        }
         if (vc === "'") {
           vInS = true;
           vRootLastSig = "'";
@@ -7492,7 +7532,7 @@ if (isStyle) {
       ? nonVarsNoQ.replace(/@apply\\b[^;{}]+/g, (seg) => seg.replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) ? t.replace(/[^\\n]/g, " ") : t)))
       : nonVarsNoQ;
     sHits = countStyleColorsUnwaived([{ text: maskCssNonColorHashes(nonTwCss), baseLine: 1 }], waivedByRule);
-    iHits = countChunksUnwaived([{ text: nonVarsNoQ, baseLine: 1 }], /!\\s*important\\b/gi, "dsaf/important-override", waivedByRule);
+    iHits = countChunksUnwaived([{ text: maskCssUrls(nonVarsNoQ, false), baseLine: 1 }], /!\\s*important\\b/gi, "dsaf/important-override", waivedByRule);
     var twHits = ${checkTailwind} ? countChunksUnwaived(applyChunks, TW_ARB_RE, "dsaf/tailwind-arbitrary", waivedByRule) : 0;
   } else {
     const isMarkupSfc =
@@ -7509,7 +7549,7 @@ if (isStyle) {
     const waivedByRule = collectWaivedReflexLines(
       raw,
       rawComments,
-      fileExt === ".tsx" || fileExt === ".jsx" || fileExt === ".js" || fileExt === ".astro",
+      fileExt === ".tsx" || fileExt === ".jsx" || fileExt === ".js" || fileExt === ".astro" || fileExt === ".svelte",
       fileExt === ".astro"
     );
     const preSvgRanges = findSvgBlockRanges(cleanRaw, isMarkupSfc, fileExt);
@@ -7541,7 +7581,12 @@ if (isStyle) {
         }))
       : styleChunks;
     sHits = countStyleColorsUnwaived(nonTwStyleChunks, waivedByRule);
-    iHits = countChunksUnwaived(importantChunks, /!\\s*important\\b/gi, "dsaf/important-override", waivedByRule);
+    iHits = countChunksUnwaived(
+      importantChunks.map((ch) => ({ ...ch, text: maskCssUrls(ch.text, false) })),
+      /!\\s*important\\b/gi,
+      "dsaf/important-override",
+      waivedByRule
+    );
 
     const twAnalysis = ${checkTailwind}
       ? extractTailwindClassAnalysis(remainder, styleChunks, isMarkupSfc, fileExt)
@@ -11445,6 +11490,45 @@ export const Logo = () => (
       const r67TwEscRealRes = runGate(checker, r67TwEscReal);
       assert.equal(r67TwEscRealRes.status, 1);
       assert.match(r67TwEscRealRes.stdout, /twArbitrary=1\b/, "R67 #1: real arbitrary color after escaped content-[...] must still fail");
+
+      // Round 68 (#1 url(/api?a={|[) in custom prop decls, #2 Svelte {/* dsaf-ignore */}, #4 url(/img?x=!important))
+      for (const [fn, code] of [
+        ["r68CssVarOpenBrace.css", ":root { --x: url(/api?a={); }\n.bad { color: #ff00aa !important; }\n"],
+        ["r68CssVarOpenBrack.css", ".ok { --x: url(/api?a=[); }\n.bad { color: #ff00aa !important; }\n"],
+        ["r68StyledVarOpenBrace.tsx", 'export const C = styled.div`--x: url(/api?a={); color: #ff00aa !important;`;\n'],
+      ]) {
+        const fp = join(r48Dir, fn);
+        writeFileSync(fp, code);
+        const res = runGate(checker, fp);
+        assert.equal(res.status, 1, `R68 #1 (${fn}): rule after url({|[) custom prop must still fail: ${res.stdout}`);
+        assert.match(res.stdout, /styleColors=1\b/, `R68 #1 (${fn}): expected styleColors=1`);
+        assert.match(res.stdout, /important=1\b/, `R68 #1 (${fn}): expected important=1`);
+      }
+
+      const r68SvelteSingle = join(r48Dir, "r68SvelteIgnoreSingle.svelte");
+      writeFileSync(
+        r68SvelteSingle,
+        '{/* dsaf-ignore dsaf/tailwind-arbitrary -- brand canvas color token pending */}\n<div class="bg-[#ff00aa]" />\n'
+      );
+      assert.equal(runGate(checker, r68SvelteSingle).status, 0, "R68 #2: Svelte {/* dsaf-ignore ... */} waiver must apply cleanly");
+
+      const r68SvelteMulti = join(r48Dir, "r68SvelteIgnoreMulti.svelte");
+      writeFileSync(
+        r68SvelteMulti,
+        '{/*\n  dsaf-ignore dsaf/tailwind-arbitrary -- brand canvas color token pending\n*/}\n<div class="bg-[#ff00aa]" />\n'
+      );
+      assert.equal(runGate(checker, r68SvelteMulti).status, 0, "R68 #2: Svelte multiline {/* dsaf-ignore ... */} waiver must apply cleanly");
+
+      for (const [fn, code] of [
+        ["r68ImpUrl.css", ".a { background: url(/img?x=!important); }\n"],
+        ["r68ImpUrl.html", '<div style="background: url(/img?x=!important)"></div>\n'],
+        ["r68ImpUrl.tsx", 'export const A = () => <div style={{ background: "url(/img?x=!important)" }} />;\n'],
+      ]) {
+        const fp = join(r48Dir, fn);
+        writeFileSync(fp, code);
+        const res = runGate(checker, fp);
+        assert.equal(res.status, 0, `R68 #4 (${fn}): url(/img?x=!important) must stay clean: ${res.stdout}`);
+      }
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

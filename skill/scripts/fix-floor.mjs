@@ -1709,6 +1709,23 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   };
 }
 
+function hasSymlinkSegmentWithinRoot(rootDir, candidatePath) {
+  const absRoot = resolve(rootDir);
+  const absCand = resolve(candidatePath);
+  const relNorm = relative(absRoot, absCand).replace(/\\/g, "/");
+  if (!relNorm || relNorm === ".." || relNorm.startsWith("../") || isAbsolute(relNorm)) return false;
+  let cur = absRoot;
+  for (const seg of relNorm.split("/").filter(Boolean)) {
+    cur = join(cur, seg);
+    try {
+      if (lstatSync(cur).isSymbolicLink()) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function planFloorFixes(target = ".", options = {}) {
   const absTarget = resolve(target);
   const startDir = existsSync(absTarget) && statSync(absTarget).isFile() ? dirname(absTarget) : absTarget;
@@ -1773,14 +1790,12 @@ export function planFloorFixes(target = ".", options = {}) {
     if (!existsSync(absFile) || !statSync(absFile).isFile()) continue;
     const realFile = canonPathSimple(absFile);
     const escapesTargetRoot = targetIsDir && !isWithinRootDir(rootCheckBase, realFile);
-    if (lst.isSymbolicLink() || realFile !== resolve(canonPathSimple(dirname(absFile)), basename(absFile))) {
-      // Fall through to detailed symlink checks below when a symlink is involved (either leaf or ancestor)
-    }
+    const traversesSymlink = lst.isSymbolicLink() || (targetIsDir && hasSymlinkSegmentWithinRoot(rootCheckBase, absFile));
     const checkProtect = (cand) =>
       !options.ignoreProtected &&
       [...rootContexts, ...getRulesContextsForDir(dirname(cand))].some((ctx) => isProtectedPath(cand, ctx));
     const isProtected = checkProtect(absFile) || checkProtect(realFile);
-    if (isProtected || escapesTargetRoot || lst.isSymbolicLink()) {
+    if (isProtected || escapesTargetRoot || traversesSymlink) {
       const reason = isProtected
         ? "protectedFiles match in .dsaf/rules.json"
         : escapesTargetRoot
@@ -1848,8 +1863,10 @@ export function applyFloorFixes(target = ".", options = {}) {
       throw err;
     }
   };
+  const targetIsDir = existsSync(plan.target) && statSync(plan.target).isDirectory();
+  const rootCheckBase = targetIsDir ? plan.target : dirname(plan.target);
   for (const fp of plan.files) {
-    if (lstatSync(fp.file).isSymbolicLink()) {
+    if (lstatSync(fp.file).isSymbolicLink() || (targetIsDir && hasSymlinkSegmentWithinRoot(rootCheckBase, fp.file))) {
       throw new Error(`Refusing to overwrite symlinked file: ${fp.file}`);
     }
     if (options.backup) {
@@ -3361,6 +3378,30 @@ function runSelfTest() {
       const r67NsRes = applyFloorFixes(r67NonSvelte, { dryRun: false });
       assert.equal(r67NsRes.beforeFloor, 1, "R67 #5: non-Svelte quoted class containing { must not drop utilities");
       assert.equal(r67NsRes.afterFloor, 0);
+
+      // Round 68 (#3 internal directory symlinks into SKIP_DIRS or ancestor symlink directories must never mutate targets)
+      const r68VendorSymDir = join(r67Dir, "vendor-sym");
+      mkdirSync(join(r68VendorSymDir, "node_modules/pkg"), { recursive: true });
+      mkdirSync(join(r68VendorSymDir, "src"), { recursive: true });
+      const vendorUiCss = join(r68VendorSymDir, "node_modules/pkg/ui.css");
+      const srcOkCss = join(r68VendorSymDir, "src/ok.css");
+      writeFileSync(vendorUiCss, ".a { transition: all 0.2s; }\n");
+      writeFileSync(srcOkCss, ".b { transition: all 0.2s; }\n");
+      symlinkSync(join(r68VendorSymDir, "node_modules/pkg"), join(r68VendorSymDir, "src/vendor-link"));
+      const r68VendorRes = applyFloorFixes(r68VendorSymDir, { dryRun: false });
+      assert.equal(r68VendorRes.filesModified, 1, "R68 #3: applyFloorFixes must patch only src/ok.css and skip symlinked node_modules");
+      assert.equal(readFileSync(vendorUiCss, "utf8"), ".a { transition: all 0.2s; }\n", "R68 #3: node_modules target must stay untouched");
+
+      const r68AliasDir = join(r67Dir, "alias-sym");
+      mkdirSync(join(r68AliasDir, "src/real"), { recursive: true });
+      const aliasTargetCss = join(r68AliasDir, "src/real/sub.css");
+      writeFileSync(aliasTargetCss, ".r { transition: all 0.2s; }\n");
+      symlinkSync(join(r68AliasDir, "src/real"), join(r68AliasDir, "src/a-alias"));
+      const r68AliasRes = applyFloorFixes(r68AliasDir, { dryRun: false });
+      assert.equal(r68AliasRes.filesModified, 0, "R68 #3: ancestor symlink traversal inside target root must be refused");
+      assert.equal(r68AliasRes.protectedSkipped.length, 1);
+      assert.match(r68AliasRes.protectedSkipped[0].reason, /symlink/i);
+      assert.equal(readFileSync(aliasTargetCss, "utf8"), ".r { transition: all 0.2s; }\n", "R68 #3: symlink target must remain unmodified");
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

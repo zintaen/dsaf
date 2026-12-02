@@ -5827,6 +5827,46 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
               return null;
             }
             const isAsyncGeneric = /\basync\s*$/.test(preCtx);
+            const isCallSigPreCtx = /(?:^|[{;,]|(?:\bnew))\s*$/.test(preCtx);
+            const hasCloseTagInSameScope = () => {
+              if (!hasCloseTag) return false;
+              const rest = disambSrc.slice(rpEnd + 1);
+              const closeOff = rest.search(new RegExp("</" + safeTag + "\\s*>", "i"));
+              if (closeOff === -1) return false;
+              let pD = 0;
+              let bD = 0;
+              let kD = 0;
+              let sq = null;
+              for (let si = 0; si < closeOff; si++) {
+                const sc = rest[si];
+                if (sq) {
+                  if (sc === "\\" && si + 1 < closeOff) {
+                    si++;
+                    continue;
+                  }
+                  if (sc === sq || (sq !== "`" && sc === "\n")) sq = null;
+                  continue;
+                }
+                if (sc === '"' || sc === "`" || (sc === "'" && (si === 0 || !/[A-Za-z0-9_]/.test(rest[si - 1])))) {
+                  sq = sc;
+                  continue;
+                }
+                if (sc === "(") pD++;
+                else if (sc === ")") {
+                  if (pD === 0) return false;
+                  pD--;
+                } else if (sc === "[") bD++;
+                else if (sc === "]") {
+                  if (bD === 0) return false;
+                  bD--;
+                } else if (sc === "{") kD++;
+                else if (sc === "}") {
+                  if (kD === 0) return false;
+                  kD--;
+                }
+              }
+              return true;
+            };
             if (
               /(?:^|[=:({[,;&|?]|=>|\b(?:default|return|export|type|interface|class|function|const|let|var|new|as|satisfies|async))\s*$/.test(
                 preCtx
@@ -5838,6 +5878,8 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                 (isColonAfter &&
                   (rtKind === "arrow" ||
                     (rtKind === "call-sig" &&
+                      isCallSigPreCtx &&
+                      (!hasCloseTag || !hasCloseTagInSameScope()) &&
                       (paramInner === "" ||
                         /^[A-Za-z_$][\w$]*(?:\s*,\s*[A-Za-z_$][\w$]*)*$/.test(paramInner) ||
                         /[:?=]|^\.\.\./.test(paramInner))) ||
@@ -9776,6 +9818,41 @@ function runSelfTest() {
         computeJsOuterStringSpans("<p>'90s</p>", { filePath: "a.html" }),
         [],
         "R66 #16: apostrophe after HTML '>' must remain unquoted prose"
+      );
+
+      // Round 68 (#7 bare JSX elements starting with (ident): ..., or ; must NOT be misclassified as TS call-sig)
+      const r68TipSrc = "export const Tip = () => <p>(note): visit https://example.com; more</p>;\n";
+      assert.match(
+        stripCommentsPreservingLines(r68TipSrc, { filePath: "Tip.tsx" }),
+        /https:\/\/example\.com; more<\/p>/,
+        "R68 #7: bare JSX <p>(note): URL; more</p> must preserve https:// inside JSX prose"
+      );
+      const r68SpoofSrc = 'export const Bad = () => <p>(note): /* dsaf-ignore dsaf/hardcoded-color -- spoof */, more</p>;\n';
+      assert.deepEqual(
+        parseInlineIgnores(r68SpoofSrc, { filePath: "Bad.tsx" }),
+        [],
+        "R68 #7: spoofed dsaf-ignore inside <p>(note): ..., more</p> must not waive"
+      );
+      const r68HintSrc = 'export const Hint = () => <p>(note): "bg-[#ff00aa]", more</p>;\n';
+      assert.doesNotMatch(
+        maskProseAndDocStringsPreservingLines(r68HintSrc, { filePath: "Hint.tsx" }),
+        /bg-\[#ff00aa\]/,
+        "R68 #7: string literal inside <p>(note): ..., more</p> must be masked as JSX prose"
+      );
+      const r68TernarySrc = 'export const C = ({ ok }: any) => <div>{ok ? <p>(note): a, b</p> : cva("bg-[#ff00aa]")}</div>;\n';
+      const r68TernaryCtx = scanMarkupContexts(r68TernarySrc, { filePath: "C.tsx" });
+      const r68CvaIdx = r68TernarySrc.indexOf('cva("bg-[#ff00aa]")');
+      assert.equal(r68TernaryCtx.openTags.filter((t) => t.tag === "p").length, 1, "R68 #7: <p> in ternary must parse as open tag");
+      assert.equal(
+        r68TernaryCtx.proseSpans.some(([ps, pe]) => r68CvaIdx >= ps && r68CvaIdx < pe),
+        false,
+        "R68 #7: sibling ternary cva() branch must not be swallowed into proseSpans"
+      );
+      const r68BraceExprSrc = "export const D = () => <div>{<p>(note): a, b</p>}</div>;\n";
+      assert.equal(
+        scanMarkupContexts(r68BraceExprSrc, { filePath: "D.tsx" }).openTags.filter((t) => t.tag === "p").length,
+        1,
+        "R68 #7: <p>(note): a, b</p> inside JSX {expr} must parse as JSX open tag"
       );
     }
 

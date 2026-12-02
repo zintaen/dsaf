@@ -317,7 +317,7 @@ function validateMergedSystemBands(auditType, phaseName, scores, { requireAllPos
       );
     }
   }
-  const anyBands = entries.some(([, e]) => e && e.bands !== null);
+  const anyBands = entries.some(([, e]) => e && e.score !== "N/A" && e.score > 0 && e.bands !== null);
   if (!anyBands) return;
   const missingPassBands = entries
     .filter(([, e]) => e && e.score === 2 && e.bands === null)
@@ -1527,6 +1527,23 @@ function runSelfTest() {
   assert.equal(r57ProseBelowCap.phases.before.prose_only, true, "R57 A4-H1: before below cap must record prose_only: true");
   assert.equal(r57ProseBelowCap.phases.before.prose_only_capped, undefined, "R57 A4-H1: before below cap must not set prose_only_capped");
   assert.equal(r57ProseBelowCap.phases.after_track_a.prose_only, true, "R57 A4-H1: after below cap must record prose_only: true");
+
+  // Round 68 (#5 score=0 baseline bands with unbanded score=1 criteria + unbanded after_track_a must NOT falsely throw):
+  const r68UnbandedFollowUp = compute({
+    type: "system",
+    before: Object.fromEntries(
+      sIds.map((c, idx) => [
+        c,
+        idx === 0
+          ? { score: 0, findings: ["F-01"], bands: { prose: 0, artifacts: 0, verification: 0 } }
+          : { score: 1, findings: ["F-01"] },
+      ])
+    ),
+    after_track_a: {
+      DS02: { score: 1, findings: ["F-01"], reason: "re-verified without bands" },
+    },
+  });
+  assert.ok(r68UnbandedFollowUp.phases.after_track_a.total > 39.9, "R68 #5: unbanded after_track_a on baseline with score=0 bands must compute cleanly");
 
   console.log("COMPUTE_SCORECARD_SELF_TEST_PASSED (usability + visual + system 3-band cap + blocker + cross-phase + waivers)");
   return 0;
