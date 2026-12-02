@@ -4224,6 +4224,26 @@ function replaceBalancedCssVarCalls(str) {
   return out + s.slice(pos);
 }
 
+function collectBalancedCssVarSpans(str) {
+  const s = String(str || "");
+  const spans = [];
+  let pos = 0;
+  const re = /\bvar\s*\(\s*--/gi;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    if (m.index < pos) continue;
+    if (m.index > 0 && /[a-zA-Z0-9_-]/.test(s[m.index - 1])) continue;
+    const openIdx = s.indexOf("(", m.index);
+    const closeIdx = findBalancedDelimEndSimple(s, openIdx, "(", ")", false, false, true);
+    if (closeIdx !== -1) {
+      spans.push([m.index, closeIdx + 1]);
+      pos = closeIdx + 1;
+      re.lastIndex = pos;
+    }
+  }
+  return spans;
+}
+
 function splitTopLevelCssCommaArgs(inner) {
   const s = String(inner || "");
   const parts = [];
@@ -4303,10 +4323,12 @@ export function isTokenizedColorFn(fnText) {
   if (/(?:^|[\s,:(/])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/.test(topBare)) {
     return false;
   }
+  const varSpans = collectBalancedCssVarSpans(s);
   const checkedCompositeSpans = [];
   const re = /\b(color-mix|light-dark)\s*\(/gi;
   let m;
   while ((m = re.exec(s)) !== null) {
+    if (varSpans.some(([vs, ve]) => m.index > vs && m.index < ve)) continue;
     if (m.index > 0 && /[a-zA-Z0-9_-]/.test(s[m.index - 1])) continue;
     const openIdx = s.indexOf("(", m.index);
     const closeIdx = findBalancedDelimEndSimple(s, openIdx, "(", ")", false, false, true);
@@ -4338,6 +4360,7 @@ export function isTokenizedColorFn(fnText) {
     re.lastIndex = closeIdx + 1;
   }
   for (const fn of findHardcodedColorFunctions(s)) {
+    if (varSpans.some(([vs, ve]) => fn.index > vs && fn.index < ve)) continue;
     if (checkedCompositeSpans.some(([cs, ce]) => fn.index >= cs && fn.index < ce)) continue;
     const fm = /^([a-z-]+)\s*\(/i.exec(fn.text);
     if (!fm) continue;
@@ -8598,6 +8621,21 @@ export function parseInlineIgnores(raw, options = {}) {
     };
     scanSpan(exprStart, exprEnd);
   };
+  const scanJsCommentsInSpan = (absExprS, absExprE) => {
+    if (absExprE <= absExprS) return null;
+    const subScan = scanCommentsPreservingLines(cleaned.slice(absExprS, absExprE), true, false, { allowJsx: false });
+    for (const subTok of subScan.tokens || []) {
+      const absS = absExprS + subTok.start;
+      const subEnd = typeof subTok.end === "number" ? subTok.end : subTok.start + subTok.text.length;
+      const absE = absExprS + subEnd;
+      if (!seenStarts.has(absS)) {
+        seenStarts.add(absS);
+        allTokens.push({ ...subTok, text: s.slice(absS, absE), start: absS, end: absE, scopeStart: absExprS, scopeEnd: absExprE });
+      }
+      maskRangePreservingLines(cleanChars, absS, absE);
+    }
+    return subScan;
+  };
   if (parsedMarkupCtx) {
     const inSpans = (idx, spans) => Array.isArray(spans) && spans.some(([a, b]) => idx >= a && idx < b);
     const inAttrVal = (idx) =>
@@ -8731,24 +8769,41 @@ export function parseInlineIgnores(raw, options = {}) {
             if (qCh !== '"' && qCh !== "'") continue;
             const aStart = sp[0] + 1;
             const aEnd = sp[1] - 1;
-            const subScan = scanCommentsPreservingLines(cleaned.slice(aStart, aEnd), true, false, { allowJsx: false });
-            for (const subTok of subScan.tokens || []) {
-              const absS = aStart + subTok.start;
-              const subEnd = typeof subTok.end === "number" ? subTok.end : subTok.start + subTok.text.length;
-              const absE = aStart + subEnd;
-              if (!seenStarts.has(absS)) {
-                seenStarts.add(absS);
-                allTokens.push({ ...subTok, text: s.slice(absS, absE), start: absS, end: absE, scopeStart: aStart, scopeEnd: aEnd });
-              }
-              maskRangePreservingLines(cleanChars, absS, absE);
-            }
-            if (scanCssExprs) {
+            const subScan = scanJsCommentsInSpan(aStart, aEnd);
+            if (scanCssExprs && subScan) {
               collectCssStyleRangesInJsExpr(subScan.cleaned, 0, subScan.cleaned.length, aStart, false);
             }
           }
         };
         scanVueBoundExpr(vueBoundStyleAttrRe, true);
         scanVueBoundExpr(vueBoundClassAttrRe, false);
+      }
+      if (isSvelteFile) {
+        const svelteClassAttrRe = /(?<=[\s}"'/])class\s*=\s*/g;
+        for (const scm of tagSlice.matchAll(svelteClassAttrRe)) {
+          const absIdx = tag.start + scm.index;
+          if (inTagSub(absIdx)) continue;
+          const valPos = absIdx + scm[0].length;
+          const sp = tag.attrValueSpans.find(([as]) => as === valPos);
+          if (!sp || sp[1] - sp[0] < 2) continue;
+          const qCh = cleaned[sp[0]];
+          if (qCh !== '"' && qCh !== "'") continue;
+          const aStart = sp[0] + 1;
+          const aEnd = sp[1] - 1;
+          const valSlice = cleaned.slice(aStart, aEnd);
+          let p = 0;
+          while (p < valSlice.length) {
+            if (valSlice[p] === "{") {
+              const eb = findBalancedDelimEndSimple(valSlice, p, "{", "}", true);
+              if (eb !== -1 && eb < valSlice.length) {
+                scanJsCommentsInSpan(aStart + p + 1, aStart + eb);
+                p = eb + 1;
+                continue;
+              }
+            }
+            p++;
+          }
+        }
       }
     }
   }
@@ -8829,6 +8884,7 @@ export function parseInlineIgnores(raw, options = {}) {
       if (sr.isSvelte && ch === "{") {
         const eb = findBalancedDelimEndSimple(workSlice, p, "{", "}", true);
         if (eb !== -1 && eb < workSlice.length) {
+          scanJsCommentsInSpan(aStart + p + 1, aStart + eb);
           p = eb + 1;
           continue;
         }
@@ -8868,7 +8924,7 @@ export function parseInlineIgnores(raw, options = {}) {
   if (allowJsxBraces) {
     const seenPairs = new Set();
     for (const tok of allTokens) {
-      if (tok.kind !== "block" && tok.kind !== "line") continue;
+      if ((tok.kind !== "block" && tok.kind !== "line") || tok.scopeStart !== undefined) continue;
       let oPos = tok.start - 1;
       while (oPos >= 0 && /\s/.test(cleanStr[oPos])) oPos--;
       const endOffsetTok = typeof tok.end === "number" ? tok.end : tok.start + tok.text.length;
@@ -13091,6 +13147,74 @@ function runSelfTest() {
       assert.equal(r89Nested[0].text, "rgb(255, 0, 128)");
 
       assert.equal(findHardcodedColorFunctions("color(from user)").length, 0);
+    }
+
+    // Round 91 A3-M3 (var(--token, rgb(...)) / color-mix(...) fallback parity) & A4-M1 (Svelte quoted style/class {...} JS comments)
+    {
+      assert.equal(isTokenizedTwArbitraryColor("bg-[var(--c,rgb(255,0,0))]"), true);
+      assert.equal(isTokenizedTwArbitraryColor("bg-[var(--c,color-mix(in_srgb,#ff0000_50%,blue))]"), true);
+      assert.equal(isTokenizedTwArbitraryColor("bg-[hsl(var(--c,rgb(255,0,0)))]"), true);
+      assert.equal(isTokenizedTwArbitraryColor("bg-[linear-gradient(var(--a),rgb(255,0,0))]"), false);
+      assert.equal(isTokenizedTwArbitraryColor("bg-[rgba(255,0,170,var(--alpha))]"), false);
+
+      const svelteStyleInline =
+        "<div style=\"color: {/* dsaf-ignore dsaf/no-hardcoded-color -- brand palette */ ok ? '#ff00aa' : 'inherit'}\" />\n";
+      const r91SvelteStyle = parseInlineIgnores(svelteStyleInline, { filePath: "Comp.svelte" });
+      assert.equal(r91SvelteStyle.length, 1);
+      assert.equal(r91SvelteStyle[0].isInline, true);
+      assert.equal(r91SvelteStyle[0].targetLine, 1);
+      const r91StyleApplied = applyIgnores(
+        [{ file: "Comp.svelte", line: 1, ruleId: "dsaf/no-hardcoded-color", tier: "reflex", severity: "warning", message: "#ff00aa" }],
+        svelteStyleInline,
+        "Comp.svelte",
+        { reportUnusedIgnores: true }
+      );
+      assert.equal(r91StyleApplied.waived.length, 1);
+      assert.equal(r91StyleApplied.active.filter((f) => f.ruleId === "dsaf/no-hardcoded-color").length, 0);
+
+      const svelteStyleDir =
+        "<div style:color=\"{/* dsaf-ignore dsaf/no-hardcoded-color -- brand palette */ '#ff00aa'}\" />\n";
+      const r91Dir = parseInlineIgnores(svelteStyleDir, { filePath: "Comp.svelte" });
+      assert.equal(r91Dir.length, 1);
+      assert.equal(r91Dir[0].isInline, true);
+      assert.equal(r91Dir[0].targetLine, 1);
+
+      const svelteStyleMulti =
+        "<div style=\"color: {\n  // dsaf-ignore dsaf/no-hardcoded-color -- brand palette\n  ok ? '#ff00aa' : 'inherit'\n}\" />\n";
+      const r91StyleMulti = parseInlineIgnores(svelteStyleMulti, { filePath: "Comp.svelte" });
+      assert.equal(r91StyleMulti.length, 1);
+      assert.equal(r91StyleMulti[0].isInline, false);
+      assert.equal(r91StyleMulti[0].targetLine, 3);
+
+      const svelteClassInline =
+        "<div class=\"p-2 {/* dsaf-ignore dsaf/no-arbitrary-tailwind -- chart accent */ ok ? 'bg-[#ff00aa]' : ''}\" />\n";
+      const r91Class = parseInlineIgnores(svelteClassInline, { filePath: "Comp.svelte" });
+      assert.equal(r91Class.length, 1);
+      assert.equal(r91Class[0].isInline, true);
+      assert.equal(r91Class[0].targetLine, 1);
+
+      const svelteClassMulti =
+        "<div class=\"p-2 {\n  // dsaf-ignore dsaf/no-arbitrary-tailwind -- chart accent\n  ok ? 'bg-[#ff00aa]' : ''\n}\" />\n";
+      const r91ClassMulti = parseInlineIgnores(svelteClassMulti, { filePath: "Comp.svelte" });
+      assert.equal(r91ClassMulti.length, 1);
+      assert.equal(r91ClassMulti[0].isInline, false);
+      assert.equal(r91ClassMulti[0].targetLine, 3);
+
+      assert.deepEqual(
+        parseInlineIgnores(
+          "<div class=\"p-2 {ok ? '/* dsaf-ignore dsaf/no-arbitrary-tailwind -- spoof inside string */ bg-[#ff00aa]' : ''}\" />\n",
+          { filePath: "Comp.svelte" }
+        ),
+        [],
+        "R91 A4-M1 negative: spoofed comment inside JS string literal in Svelte class attr must be rejected"
+      );
+      assert.deepEqual(
+        parseInlineIgnores(
+          '<div style="color: {ok ? \'/* dsaf-ignore dsaf/hardcoded-color -- spoof */ #ff00aa\' : \'\'}" />\n',
+          { filePath: "Comp.svelte" }
+        ),
+        []
+      );
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

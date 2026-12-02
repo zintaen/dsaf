@@ -1468,6 +1468,11 @@ export function extractSubjectSelector(sel) {
   return str.slice(lastSplit + 1).trim();
 }
 
+export const DATA_FOCUS_ATTR_RE = /\[\s*data-(?:focus-visible|focused)(?:\s*=\s*(?:["']?true["']?))?(?:\s+[is])?\s*\]/i;
+export const DATA_FOCUS_ATTR_GLOBAL_RE = /\[\s*data-(?:focus-visible|focused)(?:\s*=\s*(?:["']?true["']?))?(?:\s+[is])?\s*\]/gi;
+export const DATA_FV_ATTR_RE = /\[\s*data-focus-visible(?:\s*=\s*(?:["']?true["']?))?(?:\s+[is])?\s*\]/i;
+export const DATA_FOCUSED_ATTR_RE = /\[\s*data-focused(?:\s*=\s*(?:["']?true["']?))?(?:\s+[is])?\s*\]/i;
+
 export function splitTailwindVariants(token) {
   const clean = String(token || "").trim().replace(/^!+|!+$/g, "");
   const parts = [];
@@ -1623,16 +1628,18 @@ export function splitTailwindVariants(token) {
   };
   const isNotFvVariant = (v) => {
     const lv = v.toLowerCase();
-    if (lv === "not-focus-visible" || lv === "not-[:focus-visible]" || lv === "not-(:focus-visible)") return true;
+    if (/^not-(?:focus(?:-visible|-within)?|(?:\[\s*:focus(?:-visible|-within)?\s*\]|\(\s*:focus(?:-visible|-within)?\s*\)))$/i.test(lv)) {
+      return true;
+    }
     if (!(lv.startsWith("[") && lv.endsWith("]")) || isTargetVariant(v)) return false;
     const body = lv.slice(1, -1);
-    return /(?<!\\):not\(:focus-visible\)/i.test(body) && !/(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(body));
+    return /(?<!\\):not\(\s*:focus(?:-visible|-within)?\s*\)/i.test(body) && !/(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(body));
   };
   const isTargetNotFvGuarded = (v) => {
     const lv = v.toLowerCase();
     if (!(lv.startsWith("[") && lv.endsWith("]"))) return false;
     const subj = extractSubjectSelector(lv.slice(1, -1).replace(/_/g, " "));
-    return /(?<!\\):not\(:focus-visible\)/i.test(subj) && !/(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(subj));
+    return /(?<!\\):not\(\s*:focus(?:-visible|-within)?\s*\)/i.test(subj) && !/(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(subj));
   };
   const splitTargetInnerSuffix = (rawInner) => {
     let br = 0;
@@ -1663,6 +1670,7 @@ export function splitTailwindVariants(token) {
       suffix: rawInner.slice(lastSplit + 1),
     };
   };
+  const DATA_SELF_FOCUS_RE = /^data-(?:\[\s*(focus-visible|focused)(?:\s*=\s*(?:["']?true["']?))?\s*\]|(focus-visible|focused))$/i;
   let partIdx = -1;
   let selfFocusIdx = -1;
   let targetIdx = -1;
@@ -1694,6 +1702,21 @@ export function splitTailwindVariants(token) {
         if (!selfFocusKind) selfFocusKind = lv;
         if (!focusKind) focusKind = "focus-within";
       }
+    } else if (DATA_SELF_FOCUS_RE.test(v)) {
+      const dfKind = lv.includes("focus-visible") ? "focus-visible" : "focus";
+      if (relScope !== null) {
+        condPrefixes.add(`__self_${dfKind}`);
+      } else {
+        if (dfKind === "focus-visible") {
+          selfFocusKind = "focus-visible";
+          focusKind = "focus-visible";
+        } else {
+          if (!selfFocusKind || selfFocusKind === "focus-within") selfFocusKind = "focus";
+          if (!focusKind) focusKind = "focus";
+        }
+        if (selfFocusIdx === -1) selfFocusIdx = partIdx;
+        if (!relFocusPrefix) relFocusPrefix = v;
+      }
     } else {
       const hasM = /^has-(?:\[(.*:focus(?:-visible|-within)?.*)\]|\((.*:focus(?:-visible|-within)?.*)\))$/i.exec(v);
       const hasShorthandM = !hasM ? /^has-(focus(?:-visible|-within)?)$/i.exec(v) : null;
@@ -1707,7 +1730,7 @@ export function splitTailwindVariants(token) {
           : null;
       const relNamedM =
         !hasM && !hasShorthandM && !relHasNamedM && !relHasArbM
-          ? /^(group|peer|in)-(focus(?:-visible|-within)?)(?:\/([a-zA-Z0-9_-]+))?$/i.exec(v)
+          ? /^(group|peer|in)-(?:(focus(?:-visible|-within)?)|data-(?:\[\s*(focus-visible|focused)(?:\s*=\s*(?:["']?true["']?))?\s*\]|(focus-visible|focused)))(?:\/([a-zA-Z0-9_-]+))?$/i.exec(v)
           : null;
       const relArbM =
         !hasM && !hasShorthandM && !relHasNamedM && !relHasArbM && !relNamedM
@@ -1750,8 +1773,9 @@ export function splitTailwindVariants(token) {
           selfFocusKind = null;
         }
         const gp = relNamedM[1].toLowerCase();
-        const fv = relNamedM[2].toLowerCase();
-        const nm = relNamedM[3] ? relNamedM[3].toLowerCase() : "";
+        const fvRaw = (relNamedM[2] || relNamedM[3] || relNamedM[4] || "").toLowerCase();
+        const fv = fvRaw === "focused" ? "focus" : fvRaw;
+        const nm = relNamedM[5] ? relNamedM[5].toLowerCase() : "";
         if (fv === "focus-visible") focusKind = "focus-visible";
         else if (fv === "focus") {
           focusKind = "focus";
@@ -1795,13 +1819,15 @@ export function splitTailwindVariants(token) {
           const { prefix, suffix } = splitTargetInnerSuffix(lv.slice(1, -1));
           const sufNoNot = stripNotPseudo(suffix);
           const sufHasHoverOrActive = /(?<!\\):(?:hover|active)(?![a-zA-Z0-9_-])/i.test(sufNoNot);
-          const sufHasFv = /(?<!\\):focus-visible(?![a-z-])/i.test(sufNoNot);
-          const sufHasF = !sufHasFv && /(?<!\\):focus(?![a-z-])/i.test(sufNoNot);
+          const sufHasFv = /(?<!\\):focus-visible(?![a-z-])/i.test(sufNoNot) || DATA_FV_ATTR_RE.test(sufNoNot);
+          const sufHasF = !sufHasFv && (/(?<!\\):focus(?![a-z-])/i.test(sufNoNot) || DATA_FOCUSED_ATTR_RE.test(sufNoNot));
           if (!sufHasHoverOrActive && (sufHasFv || sufHasF)) {
             if (sufHasFv) focusKind = "focus-visible";
             else if (!focusKind) focusKind = "focus";
             embeddedTargetFocus = true;
-            const cleanSuffix = suffix.replace(/(?<!\\):focus(?:-visible)?(?![a-z-])/gi, "");
+            const cleanSuffix = suffix
+              .replace(/(?<!\\):focus(?:-visible)?(?![a-z-])/gi, "")
+              .replace(DATA_FOCUS_ATTR_GLOBAL_RE, "");
             targetPrefixes.add(`[${prefix}${cleanSuffix}]`);
           } else {
             targetPrefixes.add(lv);
@@ -1828,8 +1854,10 @@ export function splitTailwindVariants(token) {
             condPrefixes.add(`[${remRaw}]`);
           }
         } else {
-          const innerHasFv = /(?<!\\):focus-visible(?![a-z-])/i.test(innerNoNot);
-          const innerHasF = !innerHasFv && /(?<!\\):focus(?![a-z-])/i.test(innerNoNot);
+          const innerHasDataFv = DATA_FV_ATTR_RE.test(innerNoNot);
+          const innerHasDataF = !innerHasDataFv && DATA_FOCUSED_ATTR_RE.test(innerNoNot);
+          const innerHasFv = /(?<!\\):focus-visible(?![a-z-])/i.test(innerNoNot) || innerHasDataFv;
+          const innerHasF = !innerHasFv && (/(?<!\\):focus(?![a-z-])/i.test(innerNoNot) || innerHasDataF);
           const innerHasFw = !innerHasFv && !innerHasF && /(?<!\\):focus-within(?![a-z-])/i.test(innerNoNot);
           if (innerHasFv || innerHasF || innerHasFw) {
             if (innerHasFv) focusKind = "focus-visible";
@@ -1840,12 +1868,19 @@ export function splitTailwindVariants(token) {
               const unwrapped = unwrapOuterIsWhereLoop(brNoAmp);
               return splitTopLevelCommas(unwrapped).some((sub) => {
                 const subNoAmp = unwrapOuterIsWhereLoop(sub.trim().replace(/^&+/, "").trim());
-                return subNoAmp.replace(/(?<!\\):focus(?:-visible|-within)?(?![a-z-])/gi, "").replace(/[&\s,]/g, "") === "";
+                return (
+                  subNoAmp
+                    .replace(/(?<!\\):focus(?:-visible|-within)?(?![a-z-])/gi, "")
+                    .replace(DATA_FOCUS_ATTR_GLOBAL_RE, "")
+                    .replace(/[&\s,]/g, "") === ""
+                );
               });
             });
             if (!hasPureFocusBranch) {
-              const remKey = `[${inner.replace(/(?<!\\):focus(?:-visible|-within)?(?![a-z-])/gi, "")}]`;
+              const remKey = `[${inner.replace(/(?<!\\):focus(?:-visible|-within)?(?![a-z-])/gi, "").replace(DATA_FOCUS_ATTR_GLOBAL_RE, "")}]`;
               condPrefixes.add(remKey);
+            } else if ((innerHasDataFv || innerHasDataF) && relScope === null && !relFocusPrefix) {
+              relFocusPrefix = v;
             }
           } else {
             condPrefixes.add(lv);
@@ -5616,7 +5651,10 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
   const isFocusSelector =
     Boolean(options.treatAsFocusSelector) ||
     (selBranches.length > 0 &&
-      selBranches.every((b) => /(?<!\\)(?::focus(?:-visible|-within)?\b|:has\([^;]*:focus)/i.test(stripNotPseudo(extractSubjectSelector(b)))));
+      selBranches.every((b) => {
+        const sSubj = stripNotPseudo(extractSubjectSelector(b));
+        return /(?<!\\)(?::focus(?:-visible|-within)?\b|:has\([^;]*:focus)/i.test(sSubj) || DATA_FOCUS_ATTR_RE.test(sSubj);
+      }));
   const { borderTuple, boxDecls, ringTuple, insetRingTuple } = collectRuleBorderAndShadowFromRawBody(rawBody, {
     allowFocusVariants: true,
     treatFocusMatch: isFocusSelector,
@@ -7254,8 +7292,8 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     if (/(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(sel))) return false;
     const comps = splitSelectorCompounds(sel);
     const focusComps = comps.filter((c) => /(?<!\\):focus(?![a-z-])/i.test(stripNotPseudo(c)));
-    if (focusComps.length === 0) return /(?<!\\):not\(:focus-visible\)/i.test(extractSubjectSelector(sel));
-    return focusComps.every((c) => /(?<!\\):not\(:focus-visible\)/i.test(c));
+    if (focusComps.length === 0) return /(?<!\\):not\(\s*:focus(?:-visible|-within)?\s*\)/i.test(extractSubjectSelector(sel));
+    return focusComps.every((c) => /(?<!\\):not\(\s*:focus(?:-visible|-within)?\s*\)/i.test(c));
   };
   const hasBranchSiblingFocusVisible = (p, blk = null, specOverride = null) => {
     const rawSubj = extractSubjectSelector(p);
@@ -7360,29 +7398,71 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     return false;
   };
   const hasBranchItemHighlightRule = (p, blk = null) => {
+    const pSubjNoNot = stripNotPseudo(extractSubjectSelector(p));
+    const isSelfDataFocus = DATA_FOCUS_ATTR_RE.test(pSubjNoNot);
+    const pNorm = normSel(p);
     const base = p.replace(/(?<!\\):focus(?:-visible)?\s*$/i, "").trim().toLowerCase();
-    if (!base) return false;
-    const targets = new Set([
-      `${base}[data-highlighted]`,
-      `${base}[data-focused]`,
-      `${base}[aria-selected="true"]`,
-      `${base}[aria-selected='true']`,
-    ]);
-    return cssBlocks.some(
-      (other) =>
-        conditionsCover(other, blk) &&
-        getBlockBranches(other).some((os) => {
-          const trimSel = os.trim();
-          return (
-            targets.has(trimSel.toLowerCase()) &&
-            (hasVisibleFocusIndicator(other.body, "", {
-              treatAsFocusSelector: true,
-              ...getBorderSuppressionForRule(trimSel, other, blk),
-            }) ||
-              hasVisibleBackgroundDecl(other.body))
-          );
-        })
+    const normBase = base ? normSel(base) : "";
+    if (!base && !isSelfDataFocus) return false;
+    const baseVariants = base ? [...new Set([base, normBase])] : [];
+    const focusRingTargets = new Set(
+      baseVariants.flatMap((bv) => [
+        `${bv}[data-focus-visible]`,
+        `${bv}[data-focus-visible="true"]`,
+        `${bv}[data-focus-visible='true']`,
+        `${bv}[data-focus-visible=true]`,
+      ])
     );
+    const itemHighlightTargets = new Set(
+      baseVariants.flatMap((bv) => [
+        `${bv}[data-highlighted]`,
+        `${bv}[data-focused]`,
+        `${bv}[data-focused="true"]`,
+        `${bv}[data-focused='true']`,
+        `${bv}[data-focused=true]`,
+        `${bv}[aria-selected="true"]`,
+        `${bv}[aria-selected='true']`,
+      ])
+    );
+    const { suppressedProps, importantSuppressedProps } = getBlkOutlineSuppression(blk);
+    const effPSpec = computeSelectorSpecificity(p);
+    const blkOrder = getBlockOrder(blk);
+    const blkHasImportantSup = importantSuppressedProps.length > 0;
+    return combinedFocusBlocks.some((other) => {
+      if (other === blk || !conditionsCover(other, blk)) return false;
+      const layerCmp = compareCascadeLayerOrder(other, blk);
+      const isOtherExternal = externalBlockSet.has(other);
+      const otherOrder = getBlockOrder(other);
+      const isEarlierOnSameLayer =
+        layerCmp === 0 &&
+        ((otherOrder !== null && blkOrder !== null && otherOrder <= blkOrder) || isOtherExternal);
+      return getBlockBranches(other).some((os) => {
+        const trimSel = os.trim();
+        const normTrim = normSel(trimSel);
+        const lowTrim = trimSel.toLowerCase();
+        const isRingTarget =
+          focusRingTargets.has(lowTrim) || focusRingTargets.has(normTrim) || (isSelfDataFocus && normTrim === pNorm);
+        const isItemTarget = itemHighlightTargets.has(lowTrim) || itemHighlightTargets.has(normTrim);
+        if (!isRingTarget && !isItemTarget) return false;
+        const effOtherSpec = computeSelectorSpecificity(trimSel);
+        const specCmp = compareSpecificity(effOtherSpec, effPSpec);
+        const otherLosesNormalOutline = layerCmp < 0 || (layerCmp === 0 && (specCmp < 0 || (specCmp === 0 && isEarlierOnSameLayer)));
+        const otherLosesImpOutline = layerCmp > 0 || (layerCmp === 0 && (specCmp < 0 || (specCmp === 0 && isEarlierOnSameLayer)));
+        const outlineUnrecoverable = blkHasImportantSup && otherLosesImpOutline;
+        const requireImportantOutlineOnly = !blkHasImportantSup && otherLosesNormalOutline;
+        const bSupp = getBorderSuppressionForRule(trimSel, other, blk);
+        const hasFocusVis = hasVisibleFocusIndicator(other.body, isItemTarget ? "" : trimSel, {
+          ...(isItemTarget ? { treatAsFocusSelector: true } : {}),
+          ...bSupp,
+          srcSuppressedProps: suppressedProps,
+          suppressedProps: [...new Set([...suppressedProps, ...(bSupp.extraOutlineSuppressedProps || [])])],
+          importantSuppressedProps: [...new Set([...importantSuppressedProps, ...(bSupp.extraOutlineImportantSuppressedProps || [])])],
+          requireImportantOutlineOnly,
+          outlineUnrecoverable: outlineUnrecoverable || Boolean(bSupp.extraOutlineUnrecoverable),
+        });
+        return hasFocusVis || (isItemTarget && hasVisibleBackgroundDecl(other.body));
+      });
+    });
   };
   const extractTrueAncestorSegments = (selBranch) => {
     const segs = [];
@@ -17326,6 +17406,72 @@ function runSelfTest() {
         { tier: "all" }
       );
       assert.equal(r90TwBad.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 1);
+
+      // R91 A3-M1 & A3-M2: negated focus selectors/variants & Headless UI data-[focus-visible]/data-[focused] states
+      for (const [label, cls] of [
+        ["not-focus", "not-focus:outline-none"],
+        ["not-[:focus]", "not-[:focus]:outline-none"],
+        ["not-(:focus)", "not-(:focus):outline-none"],
+        ["not-focus-within", "not-focus-within:outline-none"],
+        ["arb not(:focus)", "[&:not(:focus)]:outline-none"],
+        ["arb focus:not(fv)", "[&:focus:not(:focus-visible)]:outline-none"],
+      ]) {
+        const res = scanUiContent(`export const X = () => <button className="${cls}" />;\n`, `r91-not-${label}.tsx`, { tier: "floor" });
+        assert.equal(res.counts.floor, 0, `R91 A3-M1 TW (${label}): ${JSON.stringify(res.active)}`);
+      }
+      assert.equal(
+        scanUiContent(".btn:not(:focus) { outline: none; }\n.btn:not(:focus-within) { outline: none; }\n", "r91-not.css", { tier: "floor" }).counts.floor,
+        0,
+        "R91 A3-M1: CSS :not(:focus) and :not(:focus-within) must pass"
+      );
+      assert.equal(
+        scanUiContent(".card:not(:focus) .btn { outline: none; }\n", "r91-anc-not.css", { tier: "floor" }).counts.floor,
+        1,
+        "R91 A3-M1 negative: ancestor .card:not(:focus) must NOT excuse subject .btn outline: none"
+      );
+
+      for (const [label, cssSrc] of [
+        ["[data-focus-visible] box-shadow", "button[data-focus-visible] { outline: none; box-shadow: 0 0 0 2px var(--ring); }\n"],
+        ["[data-focused] box-shadow", ".item[data-focused] { outline: 0; box-shadow: 0 0 0 2px var(--ring); }\n"],
+        ["base+sibling [data-focus-visible]", ".item { outline: 0; }\n.item[data-focus-visible] { box-shadow: 0 0 0 2px var(--ring); }\n"],
+        ["base+sibling [data-focus-visible=true]", '.item { outline: 0; }\n.item[data-focus-visible="true"] { outline: 2px solid var(--ring); }\n'],
+        ["base+sibling [data-focused] bg", ".item { outline: 0; }\n.item[data-focused] { background: #eef1f5; }\n"],
+      ]) {
+        const res = scanUiContent(cssSrc, `r91-df-css-ok-${label}.css`, { tier: "floor" });
+        assert.equal(res.counts.floor, 0, `R91 A3-M2 CSS ok (${label}): ${JSON.stringify(res.active)}`);
+      }
+      for (const [label, cssSrc] of [
+        ["naked [data-focus-visible]", "button[data-focus-visible] { outline: none; }\n"],
+        ["[data-focus-visible=false]", 'button[data-focus-visible="false"] { outline: none; box-shadow: 0 0 0 2px var(--ring); }\n'],
+        ["!important sup", ".btn { outline: none !important; }\n.btn[data-focus-visible] { outline: 2px solid var(--ring); }\n"],
+        ["data-focus-visible bg-only", ".btn { outline: none; }\n.btn[data-focus-visible] { background: #eef1f5; }\n"],
+        ["negated :not([data-focus-visible])", "button:not([data-focus-visible]) { outline: none; box-shadow: 0 0 0 2px var(--ring); }\n"],
+      ]) {
+        const res = scanUiContent(cssSrc, `r91-df-css-bad-${label}.css`, { tier: "floor" });
+        assert.equal(res.counts.floor, 1, `R91 A3-M2 CSS bad (${label}): ${JSON.stringify(res.active)}`);
+      }
+
+      for (const [label, cls] of [
+        ["data-[focus-visible]", "data-[focus-visible]:outline-none data-[focus-visible]:ring-2"],
+        ["data-[focused]", "data-[focused]:outline-none data-[focused]:ring-2"],
+        ["data-focus-visible", "data-focus-visible:outline-none data-focus-visible:ring-2"],
+        ["bare outline+data-fv ring", "outline-none data-[focus-visible]:ring-2"],
+        ["dark+data-[focus-visible]", "dark:data-[focus-visible]:outline-none dark:data-[focus-visible]:ring-2"],
+        ["arb [&[data-focus-visible]]", "[&[data-focus-visible]]:outline-none [&[data-focus-visible]]:ring-2"],
+        ["target [&_[data-focus-visible]]", "[&_[data-focus-visible]]:outline-none [&_[data-focus-visible]]:ring-2"],
+        ["group-data-[focus-visible]", "group-data-[focus-visible]:outline-none group-data-[focus-visible]:ring-2"],
+      ]) {
+        const res = scanUiContent(`export const X = () => <button className="${cls}" />;\n`, `r91-df-tw-ok-${label}.tsx`, { tier: "floor" });
+        assert.equal(res.counts.floor, 0, `R91 A3-M2 TW ok (${label}): ${JSON.stringify(res.active)}`);
+      }
+      for (const [label, cls] of [
+        ["naked data-[focus-visible]", "data-[focus-visible]:outline-none"],
+        ["mismatched hover ring", "data-[focus-visible]:outline-none hover:ring-2"],
+        ["data-[focus-visible=false]", "data-[focus-visible=false]:outline-none data-[focus-visible=false]:ring-2"],
+      ]) {
+        const res = scanUiContent(`export const X = () => <button className="${cls}" />;\n`, `r91-df-tw-bad-${label}.tsx`, { tier: "floor" });
+        assert.equal(res.counts.floor, 1, `R91 A3-M2 TW bad (${label}): ${JSON.stringify(res.active)}`);
+      }
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

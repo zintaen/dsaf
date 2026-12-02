@@ -75,18 +75,29 @@ export function hasDesignTokenEvidence(raw) {
   ) {
     return { dtcg: false, valid: false };
   }
+  const hasObjProps =
+    Object.prototype.hasOwnProperty.call(parsed, "properties") &&
+    parsed.properties &&
+    typeof parsed.properties === "object" &&
+    !Array.isArray(parsed.properties);
   const isJsonSchemaDoc =
     (typeof parsed.$schema === "string" && /json-schema\.org/i.test(parsed.$schema)) ||
-    (Object.prototype.hasOwnProperty.call(parsed, "properties") &&
-      (Object.prototype.hasOwnProperty.call(parsed, "$schema") ||
-        Object.prototype.hasOwnProperty.call(parsed, "$defs") ||
-        Object.prototype.hasOwnProperty.call(parsed, "definitions")));
+    (hasObjProps &&
+      (Object.prototype.hasOwnProperty.call(parsed, "$defs") ||
+        Object.prototype.hasOwnProperty.call(parsed, "definitions") ||
+        (Object.prototype.hasOwnProperty.call(parsed, "$schema") &&
+          (parsed.type === "object" ||
+            Array.isArray(parsed.required) ||
+            Object.prototype.hasOwnProperty.call(parsed, "additionalProperties") ||
+            Object.prototype.hasOwnProperty.call(parsed, "$id") ||
+            Object.prototype.hasOwnProperty.call(parsed, "title")))));
+  if (isJsonSchemaDoc) return { dtcg: false, valid: false };
   const isDtcgTree = (node, depth = 0, inheritedType = null) => {
     if (!node || typeof node !== "object" || Array.isArray(node) || depth > 20) return false;
     const curType = typeof node.$type === "string" && node.$type.trim() ? node.$type.trim() : inheritedType;
     if (Object.prototype.hasOwnProperty.call(node, "$value")) return true;
     if (typeof node.$extends === "string" && /^(?:\{[^{}]*[^\s{}][^{}]*\}|#\/\S.*)$/.test(node.$extends.trim())) return true;
-    if (typeof node.$ref === "string" && node.$ref.trim().startsWith("#/") && curType && !isJsonSchemaDoc) return true;
+    if (typeof node.$ref === "string" && node.$ref.trim().startsWith("#/") && curType) return true;
     const extObj = node.$extensions;
     if (extObj && typeof extObj === "object" && !Array.isArray(extObj)) {
       let modeMap = null;
@@ -1502,6 +1513,75 @@ function runSelfTest() {
       assert.equal(r63RootRecon.counts.tokenJsonFiles, 1, "R63 #9: direct tokens/ target must discover colors.json");
       assert.equal(r63RootRecon.stack.hasDtcgTokens, true, "R63 #9: direct tokens/ target must report hasDtcgTokens=true");
       assert.ok(r63RootRecon.counts.cssTokenFiles >= 1, "R63 #9: direct tokens/ target must discover palette.css");
+    }
+
+    // R91 A2-M1: JSON Schema files without "schema" in filename must still be rejected while real DTCG files with local $schema + "properties" group remain valid
+    {
+      for (const [label, obj] of [
+        [
+          "json-schema.org $value",
+          {
+            $schema: "https://json-schema.org/draft/2020-12/schema",
+            properties: { $value: { type: "string" } },
+          },
+        ],
+        [
+          "local $schema + object properties",
+          {
+            $schema: "./meta.json",
+            type: "object",
+            properties: {
+              color: {
+                properties: {
+                  value: { type: "string", default: "#fff" },
+                },
+              },
+            },
+          },
+        ],
+        [
+          "$defs + $extensions.mode",
+          {
+            $defs: { Mode: { type: "object" } },
+            properties: {
+              color: { $extensions: { mode: { light: "#ffffff" } } },
+            },
+          },
+        ],
+      ]) {
+        assert.deepEqual(
+          hasDesignTokenEvidence(JSON.stringify(obj)),
+          { dtcg: false, valid: false },
+          `R91 A2-M1 (${label}): JSON Schema must be rejected`
+        );
+      }
+
+      const r91DtcgSchemaDir = join(scratch, "r91-dtcg-schema");
+      mkdirSync(join(r91DtcgSchemaDir, "tokens"), { recursive: true });
+      writeFileSync(
+        join(r91DtcgSchemaDir, "tokens/dtcg-spec.json"),
+        JSON.stringify({
+          $schema: "https://json-schema.org/draft/2020-12/schema",
+          properties: {
+            $value: { type: "string" },
+            color: { value: "#ffffff" },
+          },
+        })
+      );
+      const r91SchemaRecon = analyzeDirectory(r91DtcgSchemaDir);
+      assert.equal(r91SchemaRecon.counts.tokenJsonFiles, 0, "R91 A2-M1: schema under tokens/ without 'schema' in name must not count as token file");
+      assert.equal(r91SchemaRecon.stack.hasDtcgTokens, false);
+
+      assert.deepEqual(
+        hasDesignTokenEvidence(
+          JSON.stringify({
+            $schema: "./tokens.schema.json",
+            properties: { gap: { $value: "8px", $type: "dimension" } },
+          })
+        ),
+        { dtcg: true, valid: true },
+        "R91 A2-M1: real DTCG token file with local $schema and 'properties' token group must still be detected"
+      );
     }
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");

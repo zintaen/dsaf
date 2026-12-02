@@ -29,6 +29,8 @@ import {
   stripCssCommentsInTemplatePreservingLines,
 } from "./ci-report.mjs";
 import {
+  DATA_FOCUS_ATTR_GLOBAL_RE,
+  DATA_FOCUS_ATTR_RE,
   analyzeTailwindOutline,
   checkTarget,
   collectUiFiles,
@@ -218,9 +220,14 @@ function isSimpleFocusSelector(sel) {
   if (/["']/.test(sel)) return false;
   if (/&|::|(?<!\\):(?:before|after|first-line|first-letter)\b/i.test(sel)) return false;
   if (/(?<!\\):focus-within\b/i.test(sel)) return false;
-  const withoutFocusNot = sel.replace(/(?<!\\)(?::focus)?:not\(:focus-visible\)/gi, ":focus");
+  const withoutFocusNot = sel.replace(/(?<!\\)(?::focus(?:-within)?)?:not\(\s*:focus(?:-visible|-within)?\s*\)/gi, ":focus");
   if (/(?<!\\):(?:is|where|not|has)\(/i.test(withoutFocusNot)) return false;
   return true;
+}
+
+function isDirectFocusVisibleBranch(sel) {
+  const noNot = stripNotPseudo(sel);
+  return /(?<!\\):focus-visible(?![a-z-])/i.test(noNot) || DATA_FOCUS_ATTR_RE.test(noNot);
 }
 
 function findCssDeclEnd(body, startIdx) {
@@ -333,7 +340,7 @@ function preScanDirectPatchedFvBlocks({
     const preRawBrs = splitTopLevelCommas(preSpan.trim()).map((rb) => rb.trim()).filter(Boolean);
     if (preRawBrs.length === 0 || preRawBrs.some((b) => !isSimpleFocusSelector(b))) continue;
     const preResBrs = splitTopLevelCommas(preBlk.resolvedSelector || preBlk.selector || "").map((rb) => rb.trim()).filter(Boolean);
-    if (preResBrs.length > 0 && preResBrs.every((b) => /(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(b)))) {
+    if (preResBrs.length > 0 && preResBrs.every(isDirectFocusVisibleBranch)) {
       const hasDynOutline =
         isJsxStyle &&
         preMatches.some((om) => {
@@ -346,14 +353,22 @@ function preScanDirectPatchedFvBlocks({
           return /\$\{/.test(raw.slice(mAbs, rEnd));
         });
       if (hasDynOutline) continue;
-      const preResBases = new Set(preResBrs.map(normFocusBaseKey).filter(Boolean));
+      const preResBases = new Set(
+        preResBrs
+          .flatMap((b) =>
+            DATA_FOCUS_ATTR_RE.test(stripNotPseudo(b))
+              ? [normFocusBaseKey(b), normFocusBaseKey(b.replace(DATA_FOCUS_ATTR_GLOBAL_RE, ""))]
+              : [normFocusBaseKey(b)]
+          )
+          .filter(Boolean)
+      );
       const needsImp =
         preMatches.some((om) => om.isImportant) ||
         allCandidateBlocks.some((other) => {
           if (other === preBlk || !focusCondCovers(other, preBlk)) return false;
           if (!hasAnyImportantOutlineRemoval(other.body)) return false;
           return splitTopLevelCommas(other.resolvedSelector || other.selector || "").some(
-            (ob) => !/(?<!\\):not\([^)]*:focus-visible[^)]*\)/i.test(ob) && preResBases.has(normFocusBaseKey(ob))
+            (ob) => !/(?<!\\):not\(\s*:focus(?:-visible|-within)?\s*\)/i.test(ob) && preResBases.has(normFocusBaseKey(ob))
           );
         });
       directPatchedFvBody.set(
@@ -529,13 +544,13 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       if (/(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(br))) return false;
       const comps = splitSelectorCompounds(br);
       const focusComps = comps.filter((c) => hasFocusOutsideNot(c));
-      if (focusComps.length === 0) return /(?<!\\):not\(:focus-visible\)/i.test(extractSubjectSelector(br));
-      return focusComps.every((c) => /(?<!\\):not\(:focus-visible\)/i.test(c));
+      if (focusComps.length === 0) return /(?<!\\):not\(\s*:focus(?:-visible|-within)?\s*\)/i.test(extractSubjectSelector(br));
+      return focusComps.every((c) => /(?<!\\):not\(\s*:focus(?:-visible|-within)?\s*\)/i.test(c));
     };
     const replaceBranchFocus = (br, repSuffix) => replaceFocusOutsideNot(br, repSuffix);
     const resBranches = splitTopLevelCommas(blk.resolvedSelector || blk.selector || "").map((rb) => rb.trim()).filter(Boolean);
     const rawBranches = branches.map((rb) => rb.trim()).filter(Boolean);
-    const isDirectFocusVisible = resBranches.length > 0 && resBranches.every((b) => /(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(b)));
+    const isDirectFocusVisible = resBranches.length > 0 && resBranches.every(isDirectFocusVisibleBranch);
 
     if (isDirectFocusVisible) {
       const hasDynOutline =
@@ -1382,7 +1397,9 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                   const condPref = extractNonFocusCondPrefix(rem.tokStr, rawTokStr);
                   const prefKey = `${condPref}|${targetPref}|${focusSeg}|${remInfo.focusTargetOrder || ""}`;
                   if (seenTargetPrefs.has(prefKey)) continue;
-                  const isFocusRule = /(?<!\\):focus(?:-visible)?(?![a-z-])/i.test(stripNotPseudo(effSel));
+                  const isFocusRule =
+                    /(?<!\\):focus(?:-visible)?(?![a-z-])/i.test(stripNotPseudo(effSel)) ||
+                    DATA_FOCUS_ATTR_RE.test(stripNotPseudo(effSel));
                   const allApplyToks = applyMatches.flatMap((am) =>
                     am.cleanAppText
                       .trim()
@@ -4096,6 +4113,64 @@ function runSelfTest() {
       const r90StaticRes = applyFloorFixes(r90StaticTransFile, { dryRun: false });
       assert.equal(r90StaticRes.patchesApplied, 1);
       assert.equal(r90StaticRes.afterFloor, 0);
+
+      // Round 91 A3-M1 & A3-M2: negated focus selectors/variants & Headless UI data-[focus-visible] auto-fix accuracy
+      const r91NoopNegTw = join(r72Dir, "r91-noop-neg.tsx");
+      writeFileSync(r91NoopNegTw, 'export const N = () => <button className="not-focus:outline-none not-[:focus]:outline-none [&:not(:focus)]:outline-none" />;\n');
+      const r91NoopNegTwPlan = planFloorFixes(r91NoopNegTw);
+      assert.equal(r91NoopNegTwPlan.beforeFloor, 0);
+      assert.equal(r91NoopNegTwPlan.filesPlanned, 0);
+
+      const r91NoopNegCss = join(r72Dir, "r91-noop-neg.css");
+      writeFileSync(r91NoopNegCss, ".btn:not(:focus) { outline: none; }\n.btn:not(:focus-within) { outline: none; }\n");
+      const r91NoopNegCssPlan = planFloorFixes(r91NoopNegCss);
+      assert.equal(r91NoopNegCssPlan.beforeFloor, 0);
+      assert.equal(r91NoopNegCssPlan.filesPlanned, 0);
+
+      const r91MultiNotCss = join(r72Dir, "r91-multi-not.css");
+      writeFileSync(r91MultiNotCss, ".btn:not(:focus), .btn:focus { outline: none; }\n");
+      const r91MultiNotRes = applyFloorFixes(r91MultiNotCss, { dryRun: false });
+      assert.equal(r91MultiNotRes.beforeFloor, 1);
+      assert.equal(r91MultiNotRes.afterFloor, 0);
+      const r91MultiNotOut = readFileSync(r91MultiNotCss, "utf8");
+      assert.ok(r91MultiNotOut.includes(".btn:not(:focus), .btn:focus:not(:focus-visible) { outline: none; }"), r91MultiNotOut);
+      assert.ok(r91MultiNotOut.includes(".btn:focus-visible"), r91MultiNotOut);
+
+      const r91DataFvTw = join(r72Dir, "r91-data-fv.tsx");
+      writeFileSync(r91DataFvTw, 'export const D = () => <button className="data-[focus-visible]:outline-none" />;\n');
+      const r91DataFvTwRes = applyFloorFixes(r91DataFvTw, { dryRun: false });
+      assert.equal(r91DataFvTwRes.beforeFloor, 1);
+      assert.equal(r91DataFvTwRes.afterFloor, 0);
+      assert.equal(
+        readFileSync(r91DataFvTw, "utf8"),
+        'export const D = () => <button className="data-[focus-visible]:outline-none data-[focus-visible]:ring-2 data-[focus-visible]:ring-offset-2" />;\n'
+      );
+
+      const r91DarkDataFvTw = join(r72Dir, "r91-dark-data-fv.tsx");
+      writeFileSync(r91DarkDataFvTw, 'export const D2 = () => <button className="dark:data-[focus-visible]:outline-none" />;\n');
+      const r91DarkDataFvRes = applyFloorFixes(r91DarkDataFvTw, { dryRun: false });
+      assert.equal(r91DarkDataFvRes.beforeFloor, 1);
+      assert.equal(r91DarkDataFvRes.afterFloor, 0);
+      assert.equal(
+        readFileSync(r91DarkDataFvTw, "utf8"),
+        'export const D2 = () => <button className="dark:data-[focus-visible]:outline-none dark:data-[focus-visible]:ring-2 dark:data-[focus-visible]:ring-offset-2" />;\n'
+      );
+
+      const r91DataFvCss = join(r72Dir, "r91-data-fv.css");
+      writeFileSync(r91DataFvCss, "button[data-focus-visible] { outline: none; }\n");
+      const r91DataFvCssRes = applyFloorFixes(r91DataFvCss, { dryRun: false });
+      assert.equal(r91DataFvCssRes.beforeFloor, 1);
+      assert.equal(r91DataFvCssRes.afterFloor, 0);
+      const r91DataFvCssOut = readFileSync(r91DataFvCss, "utf8");
+      assert.doesNotMatch(r91DataFvCssOut, /\[data-focus-visible\]:focus-visible/);
+      assert.match(r91DataFvCssOut, /^button\[data-focus-visible\] \{ outline: 2px solid/m);
+
+      const r91ValidOkCss = join(r72Dir, "r91-valid-ok.css");
+      writeFileSync(r91ValidOkCss, "button[data-focus-visible] { outline: none; box-shadow: 0 0 0 2px var(--ring); }\n");
+      assert.equal(planFloorFixes(r91ValidOkCss).filesPlanned, 0);
+      const r91ValidOkTw = join(r72Dir, "r91-valid-ok.tsx");
+      writeFileSync(r91ValidOkTw, 'export const Ok = () => <button className="data-[focus-visible]:outline-none data-[focus-visible]:ring-2" />;\n');
+      assert.equal(planFloorFixes(r91ValidOkTw).filesPlanned, 0);
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

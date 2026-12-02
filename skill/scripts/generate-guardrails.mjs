@@ -996,6 +996,26 @@ function replaceBalancedVarCalls(str) {
   return out + s.slice(pos);
 }
 
+function collectBalancedVarSpans(str) {
+  const s = String(str || "");
+  const spans = [];
+  let pos = 0;
+  const re = /\\bvar\\s*\\(\\s*--/gi;
+  let m;
+  while ((m = re.exec(s)) !== null) {
+    if (m.index < pos) continue;
+    if (m.index > 0 && /[a-zA-Z0-9_-]/.test(s[m.index - 1])) continue;
+    const openIdx = s.indexOf("(", m.index);
+    const closeIdx = findColorFnParenEnd(s, openIdx);
+    if (closeIdx !== -1) {
+      spans.push([m.index, closeIdx + 1]);
+      pos = closeIdx + 1;
+      re.lastIndex = pos;
+    }
+  }
+  return spans;
+}
+
 function splitTopLevelCssCommas(inner) {
   const s = String(inner || "");
   const parts = [];
@@ -1076,10 +1096,12 @@ function isTokenizedColorFnExpr(fnText) {
   if (/(?:^|[\\s,:(/])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/.test(topBare)) {
     return false;
   }
+  const varSpans = collectBalancedVarSpans(s);
   const checkedCompositeSpans = [];
   const re = /\\b(color-mix|light-dark)\\s*\\(/gi;
   let m;
   while ((m = re.exec(s)) !== null) {
+    if (varSpans.some(([vs, ve]) => m.index > vs && m.index < ve)) continue;
     if (m.index > 0 && /[a-zA-Z0-9_-]/.test(s[m.index - 1])) continue;
     const openIdx = s.indexOf("(", m.index);
     const closeIdx = findColorFnParenEnd(s, openIdx);
@@ -1110,6 +1132,7 @@ function isTokenizedColorFnExpr(fnText) {
     if (closeIdx === -1) { tc = openIdx + 1; topRe.lastIndex = tc; continue; }
     tc = closeIdx + 1;
     topRe.lastIndex = tc;
+    if (varSpans.some(([vs, ve]) => tm.index > vs && tm.index < ve)) continue;
     if (fnName === "color-mix" || fnName === "light-dark") continue;
     if (checkedCompositeSpans.some(([cs, ce]) => tm.index >= cs && tm.index < ce)) continue;
     const innerFn = s.slice(openIdx + 1, closeIdx);
@@ -1183,6 +1206,7 @@ function extractTwArbitraryBracket(tok) {
 }
 
 function isHardcodedTwArbitraryColor(tok) {
+  if (isTokenizedTwArbitraryColor(tok)) return false;
   const innerBracket = extractTwArbitraryBracket(tok);
   if (!innerBracket) return false;
   const rawInner = innerBracket
@@ -12995,6 +13019,36 @@ export const Logo = () => (
       assert.equal(r90AttrsStyleRes.status, 0, `R90 A3-M5 attrs style no-tw: ${r90AttrsStyleRes.stdout}`);
       assert.match(r90AttrsStyleRes.stdout, /twArbitrary=0\b/);
       assert.match(r90AttrsStyleRes.stdout, /styleColors=1\b/);
+
+      // Round 91 A3-M3: Tailwind arbitrary var(--token, #hex) & var(--token, rgb(...)) fallback parity
+      for (const [label, fn, cls] of [
+        ["var hex fallback", "r91-tok-hex.tsx", "bg-[var(--brand,#ff00aa)]"],
+        ["var rgb fallback", "r91-tok-rgb.tsx", "bg-[var(--brand,rgb(255,0,0))]"],
+        ["var color-mix fallback", "r91-tok-mix.tsx", "bg-[var(--brand,color-mix(in_srgb,#ff0000_50%,blue))]"],
+        ["hsl var hex fallback", "r91-tok-hsl.tsx", "bg-[hsl(var(--primary,#ff00aa))]"],
+        ["color-mix var rgb fallback", "r91-tok-cmix-rgb.tsx", "bg-[color-mix(in_srgb,var(--brand,rgb(255,0,0)),transparent)]"],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, `export const Ok = () => <div className="${cls}" />;\n`);
+        const res = runGate(checker, fp, { DSAF_MAX_TW_ARBITRARY: "0", DSAF_MAX_HARDCODED_COLORS: "0" });
+        assert.equal(res.status, 0, `R91 A3-M3 allowed (${label}): ${res.stdout}`);
+        assert.match(res.stdout, /twArbitrary=0\b/);
+        assert.match(res.stdout, /styleColors=0\b/);
+      }
+
+      for (const [label, fn, cls] of [
+        ["bare hex", "r91-bad-hex.tsx", "bg-[#ff00aa]"],
+        ["gradient var+hex", "r91-bad-grad-hex.tsx", "bg-[linear-gradient(var(--a),#ff00aa)]"],
+        ["gradient var+rgb", "r91-bad-grad-rgb.tsx", "bg-[linear-gradient(var(--a),rgb(255,0,0))]"],
+        ["rgba var alpha", "r91-bad-rgba-alpha.tsx", "bg-[rgba(255,0,170,var(--alpha))]"],
+        ["color-mix hardcoded rgb", "r91-bad-cmix-rgb.tsx", "bg-[color-mix(in_srgb,var(--a),rgb(255,0,0))]"],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, `export const Bad = () => <div className="${cls}" />;\n`);
+        const res = runGate(checker, fp, { DSAF_MAX_TW_ARBITRARY: "0", DSAF_MAX_HARDCODED_COLORS: "0" });
+        assert.equal(res.status, 1, `R91 A3-M3 flagged (${label}): ${res.stdout}`);
+        assert.match(res.stdout, /twArbitrary=1\b/, `R91 A3-M3 flagged (${label}): expected twArbitrary=1, got ${res.stdout}`);
+      }
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)
