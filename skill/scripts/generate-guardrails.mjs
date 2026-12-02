@@ -5904,7 +5904,7 @@ function computeJsStringLiteralSpans(src, isMarkupSfc = false, ext = "") {
   return computeMarkupRegions(src, isMarkupSfc, ext).strSpans;
 }
 
-function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "", preSvgRanges = []) {
+function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "", preSvgRanges = [], depth = 0) {
   const inPreSvg = (idx) => preSvgRanges.some((r) => idx >= r.start && idx < r.end);
   const BT = String.fromCharCode(96);
   const chars = raw.split("");
@@ -6235,10 +6235,119 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         !t.exprSpans.some(([es, ee]) => idx >= es && idx < ee)
     );
   const extraTwSlices = [];
+  const extraSvgSlices = [];
+  const scanEmbeddedJsxInSlice = (jsSlice, sliceBaseLine = 1) => {
+    if (!allowJsxInFile || depth >= 6 || !jsSlice || !jsSlice.includes("<")) return;
+    const s = String(jsSlice);
+    const scanJsExpr = (s0, e0, initSig = "") => {
+      let k = s0;
+      let lastSig = initSig;
+      const pStack = [];
+      while (k < e0) {
+        const ch = s[k];
+        if (ch === "/" && s[k + 1] === "*") {
+          const ce = s.indexOf("*/", k + 2);
+          k = ce === -1 || ce + 2 > e0 ? e0 : ce + 2;
+          continue;
+        }
+        if (ch === "/" && s[k + 1] === "/") {
+          while (k < e0 && s[k] !== "\\n") k++;
+          continue;
+        }
+        const reEnd = skipJsRegexLiteral(s, k, lastSig, s0, true);
+        if (reEnd !== -1 && reEnd <= e0) {
+          lastSig = "/";
+          k = reEnd;
+          continue;
+        }
+        if (ch === "<") {
+          const je = skipJsxElementInExpr(s, k, e0, lastSig, s0);
+          if (je !== -1) {
+            const jsxText = s.slice(k, je);
+            const jsxBaseLine = sliceBaseLine + lineAtSrc(s, k) - 1;
+            const subPreSvg = findSvgBlockRanges(jsxText, false, ext);
+            const sub = extractStyleRegions(jsxText, false, false, ext, subPreSvg, depth + 1);
+            const lineOff = jsxBaseLine - 1;
+            for (const c of sub.styleChunks) pushStyleChunk(c.text, (c.baseLine || 1) + lineOff);
+            for (const c of sub.importantChunks) pushImpChunk(c.text, (c.baseLine || 1) + lineOff);
+            for (const dw of sub.deferredCssWaivers) {
+              mergeWaivedFromCss(dw.src, dw.comments, (dw.baseLine || 1) + lineOff);
+            }
+            if (subPreSvg.length > 0 && sub.remainder) {
+              extraSvgSlices.push({ text: sub.remainder, baseLine: jsxBaseLine });
+            }
+            for (const es of sub.extraSvgSlices || []) {
+              extraSvgSlices.push({ text: es.text, baseLine: (es.baseLine || 1) + lineOff });
+            }
+            lastSig = ">";
+            k = je;
+            continue;
+          }
+        }
+        if (ch === BT) {
+          let tk = k + 1;
+          while (tk < e0) {
+            if (s[tk] === "\\\\" && tk + 1 < e0) {
+              tk += 2;
+              continue;
+            }
+            if (s[tk] === "$" && tk + 1 < e0 && s[tk + 1] === "{") {
+              const se = findBalancedDelimEnd(s, tk + 1, "{", "}", true);
+              if (se !== -1 && se < e0) {
+                scanJsExpr(tk + 2, se, "{");
+                tk = se + 1;
+                continue;
+              }
+            }
+            if (s[tk] === BT) {
+              tk++;
+              break;
+            }
+            tk++;
+          }
+          lastSig = BT;
+          k = tk;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          const q = ch;
+          k++;
+          while (k < e0) {
+            if (s[k] === "\\\\" && k + 1 < e0) {
+              k += 2;
+              continue;
+            }
+            if (s[k] === q || s[k] === "\\n") {
+              k++;
+              break;
+            }
+            k++;
+          }
+          lastSig = q;
+          continue;
+        }
+        if (ch === "(") {
+          pStack.push(isCtrlParenBefore(s.slice(Math.max(s0, k - 32), k)));
+          lastSig = "(";
+        } else if (ch === ")") {
+          lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")";
+        } else if (ch === "=" && s[k + 1] === ">") {
+          lastSig = "=>";
+          k += 2;
+          continue;
+        } else if (!/\\s/.test(ch)) {
+          lastSig = ch;
+        }
+        k++;
+      }
+    };
+    scanJsExpr(0, s.length, "");
+  };
   let taggedCursor = 0;
   for (const m of afterStyleTags.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled|css|createGlobalStyle|keyframes)(?![a-zA-Z0-9_$])/g)) {
     if (m.index < taggedCursor || inJsStr(m.index) || inProse(m.index) || inPreSvg(m.index)) continue;
     let pos = m.index + m[0].length;
+    let styledTargetSpan = null;
     if (m[0] === "styled") {
       pos = skipOptionalTsGeneric(afterStyleTags, pos);
       if (pos === -1) continue;
@@ -6254,6 +6363,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
       } else if (afterStyleTags[pos] === "(") {
         const pEnd = findBalancedParenEnd(afterStyleTags, pos, allowJsxInFile);
         if (pEnd === -1) continue;
+        styledTargetSpan = [pos + 1, pEnd];
         pos = pEnd + 1;
       } else {
         continue;
@@ -6554,13 +6664,25 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
     }
     const pushAttrsTwSlices = () => {
       for (const [as, ae] of attrsTwSpans) {
-        const aChars = afterStyleTags.slice(as, ae).split("");
+        const rawAttrsText = afterStyleTags.slice(as, ae);
+        const attrsBaseLine = lineAtSrc(afterStyleTags, as);
+        const aChars = rawAttrsText.split("");
         for (const [cs, ce] of chainCallSpans) {
           if (ce <= as || cs >= ae) continue;
           maskRange(aChars, Math.max(0, cs - as), Math.min(aChars.length, ce - as));
         }
-        extraTwSlices.push({ text: aChars.join(""), baseLine: lineAtSrc(afterStyleTags, as) });
+        extraTwSlices.push({ text: aChars.join(""), baseLine: attrsBaseLine });
+        scanEmbeddedJsxInSlice(rawAttrsText, attrsBaseLine);
       }
+    };
+    const pushStyledTargetSlices = () => {
+      if (!styledTargetSpan) return;
+      const [ts, te] = styledTargetSpan;
+      const tText = afterStyleTags.slice(ts, te);
+      if (!tText || !tText.includes("<")) return;
+      const tBaseLine = lineAtSrc(afterStyleTags, ts);
+      extraTwSlices.push({ text: tText, baseLine: tBaseLine });
+      scanEmbeddedJsxInSlice(tText, tBaseLine);
     };
     const afterGen = skipOptionalTsGeneric(afterStyleTags, pos);
     if (afterGen === -1) continue;
@@ -6604,6 +6726,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
     if (afterStyleTags[afterGen] === BT) {
       const btEnd = findTemplateLiteralEnd(afterStyleTags, afterGen, allowJsxInFile);
       if (btEnd === -1) continue;
+      pushStyledTargetSlices();
       pushAttrsTwSlices();
       for (let tk = afterGen + 1; tk < btEnd; tk++) {
         if (afterStyleTags[tk] === "\\\\" && tk + 1 < btEnd) {
@@ -6613,7 +6736,10 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         if (afterStyleTags[tk] === "$" && tk + 1 < btEnd && afterStyleTags[tk + 1] === "{") {
           const eEnd = findBalancedBraceEnd(afterStyleTags, tk + 1, allowJsxInFile);
           if (eEnd === -1 || eEnd >= btEnd) break;
-          extraTwSlices.push({ text: afterStyleTags.slice(tk + 2, eEnd), baseLine: lineAtSrc(afterStyleTags, tk + 2) });
+          const exprText = afterStyleTags.slice(tk + 2, eEnd);
+          const exprBaseLine = lineAtSrc(afterStyleTags, tk + 2);
+          extraTwSlices.push({ text: exprText, baseLine: exprBaseLine });
+          scanEmbeddedJsxInSlice(exprText, exprBaseLine);
           tk = eEnd;
         }
       }
@@ -6640,8 +6766,12 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
       const callEnd = findBalancedParenEnd(afterStyleTags, afterGen, allowJsxInFile);
       if (callEnd === -1) continue;
       if (isBareHelper && isNonCallHelperDecl(afterStyleTags, m.index, afterGen, callEnd)) continue;
+      pushStyledTargetSlices();
       pushAttrsTwSlices();
-      extraTwSlices.push({ text: afterStyleTags.slice(afterGen + 1, callEnd), baseLine: lineAtSrc(afterStyleTags, afterGen + 1) });
+      const callArgText = afterStyleTags.slice(afterGen + 1, callEnd);
+      const callArgBaseLine = lineAtSrc(afterStyleTags, afterGen + 1);
+      extraTwSlices.push({ text: callArgText, baseLine: callArgBaseLine });
+      scanEmbeddedJsxInSlice(callArgText, callArgBaseLine);
       for (const [cs, ce] of chainCallSpans) scanStyleCallArg(cs, ce);
       scanStyleCallArg(afterGen + 1, callEnd);
       maskRange(chars, m.index, callEnd + 1);
@@ -6989,6 +7119,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
     importantChunks: impChunks,
     deferredCssWaivers,
     extraTwSlices,
+    extraSvgSlices,
     remainder: chars.join(""),
   };
 }
@@ -8561,7 +8692,7 @@ if (isStyle) {
       fileExt === ".astro"
     );
     const preSvgRanges = findSvgBlockRanges(cleanRaw, isMarkupSfc, fileExt);
-    const { styleSurface, styleChunks, importantChunks, deferredCssWaivers, extraTwSlices, remainder } = extractStyleRegions(
+    const { styleSurface, styleChunks, importantChunks, deferredCssWaivers, extraTwSlices, extraSvgSlices, remainder } = extractStyleRegions(
       cleanRaw,
       lowerRel.endsWith(".svelte"),
       isMarkupSfc,
@@ -8621,16 +8752,26 @@ if (isStyle) {
       }
     }
     const noTwRemainder = twAnalysis.maskTwInRemainder(${checkTailwind});
-    const remChars = noTwRemainder.split("");
-    for (const r of findSvgBlockRanges(noTwRemainder, isMarkupSfc, fileExt)) {
-      const seg = noTwRemainder.slice(r.start, r.end);
-      const cleanSvgSeg = stripCommentsInSvgStyleTags(seg, lowerRel.endsWith(".svelte"), isMarkupSfc, fileExt);
-      const svgNoUrls = maskCssUrls(cleanSvgSeg, !/^\\.(?:html?|vue)$/i.test(fileExt)).replace(
-        /(?<![-\\w])(?:(?:xlink:)?href|xlinkHref|src)\\s*=\\s*(?:["']#[0-9a-fA-F]{3,8}["']|\\{\\s*["']#[0-9a-fA-F]{3,8}["']\\s*\\})/gi,
-        (m) => m.replace(/[^\\n]/g, " ")
-      );
-      svgHits += (svgNoUrls.match(HEX_RE) || []).length;
-      maskRange(remChars, r.start, r.end);
+    const scanSvgText = (svgSrc) => {
+      const svgChars = svgSrc.split("");
+      for (const r of findSvgBlockRanges(svgSrc, isMarkupSfc, fileExt)) {
+        const seg = svgSrc.slice(r.start, r.end);
+        const cleanSvgSeg = stripCommentsInSvgStyleTags(seg, lowerRel.endsWith(".svelte"), isMarkupSfc, fileExt);
+        const svgNoUrls = maskCssUrls(cleanSvgSeg, !/^\\.(?:html?|vue)$/i.test(fileExt)).replace(
+          /(?<![-\\w])(?:(?:xlink:)?href|xlinkHref|src)\\s*=\\s*(?:["']#[0-9a-fA-F]{3,8}["']|\\{\\s*["']#[0-9a-fA-F]{3,8}["']\\s*\\})/gi,
+          (m) => m.replace(/[^\\n]/g, " ")
+        );
+        svgHits += (svgNoUrls.match(HEX_RE) || []).length;
+        maskRange(svgChars, r.start, r.end);
+      }
+      return svgChars;
+    };
+    const remChars = scanSvgText(noTwRemainder);
+    for (const es of extraSvgSlices || []) {
+      const esText = ${checkTailwind}
+        ? extractTailwindClassAnalysis(es.text, [], false, isMarkupSfc ? ".js" : fileExt, []).maskTwInRemainder(true)
+        : es.text;
+      scanSvgText(esText);
     }
     const afterSvgBlocks = remChars.join("");
     const remRegions = computeMarkupRegions(afterSvgBlocks, isMarkupSfc, fileExt);
@@ -13049,6 +13190,73 @@ export const Logo = () => (
         assert.equal(res.status, 1, `R91 A3-M3 flagged (${label}): ${res.stdout}`);
         assert.match(res.stdout, /twArbitrary=1\b/, `R91 A3-M3 flagged (${label}): expected twArbitrary=1, got ${res.stdout}`);
       }
+
+      // Round 92 A3-M1: JSX embedded in styled/css templates, calls, .attrs(), and styled(Target) must extract inline styles, !important, and <svg>
+      for (const [label, fn, src, expRegex] of [
+        [
+          "styled tpl jsx style",
+          "r92-tpl-jsx-style.tsx",
+          'export const B = styled.div`${() => <div style={{ color: "#ff00aa" }} />}`;\n',
+          /styleColors=1\b/,
+        ],
+        [
+          "styled tpl jsx important",
+          "r92-tpl-jsx-imp.tsx",
+          'export const C = styled.div`${() => <div style={{ color: "var(--c) !important" }} />}`;\n',
+          /styleColors=0\s+important=1\b/,
+        ],
+        [
+          "styled call jsx style",
+          "r92-call-jsx-style.tsx",
+          'export const D = styled.div(() => <div style={{ color: "#ff00aa" }} />);\n',
+          /styleColors=1\b/,
+        ],
+        [
+          "attrs children jsx style",
+          "r92-attrs-jsx-style.tsx",
+          'export const E = styled.div.attrs({ children: <div style={{ color: "#ff00aa" }} /> })`color: var(--c);`;\n',
+          /styleColors=1\b/,
+        ],
+        [
+          "styled target fn jsx style",
+          "r92-target-jsx-style.tsx",
+          'export const F = styled((p) => <button style={{ color: "#ff00aa" }} {...p} />)`color: var(--c);`;\n',
+          /styleColors=1\b/,
+        ],
+        [
+          "styled tpl jsx svg+tw",
+          "r92-tpl-jsx-svg.tsx",
+          'export const G = styled.div`${() => <svg className="bg-[#ff00aa]" fill="#112233" />}`;\n',
+          /styleColors=0\b.*twArbitrary=1\b.*svgColors=1\b/,
+        ],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, src);
+        const res = runGate(checker, fp, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_IMPORTANT: "0", DSAF_MAX_TW_ARBITRARY: "0", DSAF_MAX_SVG_COLORS: "0" });
+        assert.equal(res.status, 1, `R92 A3-M1 (${label}): expected failure, got ${res.stdout}`);
+        assert.match(res.stdout, expRegex, `R92 A3-M1 (${label}): expected ${expRegex}, got ${res.stdout}`);
+      }
+
+      const r92ProseOk = join(r72Dir, "r92-prose-ok.tsx");
+      writeFileSync(r92ProseOk, 'export const OkProse = styled.div`${() => <div style={{ color: "var(--c)" }}>#ff00aa !important</div>}`;\n');
+      const r92ProseRes = runGate(checker, r92ProseOk, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_IMPORTANT: "0" });
+      assert.equal(r92ProseRes.status, 0, `R92 A3-M1 negative prose: ${r92ProseRes.stdout}`);
+
+      const r92WaivedOk = join(r72Dir, "r92-waived-ok.tsx");
+      writeFileSync(
+        r92WaivedOk,
+        [
+          "export const OkWaived = styled.div`",
+          "  ${() => <div style={{",
+          "    /* dsaf-ignore dsaf/hardcoded-color -- brand palette swatch */",
+          '    color: "#ff00aa"',
+          "  }} />}",
+          "`;",
+          "",
+        ].join("\n")
+      );
+      const r92WaivedRes = runGate(checker, r92WaivedOk, { DSAF_MAX_HARDCODED_COLORS: "0" });
+      assert.equal(r92WaivedRes.status, 0, `R92 A3-M1 negative waived: ${r92WaivedRes.stdout}`);
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

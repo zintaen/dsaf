@@ -11697,9 +11697,11 @@ export function scanUiContent(raw, filePath, options = {}) {
     let twInput = isStyle ? nonVars : cleanComments;
     if (!isStyle && styleTagRanges.length > 0) {
       const twChars = cleanComments.split("");
+      const cleanSvgRanges = findSvgBlockRanges(cleanComments, { ...markupOpts, markupCtx: fullMarkupCtx });
+      const inCleanSvg = (idx) => cleanSvgRanges.some((r) => idx >= r.start && idx < r.end);
       for (const [s0, e0] of styleTagRanges) {
         for (let k = s0; k < e0 && k < twChars.length && k < nonVars.length; k++) {
-          twChars[k] = nonVars[k];
+          if (!inCleanSvg(k)) twChars[k] = nonVars[k];
         }
       }
       twInput = twChars.join("");
@@ -17472,6 +17474,37 @@ function runSelfTest() {
         const res = scanUiContent(`export const X = () => <button className="${cls}" />;\n`, `r91-df-tw-bad-${label}.tsx`, { tier: "floor" });
         assert.equal(res.counts.floor, 1, `R91 A3-M2 TW bad (${label}): ${JSON.stringify(res.active)}`);
       }
+
+      // R92 A3-L1: <svg> inside CSS-in-JS tagged template ${...} interpolation must keep dsaf/tailwind-arbitrary in Reflex mode
+      const r92SvgInTpl = scanUiContent(
+        'export const B = styled.div`${() => <svg className="bg-[#ff00aa]" fill="#112233" />}`;\n',
+        "r92-svg-in-tpl.tsx",
+        { tier: "reflex" }
+      );
+      assert.equal(
+        r92SvgInTpl.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length,
+        1,
+        `R92 A3-L1: expected 1 dsaf/tailwind-arbitrary finding on SVG inside styled template, got ${JSON.stringify(r92SvgInTpl.active)}`
+      );
+      assert.equal(
+        r92SvgInTpl.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length,
+        0,
+        "R92 A3-L1: SVG fill attribute must stay masked from dsaf/hardcoded-color"
+      );
+
+      const r92SvgPadInTpl = scanUiContent(
+        'export const C = styled.div`${() => <svg className="p-[13px]" />}`;\n',
+        "r92-svg-pad-in-tpl.tsx",
+        { tier: "reflex" }
+      );
+      assert.equal(r92SvgPadInTpl.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 1);
+
+      const r92SvgSafeInTpl = scanUiContent(
+        'export const Ok = styled.div`${() => <svg className="before:content-[\'#ff00aa\']" fill="#112233" />}`;\n',
+        "r92-svg-safe-in-tpl.tsx",
+        { tier: "reflex" }
+      );
+      assert.equal(r92SvgSafeInTpl.active.length, 0);
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

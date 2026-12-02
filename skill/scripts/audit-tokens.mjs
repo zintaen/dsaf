@@ -5852,10 +5852,9 @@ export function scanTarget(targetPath, options = {}) {
       const refChars = maskedRefs.split("");
       for (const r of embeddedStyleRanges) {
         const seg = linePreservingNonVar.slice(r.start, r.end);
-        const rep =
-          r.isDangerousHtml || r.isJsxStyle
-            ? stripRawCssCommentsPreservingLines(cleanStyleBlockTextPreservingLines(seg, true, true))
-            : maskCssQuotedStringsPreservingLines(stripRawCssCommentsPreservingLines(seg));
+        const rep = r.isDangerousHtml
+          ? stripRawCssCommentsPreservingLines(cleanStyleBlockTextPreservingLines(seg, true, true))
+          : maskCssQuotedStringsPreservingLines(stripRawCssCommentsPreservingLines(seg));
         for (let k = 0; k < rep.length && r.start + k < r.end; k++) refChars[r.start + k] = rep[k];
       }
       for (const r of cssInJsRanges) {
@@ -11048,6 +11047,36 @@ function runSelfTest() {
         );
         const r90JsxSpRes = scanTarget(r90JsxSp);
         assert.equal(r90JsxSpRes.drift.offGridSpacingHits, 2, `R90 A2-L6: expected 2 off-grid hits (jsx + dangerouslySetInnerHTML), got ${r90JsxSpRes.drift.offGridSpacingHits}`);
+
+        // R92 A2-M1: non-dangerous <style jsx> must not re-run cleanStyleBlockTextPreservingLines in varRefSurface
+        const r92Dir = join(r90Dir, "r92-jsx-vars");
+        mkdirSync(r92Dir, { recursive: true });
+        writeFileSync(join(r92Dir, "vars.css"), ":root { --brand: #1d4ed8; --ghost: #ef4444; }\n", "utf8");
+        writeFileSync(
+          join(r92Dir, "Comp.tsx"),
+          [
+            "export const Card = () => (",
+            "  <>",
+            '    <style jsx>{`.btn::before { content: "var(--ghost)"; color: var(--brand); }`}</style>',
+            '    <style jsx>{".alt::before { content: \\"var(--ghost)\\"; color: var(--brand); }"}</style>',
+            '    <style dangerouslySetInnerHTML={{ __html: \'.dng::before { content: "var(--ghost)"; color: var(--brand); }\' }} />',
+            "  </>",
+            ");",
+            "",
+          ].join("\n"),
+          "utf8"
+        );
+        const r92Res = scanTarget(r92Dir);
+        assert.equal(
+          r92Res.drift.colorTokenRefs,
+          3,
+          `R92 A2-M1: expected 3 real var(--brand) refs across template/string/dangerous <style jsx>, got ${r92Res.drift.colorTokenRefs}`
+        );
+        assert.equal(
+          r92Res.drift.orphanCssVariableCount,
+          1,
+          `R92 A2-M1: --ghost inside CSS content string must stay masked (orphan), got ${JSON.stringify(r92Res.drift)}`
+        );
       } finally {
         rmSync(r90Dir, { recursive: true, force: true });
       }
