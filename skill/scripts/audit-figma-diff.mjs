@@ -76,9 +76,6 @@ function cssColorFnToNormalized(s) {
       if (mainToks.length >= 2) {
         const rawCs = mainToks[0].toLowerCase();
         const cs = rawCs === "xyz" ? "xyz-d65" : rawCs;
-        if (cs === "srgb") {
-          return formatRgbaHexOrStr(parseCssColorToRgba(raw));
-        }
         let alphaNum = 1;
         let alphaValid = true;
         if (slashParts.length === 2) {
@@ -90,15 +87,26 @@ function cssColorFnToNormalized(s) {
             alphaValid = false;
           }
         }
-        if (CSS_COLOR_FN_SPACES.has(cs) && mainToks.length === 4 && alphaValid) {
+        if ((cs === "srgb" || CSS_COLOR_FN_SPACES.has(cs)) && mainToks.length === 4 && alphaValid) {
           const compNums = mainToks.slice(1).map((tok) => {
             if (/^none$/i.test(tok)) return 0;
             const v = evalCssNumericExpr(tok, 1, "scalar");
             return v !== null && Number.isFinite(v) ? v : NaN;
           });
           if (compNums.every(Number.isFinite)) {
-            const inGamut = colorSpaceInSrgbGamutToRgba(cs, compNums[0], compNums[1], compNums[2], alphaNum);
-            if (inGamut) return formatRgbaHexOrStr(inGamut);
+            if (cs === "srgb") {
+              if (compNums.every((n) => n >= -1e-6 && n <= 1 + 1e-6)) {
+                return formatRgbaHexOrStr([
+                  Math.round(Math.max(0, Math.min(1, compNums[0])) * 255),
+                  Math.round(Math.max(0, Math.min(1, compNums[1])) * 255),
+                  Math.round(Math.max(0, Math.min(1, compNums[2])) * 255),
+                  alphaNum,
+                ]);
+              }
+            } else {
+              const inGamut = colorSpaceInSrgbGamutToRgba(cs, compNums[0], compNums[1], compNums[2], alphaNum);
+              if (inGamut) return formatRgbaHexOrStr(inGamut);
+            }
           }
         }
         const fmtNumTok = (tok) => {
@@ -541,12 +549,6 @@ function normalizeValue(val, mode = null) {
       if (!nums.every((n) => typeof n === "number" && Number.isFinite(n))) {
         return `${cs}(${val.components.join(", ")})`;
       }
-      const isLegacy255 =
-        nums.every((n) => n >= 0 && n <= 255) &&
-        (nums.some((n) => n > 2) || (nums.every((n) => Number.isInteger(n)) && nums.some((n) => n > 1)));
-      const scale = isLegacy255 ? 1 : 255;
-      const toChan = (n) => Math.max(0, Math.min(255, Math.round(n * scale)));
-      const [r, g, b] = [toChan(nums[0]), toChan(nums[1]), toChan(nums[2])];
       const alpha =
         typeof val.alpha === "string" && /^none$/i.test(val.alpha.trim())
           ? 0
@@ -554,6 +556,20 @@ function normalizeValue(val, mode = null) {
           ? Math.max(0, Math.min(1, val.alpha))
           : 1;
       const roundedAlpha = Number(alpha.toFixed(4));
+      const isLegacy255 =
+        nums.every((n) => n >= 0 && n <= 255) &&
+        (nums.some((n) => n > 2) || (nums.every((n) => Number.isInteger(n)) && nums.some((n) => n > 1)));
+      if (!isLegacy255 && nums.some((n) => n < -1e-6 || n > 1 + 1e-6)) {
+        const fmtComp = (n) => {
+          const r = Number(n.toFixed(4));
+          return Object.is(r, -0) ? 0 : r;
+        };
+        const aSuf = Math.abs(roundedAlpha - 1) <= 1e-6 ? "" : ` / ${roundedAlpha}`;
+        return normalizeCssNumberString(`color(srgb ${nums.map(fmtComp).join(" ")}${aSuf})`);
+      }
+      const scale = isLegacy255 ? 1 : 255;
+      const toChan = (n) => Math.max(0, Math.min(255, Math.round(n * scale)));
+      const [r, g, b] = [toChan(nums[0]), toChan(nums[1]), toChan(nums[2])];
       if (Math.abs(roundedAlpha - 1) > 1e-6) {
         return normalizeCssNumberString(`rgba(${r}, ${g}, ${b}, ${roundedAlpha})`);
       }
@@ -683,6 +699,16 @@ function normalizeValue(val, mode = null) {
         const inGamut = colorSpaceInSrgbGamutToRgba(cs, c0, c1, c2, alpha);
         if (inGamut) return formatRgbaHexOrStr(inGamut);
         return normalizeCssNumberString(`color(${cs} ${fmtNum(c0)} ${fmtNum(c1)} ${fmtNum(c2)}${aSuf})`);
+      } else if (cs === "srgb") {
+        if ([c0, c1, c2].every((n) => n >= -1e-6 && n <= 1 + 1e-6)) {
+          return formatRgbaHexOrStr([
+            Math.round(Math.max(0, Math.min(1, c0)) * 255),
+            Math.round(Math.max(0, Math.min(1, c1)) * 255),
+            Math.round(Math.max(0, Math.min(1, c2)) * 255),
+            alpha,
+          ]);
+        }
+        return normalizeCssNumberString(`color(srgb ${fmtNum(c0)} ${fmtNum(c1)} ${fmtNum(c2)}${aSuf})`);
       }
     }
     const mixRgba = parseCssColorToRgba(s, mode);
@@ -3652,9 +3678,11 @@ export function scanCodeConnect(codeConnectDir) {
       }
     }
     for (const m of txt.matchAll(/\/\/\s*component\s*=\s*([A-Za-z0-9_.-]+)/g)) {
+      if (inJsStr(m.index)) continue;
       found.add(m[1]);
     }
     for (const m of cleanTxt.matchAll(/\bexport\s+default\s*\{/g)) {
+      if (inJsStr(m.index)) continue;
       let cur = m.index + m[0].length;
       let depth = 1;
       let pD = 0;
@@ -5967,8 +5995,9 @@ function runSelfTest() {
     const r34Cc = scanCodeConnect(r34CcDir);
     assert.ok(r34Cc.mappedComponents.includes("ds-button"), `R34 A2-L18: URL-first figma.connect must extract ds-button, got ${JSON.stringify(r34Cc.mappedComponents)}`);
 
-    // Round 36 (R35-A2-M1 out-of-gamut srgb, R35-A2-M4 fontFamily array, R35-A2-M5 CSS Color 4 & / 1 alpha):
-    assert.equal(valuesMatch({ colorSpace: "srgb", components: [1.093, -0.226, -0.15] }, "#ff0000"), true);
+    // Round 36 + Round 88 (out-of-gamut srgb stays canonical un-clamped per CSS Color 4 / W3C DTCG, matching color(srgb ...) and never mis-scaling to #010000 or clipping to #ff0000):
+    assert.equal(valuesMatch({ colorSpace: "srgb", components: [1.093, -0.226, -0.15] }, "color(srgb 1.093 -0.226 -0.15)"), true);
+    assert.equal(valuesMatch({ colorSpace: "srgb", components: [1.093, -0.226, -0.15] }, "#ff0000"), false);
     assert.equal(valuesMatch({ colorSpace: "srgb", components: [1.093, -0.226, -0.15] }, "#010000"), false);
     assert.equal(valuesMatch(["IBM Plex Sans", "Helvetica Neue"], "IBM Plex Sans"), true);
     assert.equal(valuesMatch("color(srgb 1 0 0)", "#ff0000"), true);
@@ -7946,6 +7975,36 @@ function runSelfTest() {
       assert.equal(r84ShipCmp.summary.matchedCount, 7);
       assert.equal(r84ShipCmp.summary.definedNotShippedCount, 0);
       assert.equal(r84ShipCmp.summary.triangulationCoveragePct, 100);
+    }
+
+    // Round 88 regressions: out-of-gamut color(srgb ...)/srgb objects & export default inside strings
+    {
+      assert.equal(valuesMatch("color(srgb 1.2 0 0)", "#ff0000"), false);
+      assert.equal(valuesMatch("color(srgb -0.2 0 0)", "#000000"), false);
+      assert.equal(valuesMatch({ colorSpace: "srgb", components: [1.2, 0, 0] }, "#ff0000"), false);
+      assert.equal(valuesMatch({ colorSpace: "srgb", components: [-0.2, 0, 0] }, "#000000"), false);
+      assert.equal(valuesMatch({ colorSpace: "srgb", components: [1.2, 0, 0] }, "color(srgb 1.2 0 0)"), true);
+      assert.equal(valuesMatch({ colorSpace: "srgb", components: [1.2, 0, 0], alpha: 0.5 }, "color(srgb 1.2 0 0 / 0.5)"), true);
+      assert.equal(valuesMatch("color(srgb 1 0 0)", "#ff0000"), true);
+      assert.equal(valuesMatch({ colorSpace: "srgb", components: [255, 0, 0] }, "#ff0000"), true);
+
+      const r88CcDir = join(scratch, "r88-cc");
+      mkdirSync(r88CcDir, { recursive: true });
+      writeFileSync(
+        join(r88CcDir, "Card.figma.tsx"),
+        [
+          'figma.connect(Card, "https://www.figma.com/file/x?node-id=1-2", {',
+          '  example: () => `export default { id: "GhostWidget" } // component=GhostComp`,',
+          "});",
+          "",
+        ].join("\n")
+      );
+      const r88CcRes = scanCodeConnect(r88CcDir);
+      assert.deepEqual(
+        r88CcRes.mappedComponents,
+        ["Card"],
+        `R88 F6: expected only ['Card'], got ${JSON.stringify(r88CcRes.mappedComponents)}`
+      );
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

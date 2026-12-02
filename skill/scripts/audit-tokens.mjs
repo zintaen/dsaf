@@ -3124,7 +3124,7 @@ function findBalIdx(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.length, 
   return -1;
 }
 
-function maskCssSelectorHeadersInRange(chars, src, start, end) {
+function maskCssSelectorHeadersInRange(chars, src, start, end, allowJsx = false, baseOffset = 0) {
   let headerStart = start;
   let quote = null;
   let parenDepth = 0;
@@ -3148,6 +3148,11 @@ function maskCssSelectorHeadersInRange(chars, src, start, end) {
       quote = ch;
       continue;
     }
+    if (ch === "/" && i + 1 < end && src[i + 1] === "*") {
+      const ce = src.indexOf("*/", i + 2);
+      i = ce === -1 || ce + 2 > end ? end - 1 : ce + 1;
+      continue;
+    }
     if (ch === "(") {
       parenDepth++;
       continue;
@@ -3158,7 +3163,7 @@ function maskCssSelectorHeadersInRange(chars, src, start, end) {
     }
     if (ch === "{") {
       if (i > start && (src[i - 1] === "#" || src[i - 1] === "$")) {
-        const endI = findBalIdx(src, i, "{", "}", end);
+        const endI = findBalIdx(src, i, "{", "}", end, allowJsx);
         if (endI !== -1) {
           interpSpans.push([i - 1, endI]);
           i = endI;
@@ -3183,7 +3188,7 @@ function maskCssSelectorHeadersInRange(chars, src, start, end) {
         }
         if (shouldMaskHdr && !/^[\s]*$/.test(hdr)) {
           for (let k = headerStart; k < i; k++) {
-            if (chars[k] !== "\n" && !inInterp(k)) chars[k] = " ";
+            if (chars[baseOffset + k] !== "\n" && !inInterp(k)) chars[baseOffset + k] = " ";
           }
         }
       }
@@ -3194,7 +3199,7 @@ function maskCssSelectorHeadersInRange(chars, src, start, end) {
       const stmtTrim = src.slice(headerStart, i).trimStart();
       if (/^@(?:import|charset|namespace)\b/i.test(stmtTrim)) {
         for (let k = headerStart; k < i; k++) {
-          if (chars[k] !== "\n" && !inInterp(k)) chars[k] = " ";
+          if (chars[baseOffset + k] !== "\n" && !inInterp(k)) chars[baseOffset + k] = " ";
         }
       }
       headerStart = i + 1;
@@ -3264,12 +3269,77 @@ function maskCssTemplateStringsPreservingLines(src, allowJsx = true) {
 }
 
 function maskNonColorHashContextsPreservingLines(src, isStyle, styleRanges = [], embeddedRanges = [], cssInJsRanges = [], markupOpts = null) {
-  const noUrls = maskCssUrlsPreservingLines(src);
-  const chars = noUrls.split("");
   if (isStyle) {
+    const noUrls = maskCssUrlsPreservingLines(src);
+    const chars = noUrls.split("");
     maskCssSelectorHeadersInRange(chars, noUrls, 0, noUrls.length);
     return maskCssQuotedStringsPreservingLines(chars.join(""));
   } else {
+    const chars = src.split("");
+    const allowJsxHash = !markupOpts?.isMarkupSfc && !isNonJsxPath(markupOpts?.filePath);
+    const cssInJsSet = new Set(cssInJsRanges);
+    for (const r of styleRanges) {
+      if (r.isDangerousHtml) continue;
+      const rawSlice = src.slice(r.start, r.end);
+      const workSrc = r.isJsString ? normalizeJsCssQuoteEscapesPreservingOffsets(rawSlice) : rawSlice;
+      const isTplRange = Boolean(r.isTemplate || cssInJsSet.has(r));
+      let urlInput = workSrc;
+      if (isTplRange && workSrc.includes("${")) {
+        const uChars = workSrc.split("");
+        let uq = null;
+        for (let p = 0; p < workSrc.length; p++) {
+          const uc = workSrc[p];
+          if (uq) {
+            if (uc === "\\" && p + 1 < workSrc.length) {
+              p++;
+              continue;
+            }
+            if (uc === "$" && p + 1 < workSrc.length && workSrc[p + 1] === "{") {
+              const endE = findBalIdx(workSrc, p + 1, "{", "}", workSrc.length, allowJsxHash);
+              if (endE !== -1) {
+                for (let k = p; k <= endE; k++) if (uChars[k] !== "\n") uChars[k] = "_";
+                p = endE;
+                continue;
+              }
+            }
+            if (uc === uq || uc === "\n") uq = null;
+            continue;
+          }
+          if (uc === "\\" && p + 1 < workSrc.length) {
+            p++;
+            continue;
+          }
+          if (uc === '"' || uc === "'") {
+            uq = uc;
+            continue;
+          }
+          if (uc === "$" && p + 1 < workSrc.length && workSrc[p + 1] === "{") {
+            const endE = findBalIdx(workSrc, p + 1, "{", "}", workSrc.length, allowJsxHash);
+            if (endE !== -1) {
+              for (let k = p; k <= endE; k++) if (uChars[k] !== "\n") uChars[k] = "_";
+              p = endE;
+            }
+          }
+        }
+        urlInput = uChars.join("");
+      }
+      const noUrlInput = maskCssUrlsPreservingLines(urlInput);
+      const noUrlChars = workSrc.split("");
+      for (let k = 0; k < noUrlInput.length; k++) {
+        if (noUrlInput[k] !== urlInput[k]) {
+          if (noUrlChars[k] !== "\n") noUrlChars[k] = " ";
+          if (chars[r.start + k] !== "\n") chars[r.start + k] = " ";
+          if (r.isJsString) {
+            let b = k - 1;
+            while (b >= 0 && rawSlice[b] === "\\") {
+              if (chars[r.start + b] !== "\n") chars[r.start + b] = " ";
+              b--;
+            }
+          }
+        }
+      }
+      maskCssSelectorHeadersInRange(chars, noUrlChars.join(""), 0, noUrlChars.length, allowJsxHash, r.start);
+    }
     for (const r of embeddedRanges) {
       if (r.isDangerousHtml) {
         const maskedDanger = transformStyleJsxCssSpansPreservingJs(chars.slice(r.start, r.end).join(""), (css) => {
@@ -3284,14 +3354,9 @@ function maskNonColorHashContextsPreservingLines(src, isStyle, styleRanges = [],
         for (let k = 0; k < maskedCss.length && r.start + k < r.end; k++) chars[r.start + k] = maskedCss[k];
       }
     }
-    const allowJsxHash = !markupOpts?.isMarkupSfc && !isNonJsxPath(markupOpts?.filePath);
     for (const r of cssInJsRanges) {
       const maskedCss = maskCssTemplateStringsPreservingLines(chars.slice(r.start, r.end).join(""), allowJsxHash);
       for (let k = 0; k < maskedCss.length && r.start + k < r.end; k++) chars[r.start + k] = maskedCss[k];
-    }
-    for (const r of styleRanges) {
-      if (r.isDangerousHtml) continue;
-      maskCssSelectorHeadersInRange(chars, noUrls, r.start, r.end);
     }
     for (const m of src.matchAll(/\b(?:href|to|src|action|xlink:href)\s*=\s*(?:\{\s*)?(["'`])[^"'`]*#[^"'`]*\1(?:\s*\})?/gi)) {
       maskRangePreservingLines(chars, m.index, m.index + m[0].length);
@@ -5351,8 +5416,21 @@ export function scanTarget(targetPath, options = {}) {
         : /(?<![a-zA-Z0-9_:-])style\s*=\s*(["'])([\s\S]*?)\1/g;
       for (const attrMatch of commentFreeRaw.matchAll(defStyleAttrRe)) {
         if (!isRealOpenTagAttrPos(rawMarkupCtx, attrMatch.index)) continue;
-        const attrStart = attrMatch.index + attrMatch[0].indexOf(attrMatch[2]);
-        const maskedAttrInner = maskCssQuotedStringsPreservingLines(attrMatch[2]);
+        const attrStart = attrMatch.index + attrMatch[0].indexOf(attrMatch[1]) + 1;
+        const maskedAttrInner = maskCssQuotedStringsPreservingLines(stripRawCssCommentsPreservingLines(attrMatch[2]));
+        for (const m of maskedAttrInner.matchAll(/(?<![a-zA-Z0-9_.&-])--([a-zA-Z0-9_-]+)\s*:(?!:)/g)) {
+          const name = `--${m[1]}`;
+          if (!isFrameworkInternalVar(name)) {
+            definedVars.add(name);
+            if (!varDefLocations.has(name)) varDefLocations.set(name, { file: rel, line: offsetToLine(commentFreeRaw, attrStart + m.index) });
+          }
+        }
+      }
+      for (const attrMatch of commentFreeRaw.matchAll(/(?<![a-zA-Z0-9_:-])css\s*=\s*(["'])([\s\S]*?)\1/g)) {
+        if (!isRealOpenTagAttrPos(rawMarkupCtx, attrMatch.index)) continue;
+        const attrStart = attrMatch.index + attrMatch[0].indexOf(attrMatch[1]) + 1;
+        const cleanCssAttr = stripRawCssCommentsPreservingLines(attrMatch[2]);
+        const maskedAttrInner = extractStyleQueryVarsAndMaskPreludes(maskCssQuotedStringsPreservingLines(cleanCssAttr), usedVars);
         for (const m of maskedAttrInner.matchAll(/(?<![a-zA-Z0-9_.&-])--([a-zA-Z0-9_-]+)\s*:(?!:)/g)) {
           const name = `--${m[1]}`;
           if (!isFrameworkInternalVar(name)) {
@@ -5539,6 +5617,19 @@ export function scanTarget(targetPath, options = {}) {
         const attrRep = blankCssCustomPropDeclsPreservingLines(val, { allowBracedExpr: true });
         for (let k = 0; k < attrRep.length && attrStart + k < attrStart + val.length; k++) {
           nvChars[attrStart + k] = attrRep[k];
+        }
+      }
+      for (const attrMatch of linePreservingSurface.matchAll(/(?<![a-zA-Z0-9_:-])css\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+        if (!isRealOpenTagAttrPos(nvMarkupCtx, attrMatch.index)) continue;
+        const val = attrMatch[1] !== undefined ? attrMatch[1] : attrMatch[2];
+        const qChar = attrMatch[1] !== undefined ? '"' : "'";
+        const attrStart = attrMatch.index + attrMatch[0].indexOf(qChar) + 1;
+        const noCmt = stripRawCssCommentsPreservingLines(val);
+        const attrRep = blankCssCustomPropDeclsPreservingLines(noCmt, { allowBracedExpr: true });
+        for (let k = 0; k < val.length && attrStart + k < nvChars.length; k++) {
+          if (attrRep[k] !== noCmt[k] && nvChars[attrStart + k] !== "\n") {
+            nvChars[attrStart + k] = " ";
+          }
         }
       }
       const nvCssInJsSpans = cssInJsRanges.map((tr) => [tr.start, tr.end]);
@@ -5963,6 +6054,14 @@ export function scanTarget(targetPath, options = {}) {
         scanHtmlStyleAttr(attrVal, attrStart);
         maskRangePreservingLines(jsChars, attrMatch.index, attrMatch.index + attrMatch[0].length);
       }
+      for (const attrMatch of linePreservingNonVar.matchAll(/(?<![a-zA-Z0-9_:-])css\s*=\s*(?:"([^"]*)"|'([^']*)')/g)) {
+        if (!isRealOpenTagAttrPos(spacingMarkupCtx, attrMatch.index)) continue;
+        const attrVal = attrMatch[1] !== undefined ? attrMatch[1] : attrMatch[2];
+        const qChar = attrMatch[1] !== undefined ? '"' : "'";
+        const attrStart = attrMatch.index + attrMatch[0].indexOf(qChar) + 1;
+        scanCssSpacingSlice(maskAtApplyDeclsPreservingLines(stripRawCssCommentsPreservingLines(attrVal)), attrStart);
+        maskRangePreservingLines(jsChars, attrMatch.index, attrMatch.index + attrMatch[0].length);
+      }
       const jsSpacingSurface = jsChars.join("");
       const styleSpans = [];
       for (const sm of jsSpacingSurface.matchAll(/(?<![a-zA-Z0-9_-])(?:style|sx|css)\s*=\s*\{/g)) {
@@ -6010,6 +6109,8 @@ export function scanTarget(targetPath, options = {}) {
       };
       for (const cm of jsSpacingSurface.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled\b|\bcss\b|\bcreateGlobalStyle\b|\bkeyframes\b)\s*/g)) {
         if (isSpProseOrStr(cm.index)) continue;
+        const isBareHelper = !/^styled(?:\s|$)/.test(cm[0]);
+        if (isBareHelper && /\bfunction\s*\*?\s*$/.test(jsSpacingSurface.slice(Math.max(0, cm.index - 24), cm.index))) continue;
         let cur = cm.index + cm[0].length;
         if (/^styled(?:\s|$)/.test(cm[0])) {
           cur = skipTsGenLocal(jsSpacingSurface, cur);
@@ -6046,7 +6147,9 @@ export function scanTarget(targetPath, options = {}) {
         cur = skipTsGenLocal(jsSpacingSurface, cur);
         if (jsSpacingSurface[cur] === "(") {
           const ep = findBalIdx(jsSpacingSurface, cur, "(", ")", jsSpacingSurface.length, allowJsxFile);
-          if (ep !== -1) styleSpans.push([cur + 1, ep]);
+          if (ep !== -1 && !(isBareHelper && isNonCallHelperDecl(jsSpacingSurface, cm.index, cur, ep))) {
+            styleSpans.push([cur + 1, ep]);
+          }
         }
       }
       const seenEntryKeys = new Set();
@@ -10408,6 +10511,91 @@ function runSelfTest() {
         assert.equal(r87CustomScan.ciFindings.active.length, 0, `A4 LOW-3: Custom Style prop leaked: ${JSON.stringify(r87CustomScan.ciFindings.active)}`);
       } finally {
         rmSync(r87Dir, { recursive: true, force: true });
+      }
+    }
+
+    // Round 88 regressions: unclosed url() outside styles, quoted css="...", /* { */ before color, non-call css() spacing guard
+    {
+      const r88Dir = mkdtempSync(join(scratch, "r88-"));
+      try {
+        const r88UrlTsx = join(r88Dir, "r88-url.tsx");
+        writeFileSync(
+          r88UrlTsx,
+          [
+            "const hint = `Enter url(foo`;",
+            'export const El = () => <div style={{ color: "#ff0000" }} />;',
+            "const end = `);`;",
+            "",
+          ].join("\n"),
+          "utf8"
+        );
+        const r88UrlTsxRes = scanTarget(r88UrlTsx);
+        const r88TsxColors = r88UrlTsxRes.ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color");
+        assert.equal(r88TsxColors.length, 1, `R88 F1 TSX: expected 1 color finding, got ${JSON.stringify(r88UrlTsxRes.ciFindings.active)}`);
+        assert.equal(r88TsxColors[0].line, 2);
+
+        const r88UrlHtml = join(r88Dir, "r88-url.html");
+        writeFileSync(
+          r88UrlHtml,
+          [
+            "<p>See url(foo</p>",
+            '<div style="color: #ff0000">x</div>',
+            "<p>)</p>",
+            "",
+          ].join("\n"),
+          "utf8"
+        );
+        const r88UrlHtmlRes = scanTarget(r88UrlHtml);
+        const r88HtmlColors = r88UrlHtmlRes.ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color");
+        assert.equal(r88HtmlColors.length, 1, `R88 F1 HTML: expected 1 color finding, got ${JSON.stringify(r88UrlHtmlRes.ciFindings.active)}`);
+        assert.equal(r88HtmlColors[0].line, 2);
+
+        const r88QuotedCss = join(r88Dir, "r88-quoted-css.tsx");
+        writeFileSync(
+          r88QuotedCss,
+          'export const C = () => <div css="--accent: #ff0000; --pad: 13px !important; color: var(--accent); padding: 13px;" />;\n',
+          "utf8"
+        );
+        const r88QuotedRes = scanTarget(r88QuotedCss);
+        assert.equal(r88QuotedRes.ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 0);
+        assert.equal(r88QuotedRes.ciFindings.active.filter((f) => f.ruleId === "dsaf/important-override").length, 0);
+        assert.equal(r88QuotedRes.ciFindings.active.filter((f) => f.ruleId === "dsaf/off-grid-spacing").length, 1);
+        assert.equal(r88QuotedRes.drift.semanticOrphanCount, 1);
+
+        const r88CommentBrace = join(r88Dir, "r88-comment-brace.tsx");
+        writeFileSync(
+          r88CommentBrace,
+          [
+            'const s = css("color: #ff0000 /* { */;");',
+            'export const D = () => <div css="color: #00ff00 /* { */;" />;',
+            "",
+          ].join("\n"),
+          "utf8"
+        );
+        const r88BraceRes = scanTarget(r88CommentBrace);
+        assert.equal(r88BraceRes.ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 2);
+
+        const r88EscUrl = join(r88Dir, "r88-esc-url.tsx");
+        writeFileSync(r88EscUrl, 'const u = css("background: url(\\"foo)bar\\"); color: #123456;");\n', "utf8");
+        const r88EscUrlRes = scanTarget(r88EscUrl);
+        const r88EscColors = r88EscUrlRes.ciFindings.active.filter((f) => f.ruleId === "dsaf/hardcoded-color");
+        assert.equal(r88EscColors.length, 1);
+        assert.ok(r88EscColors[0].message.includes("#123456"));
+
+        const r88FnCss = join(r88Dir, "r88-fn-css.tsx");
+        writeFileSync(
+          r88FnCss,
+          [
+            "export function css(opts = { padding: 13 }) { return opts; }",
+            'interface Api { css(opts: { margin: "13px" }): void; }',
+            "",
+          ].join("\n"),
+          "utf8"
+        );
+        const r88FnRes = scanTarget(r88FnCss);
+        assert.equal(r88FnRes.ciFindings.active.length, 0, `R88 F4: expected 0 findings, got ${JSON.stringify(r88FnRes.ciFindings.active)}`);
+      } finally {
+        rmSync(r88Dir, { recursive: true, force: true });
       }
     }
 
