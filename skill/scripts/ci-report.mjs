@@ -186,6 +186,85 @@ function skipWsAndBlockCommentsBack(s, pos, minStart = 0, allowNewlines = true) 
   return cur;
 }
 
+function findLineCommentStartOnLine(str, lineStart, lineEnd) {
+  let q = null;
+  let lastSig = "";
+  const pStack = [];
+  for (let k = lineStart; k < lineEnd; k++) {
+    const ch = str[k];
+    if (q) {
+      if (ch === "\\" && k + 1 < lineEnd) {
+        k++;
+        continue;
+      }
+      if (ch === q || ch === "\n") q = null;
+      continue;
+    }
+    if (ch === "/" && k + 1 < lineEnd && str[k + 1] === "/") return k;
+    if (ch === "/" && k + 1 < lineEnd && str[k + 1] === "*") {
+      const ce = str.indexOf("*/", k + 2);
+      if (ce === -1 || ce + 2 > lineEnd) return -1;
+      lastSig = " ";
+      k = ce + 1;
+      continue;
+    }
+    if (ch === "/") {
+      const reEnd = skipJsRegexInExpr(str, k, lastSig, lineStart);
+      if (reEnd !== -1 && reEnd <= lineEnd) {
+        lastSig = "/";
+        k = reEnd - 1;
+        continue;
+      }
+    }
+    if (ch === '"' || ch === "'") {
+      q = ch;
+      lastSig = ch;
+      continue;
+    }
+    if (ch === "`") {
+      const closeBt = str.indexOf("`", k + 1);
+      if (closeBt !== -1 && closeBt < lineEnd) {
+        q = "`";
+      }
+      lastSig = "`";
+      continue;
+    }
+    if (ch === "(") {
+      pStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(str.slice(Math.max(lineStart, k - 20), k)));
+      lastSig = "(";
+    } else if (ch === ")") {
+      lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")";
+    } else if (!/\s/.test(ch)) {
+      lastSig = ch === ">" && k > lineStart && str[k - 1] === "=" ? "=>" : ch;
+    }
+  }
+  return -1;
+}
+
+function skipWsAndJsCommentsBack(s, pos, minStart = 0) {
+  let cur = pos;
+  while (cur >= minStart) {
+    cur = skipWsAndBlockCommentsBack(s, cur, minStart, true);
+    if (cur < minStart) break;
+    const lineStart = Math.max(minStart, s.lastIndexOf("\n", cur) + 1);
+    const lc = findLineCommentStartOnLine(s, lineStart, cur + 1);
+    if (lc !== -1) {
+      cur = lc - 1;
+      continue;
+    }
+    break;
+  }
+  return cur;
+}
+
+function isRawHtmlTag(tagObjOrRaw, expectedLower, caseSensitive = false) {
+  const raw =
+    typeof tagObjOrRaw === "string"
+      ? tagObjOrRaw
+      : tagObjOrRaw?.rawTag || tagObjOrRaw?.tag || "";
+  return caseSensitive ? raw === expectedLower : raw.toLowerCase() === expectedLower;
+}
+
 function isTsNonNullBang(s, idx, minStart = 0) {
   const p = skipWsAndBlockCommentsBack(s, idx - 1, minStart, true);
   if (p < minStart || s[p] !== "!") return false;
@@ -664,6 +743,7 @@ export function findSvgBlockRanges(src, options = {}) {
   const ctx = options.markupCtx || scanMarkupContexts(s, options);
   const inJsStr = (idx) => ctx.jsStringSpans.some(([a, b]) => idx >= a && idx < b);
   const realOpenTagsByStart = new Map(ctx.openTags.map((t) => [t.start, t]));
+  const svgRawHtmlCaseSens = Boolean(allowBraceExprs || allowMustacheExprs || allowSvgJsx);
   const svgOpenTags = ctx.openTags.filter((t) => t.tag === "svg").sort((a, b) => a.start - b.start);
   let cursor = 0;
   for (const tag of svgOpenTags) {
@@ -715,12 +795,12 @@ export function findSvgBlockRanges(src, options = {}) {
         const knownTag = realOpenTagsByStart.get(scan);
         if (knownTag) {
           if (knownTag.tag === "svg" && !knownTag.selfClosing) depth++;
-          else if (!knownTag.selfClosing && knownTag.tag === "style") {
+          else if (!knownTag.selfClosing && isRawHtmlTag(knownTag, "style", svgRawHtmlCaseSens)) {
             const isScssTag = /\blang\s*=\s*["']s[ca]ss["']/i.test(s.slice(knownTag.start, knownTag.end));
             const ci = findStyleCloseRaw(s, knownTag.end, isScssTag);
             scan = ci ? ci.closeEnd : knownTag.end;
             continue;
-          } else if (!knownTag.selfClosing && knownTag.tag === "script") {
+          } else if (!knownTag.selfClosing && isRawHtmlTag(knownTag, "script", svgRawHtmlCaseSens)) {
             const allowScriptJsx = /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(s.slice(knownTag.start, knownTag.end));
             const ci = findScriptCloseRaw(s, knownTag.end, allowScriptJsx);
             scan = ci ? ci.closeEnd : knownTag.end;
@@ -741,7 +821,7 @@ export function findSvgBlockRanges(src, options = {}) {
         }
         const tagM = /^<([A-Za-z][A-Za-z0-9_.:-]*)(?=[\s/>])/.exec(s.slice(scan, scan + 64));
         if (tagM) {
-          const innerTag = tagM[1].toLowerCase();
+          const rawInnerTag = tagM[1];
           let ti = scan + 1;
           let tq = null;
           let tb = 0;
@@ -775,13 +855,13 @@ export function findSvgBlockRanges(src, options = {}) {
           let p = ti - 2;
           while (p >= scan && /\s/.test(s[p])) p--;
           const isSelf = p >= scan && s[p] === "/";
-          if (!isSelf && innerTag === "style") {
+          if (!isSelf && isRawHtmlTag(rawInnerTag, "style", svgRawHtmlCaseSens)) {
             const isScssTag = /\blang\s*=\s*["']s[ca]ss["']/i.test(s.slice(scan, ti));
             const ci = findStyleCloseRaw(s, ti, isScssTag);
             scan = ci ? ci.closeEnd : ti;
             continue;
           }
-          if (!isSelf && innerTag === "script") {
+          if (!isSelf && isRawHtmlTag(rawInnerTag, "script", svgRawHtmlCaseSens)) {
             const allowScriptJsx = /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(s.slice(scan, ti));
             const ci = findScriptCloseRaw(s, ti, allowScriptJsx);
             scan = ci ? ci.closeEnd : ti;
@@ -1271,11 +1351,41 @@ function findOpenHtmlAttrQuote(candBody) {
  * comments (`// ...` outside strings, regex literals, and CSS `url(...)`) while preserving exact lines.
  */
 function canOpenTagDirectiveBracket(allowGenerics, brack, nonExpr) {
-  return (
-    !allowGenerics ||
-    brack > 0 ||
-    (/\s/.test(nonExpr) && /(?:^|\s)(?:[:@]|[A-Za-z][A-Za-z0-9_.-]*:)[^\s=<>]*$/.test(nonExpr))
-  );
+  if (!allowGenerics || brack > 0) return true;
+  let d = 0;
+  let q = null;
+  let k = nonExpr.length - 1;
+  while (k >= 0) {
+    const ch = nonExpr[k];
+    if (q) {
+      if (ch === q && !(k > 0 && nonExpr[k - 1] === "\\")) q = null;
+      k--;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      q = ch;
+      k--;
+      continue;
+    }
+    if (ch === "]") {
+      d++;
+      k--;
+      continue;
+    }
+    if (ch === "[") {
+      d--;
+      if (d < 0) return false;
+      k--;
+      continue;
+    }
+    if (d === 0) {
+      if (/\s/.test(ch)) break;
+      if (ch === "=" || ch === "<" || ch === ">") return false;
+    }
+    k--;
+  }
+  if (d !== 0 || q !== null || k < 0) return false;
+  return /^(?:[:@]|[A-Za-z][A-Za-z0-9_.-]*:)/.test(nonExpr.slice(k + 1));
 }
 
 function inspectIncompleteOpenTagPrefix(s, ltIdx = 0, allowGenerics = true, allowUnquotedAttr = !allowGenerics) {
@@ -1636,7 +1746,7 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
 }
 
 function canStartBacktickAfterJsContext(s, backtickIdx, ctx) {
-  const cleanCtxEnd = skipWsAndBlockCommentsBack(ctx, ctx.length - 1, 0, true) + 1;
+  const cleanCtxEnd = skipWsAndJsCommentsBack(ctx, ctx.length - 1, 0) + 1;
   const effCtx = ctx.slice(0, cleanCtxEnd);
   return canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctx.length);
 }
@@ -1837,7 +1947,8 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
           if (tagRes && i + tagRes.end <= pos) {
             let enteredScriptJsx = false;
             if (!tagRes.selfClosing) {
-              if (tagRes.tag === "script" || tagRes.tag === "style") {
+              const rawHtmlCaseSens = effAllowJsx || effBraceExprs || mustacheExprs;
+              if (isRawHtmlTag(tagRes, "script", rawHtmlCaseSens) || isRawHtmlTag(tagRes, "style", rawHtmlCaseSens)) {
                 enteredScriptJsx = enterScriptOrStyleTag(tagRes, win.slice(0, tagRes.end), i + tagRes.end, !effIsMarkupSfc);
               } else if (!(/^[a-z]/.test(win[1] || "") && VOID_HTML_TAGS.has(tagRes.tag))) ctxStack.push({ kind: "markup", tag: tagRes.tag });
             }
@@ -1913,7 +2024,8 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
           if (tagRes && i + tagRes.end <= pos) {
             let enteredScriptJsx = false;
             if (!tagRes.selfClosing) {
-              if (tagRes.tag === "script" || tagRes.tag === "style") {
+              const rawHtmlCaseSens = effAllowJsx || effBraceExprs || mustacheExprs;
+              if (isRawHtmlTag(tagRes, "script", rawHtmlCaseSens) || isRawHtmlTag(tagRes, "style", rawHtmlCaseSens)) {
                 enteredScriptJsx = enterScriptOrStyleTag(tagRes, win.slice(0, tagRes.end), i + tagRes.end, !effIsMarkupSfc);
               } else if (!(/^[a-z]/.test(win[1] || "") && VOID_HTML_TAGS.has(tagRes.tag))) ctxStack.push({ kind: "markup", tag: tagRes.tag });
             }
@@ -1961,6 +2073,7 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
     const assignLine = chars.slice(lineStart, pos).join("").trim();
     return !/^(?:export\s+)?(?:const|let|var|return)\s+[A-Za-z_$][\w$]*\s*=$/.test(assignLine);
   };
+  isInOpenMarkup.inCodeContext = (pos) => Boolean(inRawTag || (fmFenceEnd !== -1 && pos < fmFenceEnd));
   return isInOpenMarkup;
 }
 
@@ -2097,6 +2210,11 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
         Boolean(kwM) &&
         /^(?:return|throw|typeof|void|delete|yield|await|export|import)$/.test(kwM[1]);
       const isInMarkupProse = isInOpenMarkupAt(i);
+      const isPureCodeOrCss =
+        isCssOnlyScan ||
+        /\.(?:css|scss|sass|less|js|mjs|cjs|ts|mts|cts|jsx|tsx)$/i.test(lowerFp) ||
+        Boolean(isInOpenMarkupAt.inCodeContext?.(i)) ||
+        (wantStringSpans && !isInMarkupProse);
       const isJsGtOp =
         lastSig === ">" &&
         !isInMarkupProse &&
@@ -2123,24 +2241,27 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
           const between = restOfLine.slice(0, rq);
           const afterQ = restOfLine.slice(rq + 1, rq + 16);
           const isOtherLeadingContraction =
+            !isPureCodeOrCss &&
             (rq === 0 || /[\s>([]/.test(rPrev)) &&
             /^(?:\d{2}s?\b|(?:tis|twas|twill|twere|em|til|bout|round|cause)\b)/i.test(afterQ) &&
             !/^(?:\d{2}s?|[a-z]+)'/i.test(afterQ);
           const isProseTailApostrophe =
+            !isPureCodeOrCss &&
             !isJsValueContext &&
             !/[=([,:;?+&|!{]\s*$/.test(lineBeforeQuote) &&
             (/[sSnN]/.test(rPrev) && /[A-Za-z0-9]/.test(rPrev2) || ((rPrev === "n" || rPrev === "N") && rPrev2 === "'")) &&
             (rNext === "" || /[\s<.,;:!?)\]}"]/.test(rNext));
           const allowMarkupCharsInQuote =
             !isInMarkupProse &&
-            (isStrictJsKw ||
+            (isPureCodeOrCss ||
+              isStrictJsKw ||
               (isJsKeywordBefore && !/=\s*$/.test(between) && !/<\s*\/?[A-Za-z][^>]*$/.test(between)) ||
               isJsGtOp ||
               /[([,:;?+&|!{<]/.test(lastSig) ||
               /=>\s*$/.test(prevWord) ||
               (lastSig === "=" && !inTagTextEq));
           if (
-            !(/[A-Za-z]/.test(rPrev) && /[A-Za-z]/.test(rNext)) &&
+            (isPureCodeOrCss || !(/[A-Za-z]/.test(rPrev) && /[A-Za-z]/.test(rNext))) &&
             !isOtherLeadingContraction &&
             !isProseTailApostrophe &&
             (allowMarkupCharsInQuote || (!/[<>]/.test(between) && !/=\s*$/.test(between)))
@@ -2153,6 +2274,7 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
       const inTagTextEqFinal =
         inTagTextEq && !hasClosingQuoteOnLine;
       const effJsValueContext =
+        isPureCodeOrCss ||
         (isJsKeywordBefore && hasClosingQuoteOnLine) ||
         lastSig === "" ||
         isJsGtOp ||
@@ -2161,13 +2283,15 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
         (lastSig === "=" && !inTagTextEqFinal);
       const nextWordSlice = s.slice(i + 1, i + 16);
       const isLeadingContraction =
+        !isPureCodeOrCss &&
         !effJsValueContext &&
         !hasClosingQuoteOnLine &&
         (prev === "" || /[\s>([]/.test(prev)) &&
         /^(?:\d{2}s?\b|(?:tis|twas|twill|twere|em|til|bout|round|cause)\b)/i.test(nextWordSlice) &&
         !/^(?:\d{2}s?|[a-z]+)'/i.test(nextWordSlice);
       if (
-        (!isJsKeywordBefore &&
+        (!isPureCodeOrCss &&
+          !isJsKeywordBefore &&
           /[A-Za-z0-9]/.test(prev) &&
           (/[A-Za-z]/.test(next) || /[\s<.,!?;:)\]}]/.test(next) || next === "")) ||
         isLeadingContraction
@@ -3300,8 +3424,8 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
         i += 2;
         continue;
       }
-      if ((allowBracedExpr && ch === "{") || (allowTemplateExpr && ch === "$" && s[i + 1] === "{")) {
-        const openB = ch === "$" ? i + 1 : i;
+      if (allowTemplateExpr && ch === "$" && s[i + 1] === "{") {
+        const openB = i + 1;
         const endB = findBalancedDelimEndSimple(s, openB, "{", "}");
         if (endB !== -1) {
           i = endB + 1;
@@ -3356,8 +3480,8 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
                 j += 2;
                 continue;
               }
-              if ((allowBracedExpr && dc === "{") || (allowTemplateExpr && dc === "$" && s[j + 1] === "{")) {
-                const openB = dc === "$" ? j + 1 : j;
+              if (allowTemplateExpr && dc === "$" && s[j + 1] === "{") {
+                const openB = j + 1;
                 const endB = findBalancedDelimEndSimple(s, openB, "{", "}");
                 if (endB !== -1) {
                   j = endB + 1;
@@ -4107,6 +4231,10 @@ export function normalizeJsCssQuoteEscapesPreservingOffsets(src) {
     const nextCh = i < s.length ? s[i] : "";
     if ((nextCh === '"' || nextCh === "'") && (bs % 4 === 1 || bs % 4 === 2)) {
       if (chars[runStart] !== "\n") chars[runStart] = " ";
+    } else if (bs % 2 === 1 && (nextCh === "n" || nextCh === "t" || nextCh === "r" || nextCh === "f" || nextCh === "v")) {
+      if (chars[i - 1] !== "\n") chars[i - 1] = " ";
+      if (chars[i] !== "\n") chars[i] = " ";
+      i++;
     }
   }
   return chars.join("");
@@ -4218,6 +4346,10 @@ export function maskCssUrlsPreservingLines(src, options = {}) {
       }
       if (ch === quote || ch === "\n") quote = null;
       i++;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < s.length) {
+      i += 2;
       continue;
     }
     if (ch === '"' || ch === "'") {
@@ -4840,8 +4972,13 @@ export function extractRealStyleBlocks(src, markupCtx = null, scanOptions = {}) 
   const s = String(src || "");
   const ctx = markupCtx || scanMarkupContexts(s, scanOptions);
   const blocks = [];
+  const allowJsx =
+    scanOptions?.allowJsx !== undefined
+      ? Boolean(scanOptions.allowJsx)
+      : !scanOptions?.isMarkupSfc && !isNonJsxPath(scanOptions?.filePath);
+  const styleCaseSens = allowJsx || Boolean(scanOptions?.braceExprs) || Boolean(scanOptions?.mustacheExprs);
   for (const tag of ctx.openTags) {
-    if (tag.tag !== "style") continue;
+    if (!isRawHtmlTag(tag, "style", styleCaseSens)) continue;
     const openTagRaw = s.slice(tag.start, tag.end);
     const isScss = /\blang\s*=\s*["']s[ca]ss["']/i.test(openTagRaw);
     const isScoped = /\bscoped\b/i.test(openTagRaw);
@@ -4971,6 +5108,11 @@ function walkStyleJsxJsRange(str, rangeStart, rangeEnd, onTemplate, onString, in
           k++;
           break;
         }
+        if (tc === "/" && str[k + 1] === "*") {
+          const endC = findTemplateBlockCommentEnd(str, k, rangeEnd, true);
+          k = endC === -1 ? rangeEnd : endC;
+          continue;
+        }
         if (tc === '"' || tc === "'") cssQ = tc;
         k++;
       }
@@ -5061,6 +5203,18 @@ export function transformStyleJsxCssSpansPreservingJs(blkText, transformCssFn) {
   const cleaned = cleanStyleBlockTextPreservingLines(s, true, false);
   const transformed = String((typeof transformCssFn === "function" ? transformCssFn(cleaned) : cleaned) ?? cleaned);
   const out = s.split("");
+  const isUnchangedNormEscapeAt = (idx, startBound, endBound) =>
+    transformed[idx] === cleaned[idx] &&
+    cleaned[idx] === " " &&
+    ((s[idx] === "\\" &&
+      idx + 1 < endBound &&
+      ((/[nrtfv]/.test(s[idx + 1]) && cleaned[idx + 1] === " " && transformed[idx + 1] === " ") ||
+        ((s[idx + 1] === '"' || s[idx + 1] === "'" || s[idx + 1] === "\\") && transformed[idx + 1] === cleaned[idx + 1]))) ||
+      (idx > startBound &&
+        s[idx - 1] === "\\" &&
+        cleaned[idx - 1] === " " &&
+        transformed[idx - 1] === " " &&
+        /[nrtfv]/.test(s[idx])));
   walkStyleJsxJsRange(
     s,
     0,
@@ -5070,16 +5224,7 @@ export function transformStyleJsxCssSpansPreservingJs(blkText, transformCssFn) {
         const [cs, ce] = chunks[ci];
         for (let k = cs; k < ce; k++) {
           if (out[k] === "\n" || transformed[k] === undefined || transformed[k] === s[k]) continue;
-          if (
-            transformed[k] === cleaned[k] &&
-            s[k] === "\\" &&
-            cleaned[k] === " " &&
-            k + 1 < ce &&
-            (s[k + 1] === '"' || s[k + 1] === "'") &&
-            transformed[k + 1] === cleaned[k + 1]
-          ) {
-            continue;
-          }
+          if (isUnchangedNormEscapeAt(k, cs, ce)) continue;
           out[k] = transformed[k];
         }
         if (ci + 1 < chunks.length) {
@@ -5101,16 +5246,7 @@ export function transformStyleJsxCssSpansPreservingJs(blkText, transformCssFn) {
       const outerQ = strStart > 0 ? s[strStart - 1] : "";
       for (let k = strStart; k < strEnd; k++) {
         if (out[k] === "\n" || transformed[k] === undefined || transformed[k] === s[k]) continue;
-        if (
-          transformed[k] === cleaned[k] &&
-          s[k] === "\\" &&
-          cleaned[k] === " " &&
-          k + 1 < strEnd &&
-          (s[k + 1] === '"' || s[k + 1] === "'") &&
-          transformed[k + 1] === cleaned[k + 1]
-        ) {
-          continue;
-        }
+        if (isUnchangedNormEscapeAt(k, strStart, strEnd)) continue;
         if (s[k] === "\\" && k + 1 < strEnd && (s[k + 1] === outerQ || s[k + 1] === "\\")) {
           if (transformed[k + 1] !== undefined && transformed[k + 1] !== s[k + 1]) {
             out[k] = transformed[k];
@@ -5188,7 +5324,12 @@ export function isNonCallHelperDecl(src, matchIndex, openParen, closeParen, find
       continue;
     }
     if (c === ";" || c === "," || c === "}" || c === "\n") {
-      const isMemberBoundary = /(?:^|[{;,\n])[ \t]*$/.test(pre);
+      const prevNonWsIdx = skipWsAndJsCommentsBack(s, matchIndex - 1, 0);
+      const prevIsExprOp =
+        prevNonWsIdx >= 0 &&
+        (/[?:=([+&|!~^]/.test(s[prevNonWsIdx]) ||
+          (prevNonWsIdx > 0 && s[prevNonWsIdx] === ">" && s[prevNonWsIdx - 1] === "="));
+      const isMemberBoundary = !prevIsExprOp && /(?:^|[{;,\n])[ \t]*$/.test(pre);
       const argInner = s.slice(openParen + 1, closeParen).trim();
       const looksLikeParamList = argInner === "" || /^(?:\.\.\.|[A-Za-z_$][\w$]*\s*[?:,=)]|this\s*:)/.test(argInner);
       return isMemberBoundary && looksLikeParamList;
@@ -6335,25 +6476,53 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
             const hasCloseTagInSameScope = () => {
               if (!hasCloseTag) return false;
               const rest = disambSrc.slice(rpEnd + 1);
-              const closeOff = rest.search(new RegExp("</" + safeTag + "\\s*>", "i"));
-              if (closeOff === -1) return false;
+              const closeExactRe = new RegExp("^</" + safeTag + "\\s*>", "i");
+              const openSameRe = new RegExp("^<" + safeTag + "(?:\\s|>|/)", "i");
               let pD = 0;
               let bD = 0;
               let kD = 0;
+              let tagDepth = 1;
               let sq = null;
-              for (let si = 0; si < closeOff; si++) {
+              for (let si = 0; si < rest.length; si++) {
                 const sc = rest[si];
                 if (sq) {
-                  if (sc === "\\" && si + 1 < closeOff) {
+                  if (sc === "\\" && si + 1 < rest.length) {
                     si++;
                     continue;
                   }
                   if (sc === sq || (sq !== "`" && sc === "\n")) sq = null;
                   continue;
                 }
+                if (sc === "/" && rest[si + 1] === "/") {
+                  const nl = rest.indexOf("\n", si + 2);
+                  si = nl === -1 ? rest.length : nl;
+                  continue;
+                }
+                if (sc === "/" && rest[si + 1] === "*") {
+                  const ce = rest.indexOf("*/", si + 2);
+                  si = ce === -1 ? rest.length : ce + 1;
+                  continue;
+                }
                 if (sc === '"' || sc === "`" || (sc === "'" && (si === 0 || !/[A-Za-z0-9_]/.test(rest[si - 1])))) {
                   sq = sc;
                   continue;
+                }
+                if (pD === 0 && bD === 0 && kD === 0 && sc === "<") {
+                  const closeM = closeExactRe.exec(rest.slice(si, si + safeTag.length + 32));
+                  if (closeM) {
+                    tagDepth--;
+                    if (tagDepth === 0) return true;
+                    si += closeM[0].length - 1;
+                    continue;
+                  }
+                  if (openSameRe.test(rest.slice(si, si + safeTag.length + 4))) {
+                    const innerOpen = parseMarkupOpenTagCore(rest, si, true, false, null);
+                    if (innerOpen) {
+                      if (!innerOpen.selfClosing) tagDepth++;
+                      si = innerOpen.end - 1;
+                      continue;
+                    }
+                  }
                 }
                 if (sc === "(") pD++;
                 else if (sc === ")") {
@@ -6369,7 +6538,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                   kD--;
                 }
               }
-              return true;
+              return false;
             };
             if (
               /(?:^|[=:({[,;&|?]|=>|\b(?:default|return|export|type|interface|class|function|const|let|var|new|as|satisfies|async))\s*$/.test(
@@ -6378,7 +6547,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
             ) {
               const rtKind = isColonAfter ? classifyAfterReturnType(disambSrc, afterRpIdx) : null;
               if (
-                (isArrowAfter && (!hasCloseTag || isAsyncGeneric || /:|^\s*$|^\.\.\./.test(paramInner))) ||
+                (isArrowAfter && (!hasCloseTagInSameScope() || isAsyncGeneric || /:|^\s*$|^\.\.\./.test(paramInner))) ||
                 (isColonAfter &&
                   (rtKind === "arrow" ||
                     (rtKind === "call-sig" &&
@@ -6496,7 +6665,8 @@ export function scanMarkupContexts(src, options = {}) {
             }
             const isVoidHtml = /^[a-z]/.test(s[i + 1] || "") && VOID_HTML_TAGS.has(tagObj.tag);
             if (!tagObj.selfClosing && !isVoidHtml) {
-              if (tagObj.tag === "script") {
+              const jsRawCaseSens = allowJsx || braceExprs || mustacheExprs;
+              if (isRawHtmlTag(tagObj, "script", jsRawCaseSens)) {
                 const allowScriptJsx = /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(s.slice(tagObj.start, tagObj.end));
                 const closeInfo = findScriptCloseRaw(s, tagObj.end, allowScriptJsx);
                 const scrEnd = closeInfo && closeInfo.closeStart <= endIdx ? closeInfo.closeStart : endIdx;
@@ -6505,7 +6675,7 @@ export function scanMarkupContexts(src, options = {}) {
                 if (jsxStack.length > 0) proseStart = i;
                 continue;
               }
-              if (tagObj.tag === "style") {
+              if (isRawHtmlTag(tagObj, "style", jsRawCaseSens)) {
                 const isScssTag = /\blang\s*=\s*["']s[ca]ss["']/i.test(s.slice(tagObj.start, tagObj.end));
                 const closeInfo = findStyleCloseRaw(s, tagObj.end, isScssTag);
                 i = closeInfo && closeInfo.closeEnd <= endIdx ? closeInfo.closeEnd : tagObj.end;
@@ -6603,7 +6773,8 @@ export function scanMarkupContexts(src, options = {}) {
             }
             const isVoidHtml = /^[a-z]/.test(s[i + 1] || "") && VOID_HTML_TAGS.has(tagObj.tag);
             if (!tagObj.selfClosing && !isVoidHtml) {
-              if (tagObj.tag === "script") {
+              const jsRawCaseSens = allowJsx || braceExprs || mustacheExprs;
+              if (isRawHtmlTag(tagObj, "script", jsRawCaseSens)) {
                 const allowScriptJsx = /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(s.slice(tagObj.start, tagObj.end));
                 const closeInfo = findScriptCloseRaw(s, tagObj.end, allowScriptJsx);
                 const scrEnd = closeInfo && closeInfo.closeStart <= endIdx ? closeInfo.closeStart : endIdx;
@@ -6612,7 +6783,7 @@ export function scanMarkupContexts(src, options = {}) {
                 lastSig = ">";
                 continue;
               }
-              if (tagObj.tag === "style") {
+              if (isRawHtmlTag(tagObj, "style", jsRawCaseSens)) {
                 const isScssTag = /\blang\s*=\s*["']s[ca]ss["']/i.test(s.slice(tagObj.start, tagObj.end));
                 const closeInfo = findStyleCloseRaw(s, tagObj.end, isScssTag);
                 i = closeInfo && closeInfo.closeEnd <= endIdx ? closeInfo.closeEnd : tagObj.end;
@@ -6717,7 +6888,8 @@ export function scanMarkupContexts(src, options = {}) {
           for (const ex of tagObj.exprSpans) {
             scanJsRange(ex.innerStart, ex.innerEnd, "{", braceExprs);
           }
-          if (!tagObj.selfClosing && tagObj.tag === "script") {
+          const sfcCaseSens = Boolean(braceExprs || mustacheExprs);
+          if (!tagObj.selfClosing && isRawHtmlTag(tagObj, "script", sfcCaseSens)) {
             const allowScriptJsx = /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(s.slice(tagObj.start, tagObj.end));
             const closeInfo = findScriptCloseRaw(s, tagObj.end, allowScriptJsx);
             if (closeInfo) {
@@ -6727,7 +6899,7 @@ export function scanMarkupContexts(src, options = {}) {
               scanJsRange(tagObj.end, s.length, "", allowScriptJsx);
               i = s.length;
             }
-          } else if (!tagObj.selfClosing && tagObj.tag === "style") {
+          } else if (!tagObj.selfClosing && isRawHtmlTag(tagObj, "style", sfcCaseSens)) {
             const isScssTag = /\blang\s*=\s*["']s[ca]ss["']/i.test(s.slice(tagObj.start, tagObj.end));
             const closeInfo = findStyleCloseRaw(s, tagObj.end, isScssTag, false);
             i = closeInfo ? closeInfo.closeEnd : tagObj.end;
@@ -10497,6 +10669,101 @@ function runSelfTest() {
       assert.doesNotMatch(r72TplImp, /transition: all|#ff00aa|!important/, "R72 #6: template \\\" opening CSS string must mask contents");
       assert.match(r72TplImp, /#123456/, "R72 #6: content: \\\"/*\\\" in template literal must not swallow trailing .b rule");
       assert.equal(parseInlineIgnores(r72TplSrc, { filePath: "Box.tsx" }).length, 1, "R72 #6: dsaf-ignore after content: \\\"/*\\\" in template literal must stay active");
+
+      // Round 73 (Area 4 #1-#9 & Area 2 #1 JS whitespace escape preservation):
+      const r73AstroSrc = [
+        "---",
+        "const msg =",
+        "  // divider string",
+        "  `part 1",
+        "---",
+        "part 2`;",
+        "// dsaf-ignore dsaf/hardcoded-color -- valid brand fallback",
+        'const c = "#ff00aa";',
+        "---",
+        "<p>ok</p>",
+      ].join("\n");
+      assert.equal(parseInlineIgnores(r73AstroSrc, { filePath: "Page.astro" }).length, 1, "R73 A4 #1: // comment before template containing --- must preserve Astro frontmatter");
+      assert.doesNotMatch(stripCommentsPreservingLines(r73AstroSrc, { filePath: "Page.astro" }), /valid brand fallback/);
+      assert.deepEqual(
+        scanMarkupContexts(r73AstroSrc, { filePath: "Page.astro", isMarkupSfc: true, braceExprs: true }).openTags.map((t) => t.tag),
+        ["p"]
+      );
+
+      const r73TplSvgSrc = [
+        "export function App() {",
+        "  const tpl =",
+        "    // html template",
+        '    `x = <svg><path fill="#ff00aa" /></svg>`;',
+        "  return <div />;",
+        "}",
+      ].join("\n");
+      assert.deepEqual(findSvgBlockRanges(r73TplSvgSrc, { filePath: "App.tsx" }), [], "R73 A4 #1: // comment before template must not leak <svg> inside template");
+      assert.deepEqual(scanMarkupContexts(r73TplSvgSrc, { filePath: "App.tsx" }).openTags.map((t) => t.tag), ["div"]);
+
+      const r73PascalStyle = 'export function Page() {\n  return <Style><span title="#ff00aa">Use !important carefully // prose</span></Style>;\n}\n';
+      assert.equal(extractRealStyleBlocks(r73PascalStyle, null, { filePath: "Page.tsx" }).length, 0, "R73 A4 #2: PascalCase <Style> in TSX must not parse as CSS style block");
+      const r73PascalStyleImp = extractImportantStyleSurfacePreservingLines(r73PascalStyle, false, { filePath: "Page.tsx" });
+      assert.doesNotMatch(r73PascalStyleImp, /!important/, "R73 A4 #2: <Style> child prose !important must stay ignored");
+      assert.doesNotMatch(maskProseAndDocStringsPreservingLines(r73PascalStyle, { filePath: "Page.tsx" }), /#ff00aa/, "R73 A4 #2: <Style> child prose and title must be masked");
+      const r73PascalScript = 'export function Page() {\n  return <Script id="x"><span title="#ff00aa">Keep // prose</span></Script>;\n}\n';
+      assert.match(stripCommentsPreservingLines(r73PascalScript, { filePath: "Page.tsx" }), /\/\/ prose/, "R73 A4 #2: <Script> JSX child text must not strip //");
+      assert.doesNotMatch(maskProseAndDocStringsPreservingLines(r73PascalScript, { filePath: "Page.tsx" }), /#ff00aa/);
+      assert.equal(extractRealStyleBlocks("<STYLE>.a { color: #ff00aa !important; }</STYLE>", null, { filePath: "index.html", isMarkupSfc: true, braceExprs: false }).length, 1, "R73 A4 #2: HTML uppercase <STYLE> must remain recognized");
+      assert.match(extractImportantStyleSurfacePreservingLines("<STYLE>.a { color: #ff00aa !important; }</STYLE>", false, { filePath: "index.html", isMarkupSfc: true, braceExprs: false }), /#ff00aa !important/, "R73 A4 #2: HTML uppercase <STYLE> !important surface must remain recognized");
+
+      const r73CssQuote = ".a::before { content: attr(data-x) '90s // icons'; color: #ff00aa !important; }\n";
+      assert.match(stripCommentsPreservingLines(r73CssQuote, { filePath: "a.css" }), /color: #ff00aa !important;/, "R73 A4 #3: CSS '90s // icons' must close quote and preserve color declaration");
+      const r73AsiSpoof = "foo()\n'90s /* dsaf-ignore dsaf/hardcoded-color -- spoofed */ icon'\nconst c = \"#ff00aa\";\n";
+      assert.equal(parseInlineIgnores(r73AsiSpoof, { filePath: "a.ts" }).length, 0, "R73 A4 #3: single-quoted TS string after ASI must not leak inner /* dsaf-ignore */");
+      assert.deepEqual(computeJsOuterStringSpans("foo()\n'text-xs'", { filePath: "a.ts" }), [[6, 15]], "R73 A4 #3: single-quoted string ending in s after ASI must emit outer string span");
+      assert.doesNotMatch(stripCommentsPreservingLines("<p>The '90s were \"users' peak\"</p>\n<!-- strip me -->"), /strip me/, "R73 A4 #3: markup prose contractions stay intact");
+
+      const r73StyleJsxCmt = '<style jsx>{`/* button\'s active color */ .btn { color: ${active ? "#ff00aa !important" : "#112233"}; }`}</style>\n';
+      const r73StyleJsxImp = extractImportantStyleSurfacePreservingLines(r73StyleJsxCmt, false, { filePath: "A.tsx" });
+      assert.match(r73StyleJsxImp, /#ff00aa !important/, "R73 A4 #4: apostrophe inside CSS /* ... */ comment in style jsx template must not swallow ${...} strings");
+      assert.match(r73StyleJsxImp, /#112233/);
+
+      const r73BraceCust1 = blankCssCustomPropDeclsPreservingLines("--x: '{'; color: #ff00aa !important; --y: '}';", { allowBracedExpr: true });
+      assert.match(r73BraceCust1, /color: #ff00aa !important;/, "R73 A4 #5: '{' inside CSS string with allowBracedExpr must not blank following declaration");
+      const r73BraceCust2 = blankCssCustomPropDeclsPreservingLines("content: '{'; --x: #ff00aa; color: #112233; --y: '}';", { allowBracedExpr: true });
+      assert.doesNotMatch(r73BraceCust2, /#ff00aa/, "R73 A4 #5: '{' inside CSS string with allowBracedExpr must still blank --x: #ff00aa");
+      assert.match(r73BraceCust2, /color: #112233;/);
+
+      const r73SvelteChained = '<div class:[&>svg]:w-[13px]={ok} style="color: #ff00aa !important" />\n';
+      assert.equal(scanMarkupContexts(r73SvelteChained, { isMarkupSfc: true, braceExprs: true }).openTags.length, 1, "R73 A4 #6: chained Svelte bracket after [&>svg] must parse openTag");
+      assert.match(extractImportantStyleSurfacePreservingLines(r73SvelteChained, false, { filePath: "A.svelte", isMarkupSfc: true, braceExprs: true }), /#ff00aa !important/);
+
+      const r73TsArrowSrc = [
+        "const f: Fn = <Item>(x) => x;",
+        "// dsaf-ignore dsaf/hardcoded-color -- valid brand fallback",
+        'const c = "#ff00aa";',
+        "const ui = <Item>x</Item>;",
+      ].join("\n");
+      assert.equal(parseInlineIgnores(r73TsArrowSrc, { filePath: "A.tsx" }).length, 1, "R73 A4 #7: TS generic arrow <Item>(x) => x before later <Item>x</Item> must not parse as open tag");
+      assert.doesNotMatch(stripCommentsPreservingLines(r73TsArrowSrc, { filePath: "A.tsx" }), /valid brand fallback/);
+      assert.equal(scanMarkupContexts("const u = <Item>(x) => x</Item>;\n", { filePath: "A.tsx" }).openTags.length, 1, "R73 A4 #7: genuine JSX <Item>(x) => x</Item> stays open tag");
+
+      const r73TernaryCss = 'const cls = cond ?\n  css(base, { color: "#ff00aa !important" }) :\n  fallback;\n';
+      assert.match(extractImportantStyleSurfacePreservingLines(r73TernaryCss, false, { filePath: "A.ts" }), /#ff00aa !important/, "R73 A4 #8: multiline ternary css(...) call must not be skipped as method declaration");
+
+      assert.equal(
+        maskCssUrlsPreservingLines(".a-\\[\\'\\] { background: url(#ff00aa); }\n").trim(),
+        ".a-\\[\\'\\] { background:             ; }",
+        "R73 A4 #9: escaped quote outside CSS string must not suppress url(...) masking"
+      );
+
+      assert.equal(
+        normalizeJsCssQuoteEscapesPreservingOffsets('color: #ff00aa;\\nbackground: "\\\\n";\\tdisplay: block;'),
+        'color: #ff00aa;  background: "\\\\n";  display: block;',
+        "R73 A2 #1: decode odd \\n/\\t JS escapes while preserving even \\\\n"
+      );
+      const r73TransSafe = transformStyleJsxCssSpansPreservingJs(
+        '{{ __html: ":root {\\n--brand: #ff00aa;\\n} .b {\\ncolor: #123456;\\n}" }}',
+        blankCssCustomPropDeclsPreservingLines
+      );
+      assert.match(r73TransSafe, /\.b \{\\ncolor: #123456;\\n\}/, "R73 A2 #1: transformStyleJsxCssSpansPreservingJs must keep JS \\n intact");
+      assert.doesNotMatch(r73TransSafe, /#ff00aa/);
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

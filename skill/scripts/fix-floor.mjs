@@ -3560,6 +3560,38 @@ function runSelfTest() {
       const r72DeepBracketNakedRes = applyFloorFixes(r72DeepBracketNakedTsx, { dryRun: false });
       assert.equal(r72DeepBracketNakedRes.beforeFloor, 1, "R72 #2: 3-level naked [a[b[c]]]:outline-none must fail");
       assert.equal(r72DeepBracketNakedRes.afterFloor, 0);
+
+      // Round 73 (#1 JS whitespace escapes in single-line JS CSS strings, #2 Tailwind apostrophe scoping):
+      const r73JsEscDirty = join(r72Dir, "r73-js-esc-dirty.tsx");
+      writeFileSync(
+        r73JsEscDirty,
+        'export const D = () => <style>{".b {\\ntransition: all 200ms;\\nwidth: 100vw;\\n}\\n.c:focus {\\noutline: none;\\n}"}</style>;\n'
+      );
+      const r73JsEscDirtyRes = applyFloorFixes(r73JsEscDirty, { dryRun: false });
+      assert.equal(r73JsEscDirtyRes.beforeFloor, 3, "R73 #1: JS \\n escapes inside single-line <style>{...} must detect all 3 Floor violations");
+      assert.equal(r73JsEscDirtyRes.afterFloor, 0);
+      const r73JsEscAfter = readFileSync(r73JsEscDirty, "utf8").trim();
+      const r73JsEscExprM = /<style>\{([\s\S]*)\}<\/style>;?$/.exec(r73JsEscAfter);
+      assert.ok(r73JsEscExprM, `R73 #1: expected <style>{expr}</style> wrapper in ${r73JsEscAfter}`);
+      assert.doesNotThrow(
+        () => new Function(`return (${r73JsEscExprM[1]});`),
+        `R73 #1: fixed single-line <style> TSX expression must stay valid JS without raw string newlines: ${r73JsEscAfter}`
+      );
+
+      const r73JsEscSafe = join(r72Dir, "r73-js-esc-safe.tsx");
+      const r73JsEscSafeSrc =
+        'export const F = () => <style>{".btn:focus { outline: none; }\\n.btn:focus-visible { outline: 2px solid currentColor; }"}</style>;\n';
+      writeFileSync(r73JsEscSafe, r73JsEscSafeSrc);
+      const r73JsEscSafeRes = applyFloorFixes(r73JsEscSafe, { dryRun: false });
+      assert.equal(r73JsEscSafeRes.beforeFloor, 0, "R73 #1: valid .btn:focus + \\n.btn:focus-visible must remain safe");
+      assert.equal(r73JsEscSafeRes.patchesApplied, 0);
+      assert.equal(readFileSync(r73JsEscSafe, "utf8"), r73JsEscSafeSrc);
+
+      const r73ApostropheTw = join(r72Dir, "r73-apostrophe-tw.tsx");
+      writeFileSync(r73ApostropheTw, 'export const A = () => <div className="a\'b transition-all w-screen outline-none" />;\n');
+      const r73ApostropheRes = applyFloorFixes(r73ApostropheTw, { dryRun: false });
+      assert.equal(r73ApostropheRes.beforeFloor, 3, "R73 #2: apostrophe in Tailwind className must not mask trailing utilities");
+      assert.equal(r73ApostropheRes.afterFloor, 0);
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

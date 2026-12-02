@@ -903,7 +903,7 @@ function extractPrimaryFont(v) {
   if (typeof v !== "string") return null;
   const s = v.trim();
   if (!s.includes(",") && !/^["']/.test(s)) return null;
-  if (/[()#]|^-?(?:\d|\.\d)/.test(s)) return null;
+  if (/[(){}[\]#:]|^-?(?:\d|\.\d)/.test(s)) return null;
   return s.split(",")[0].trim().replace(/^["']|["']$/g, "").trim().toLowerCase();
 }
 
@@ -911,10 +911,11 @@ function isFontStackHint(v) {
   if (Array.isArray(v)) {
     return (
       v.length >= 2 &&
-      v.every((x) => typeof x === "string" && x.trim().length > 0 && !/[()#]|^-?(?:\d|\.\d)/.test(x.trim()))
+      v.every((x) => typeof x === "string" && x.trim().length > 0 && !/[(){}[\]#:]|^-?(?:\d|\.\d)/.test(x.trim()))
     );
   }
   const s = String(v || "").trim();
+  if (!s || /^[{[]/.test(s)) return false;
   return /["']|\b(?:sans-serif|serif|monospace|system-ui|ui-sans-serif|ui-serif|ui-monospace|cursive|fantasy|-apple-system|blinkmacsystemfont|segoe ui)\b/i.test(s);
 }
 
@@ -1147,7 +1148,7 @@ export function valuesMatch(fVal, dVal, mode = null, options = {}) {
   if (compA && compB) {
     const keysA = Object.keys(compA).sort();
     const keysB = Object.keys(compB).sort();
-    if (
+    return (
       keysA.length === keysB.length &&
       keysA.every((k, idx) => {
         if (k !== keysB[idx]) return false;
@@ -1159,9 +1160,7 @@ export function valuesMatch(fVal, dVal, mode = null, options = {}) {
         const subAllowUnitless = Boolean(options?.allowUnitlessLength) || typeof aSub === "number" || typeof bSub === "number";
         return valuesMatch(aSub, bSub, mode, { ...options, allowUnitlessLength: subAllowUnitless });
       })
-    ) {
-      return true;
-    }
+    );
   }
   if (typeof normA === "string" && normA.startsWith("[") && normA.endsWith("]") && typeof normB === "string" && normB.startsWith("[") && normB.endsWith("]")) {
     try {
@@ -1293,6 +1292,260 @@ function resolvePointerKey(refStr) {
     return normalizeKey((valIdx > 0 ? segs.slice(0, valIdx) : segs).filter((seg) => seg !== "$root").join("."));
   }
   return normalizeKey(s);
+}
+
+function resolvePointerBaseKey(refStr) {
+  if (typeof refStr !== "string") return null;
+  const s = refStr.trim();
+  if (!s.startsWith("#/")) return normalizeKey(s);
+  const segs = s
+    .slice(2)
+    .split("/")
+    .filter(Boolean)
+    .map((seg) => seg.replaceAll("~1", "/").replaceAll("~0", "~"));
+  const cutIdx = segs.findIndex(
+    (seg, idx) => idx > 0 && (seg === "$value" || seg === "value" || seg === "$extensions" || seg === "extensions")
+  );
+  const baseSegs = (cutIdx > 0 ? segs.slice(0, cutIdx) : segs).filter((seg) => seg !== "$root");
+  return normalizeKey(baseSegs.join("."));
+}
+
+function mapEmbeddedLightDark(inputStr, onBranch) {
+  const cur = String(inputStr || "");
+  if (!/\blight-dark\s*\(/i.test(cur)) return cur;
+  let out = "";
+  let i = 0;
+  let q = null;
+  while (i < cur.length) {
+    const ch = cur[i];
+    if (q) {
+      out += ch;
+      if (ch === "\\" && i + 1 < cur.length) {
+        out += cur[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === q) q = null;
+      i++;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      q = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+    if ((i === 0 || !/[a-zA-Z0-9_-]/.test(cur[i - 1])) && /^light-dark\s*\(/i.test(cur.slice(i))) {
+      const openIdx = cur.indexOf("(", i);
+      let depth = 0;
+      let iq = null;
+      let endIdx = -1;
+      for (let k = openIdx; k < cur.length; k++) {
+        const kc = cur[k];
+        if (iq) {
+          if (kc === "\\" && k + 1 < cur.length) { k++; continue; }
+          if (kc === iq) iq = null;
+          continue;
+        }
+        if (kc === "'" || kc === '"') { iq = kc; continue; }
+        if (kc === "(") depth++;
+        else if (kc === ")") {
+          depth--;
+          if (depth === 0) { endIdx = k; break; }
+        }
+      }
+      if (endIdx !== -1) {
+        const body = cur.slice(openIdx + 1, endIdx);
+        const args = splitTopLevelCommas(body);
+        if (args.length === 2) {
+          const lRes = onBranch(args[0].trim(), "light");
+          const dRes = onBranch(args[1].trim(), "dark");
+          out += `light-dark(${lRes}, ${dRes})`;
+          i = endIdx + 1;
+          continue;
+        }
+      }
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function propagateModeAffectedTokens(out, aliases, composites) {
+  const pointerRefs = out.__pointerRefs instanceof Map ? out.__pointerRefs : null;
+  const modeLocalCanonKeys = { light: new Set(), dark: new Set() };
+  for (const mapRef of [out, aliases, composites, pointerRefs].filter(Boolean)) {
+    for (const k of mapRef.keys()) {
+      const m = /^(light|dark)\.(.+)$/i.exec(k);
+      if (m) modeLocalCanonKeys[m[1].toLowerCase()].add(canonKey(m[2]));
+    }
+  }
+  const allModePrefixes = [
+    ...new Set(["light", "dark", ...(out.__modes || [])].map((x) => normalizeKey(x).toLowerCase()).filter(Boolean)),
+  ];
+  const hasExplicitModeKey = (k) =>
+    /^(light|dark)(?:\.|$)/i.test(k) ||
+    allModePrefixes.some((m) => {
+      const cm = canonKey(m);
+      const ck2 = canonKey(k);
+      return ck2 === cm || ck2.startsWith(`${cm}.`);
+    });
+  for (const [k, target] of [...aliases.entries()]) {
+    const m = /^(light|dark)\.(.+)$/i.exec(k);
+    if (!m) continue;
+    const fm = m[1].toLowerCase();
+    if (!hasExplicitModeKey(target) && modeLocalCanonKeys[fm].has(canonKey(target))) {
+      aliases.set(k, `${fm}.${target}`);
+    }
+  }
+  const hasCanonInMap = (mapRef, ck) => Boolean(mapRef && [...mapRef.keys()].some((k2) => canonKey(k2) === ck));
+  const collectRefsInComposite = (rawV) => {
+    const refs = [];
+    const walk = (item) => {
+      if (typeof item === "string") {
+        for (const rm of item.matchAll(/\{([^}]+)\}/g)) {
+          const cleaned = normalizeKey(rm[1]).replace(/\.\$root$/i, "");
+          if (cleaned) refs.push(cleaned);
+        }
+      } else if (Array.isArray(item)) {
+        for (const sub of item) walk(sub);
+      } else if (item && typeof item === "object") {
+        if (typeof item.$ref === "string") {
+          const ptr = resolvePointerBaseKey(item.$ref);
+          if (ptr) refs.push(ptr);
+        }
+        for (const [ck2, cv2] of Object.entries(item)) {
+          if (ck2 !== "$ref") walk(cv2);
+        }
+      }
+    };
+    walk(rawV);
+    return refs;
+  };
+  const allModeSeqs = allModePrefixes
+    .map((mp) => ({
+      modeStr: mp,
+      seq: canonKey(mp).toLowerCase().split(".").filter(Boolean),
+    }))
+    .filter((entry) => entry.seq.length > 0)
+    .sort((a, b) => b.seq.length - a.seq.length);
+  const findModeSegAny = (k) => {
+    const segs = canonKey(k).toLowerCase().split(".").filter(Boolean);
+    for (let i = 0; i < segs.length; i++) {
+      for (const { modeStr, seq: mSeq } of allModeSeqs) {
+        const end = i + mSeq.length;
+        if (end > segs.length) continue;
+        let match = true;
+        for (let j = 0; j < mSeq.length; j++) {
+          if (segs[i + j] !== mSeq[j]) {
+            match = false;
+            break;
+          }
+        }
+        if (match) {
+          return { mode: modeStr, stripped: [...segs.slice(0, i), ...segs.slice(end)].join(".") };
+        }
+      }
+    }
+    return null;
+  };
+  const modeAffectedCanons = new Map();
+  for (const mp of allModePrefixes) {
+    const set = new Set();
+    for (const mapRef of [out, aliases, composites, pointerRefs].filter(Boolean)) {
+      for (const k of mapRef.keys()) {
+        const hit = findModeSegAny(k);
+        if (hit && hit.mode === mp && hit.stripped) set.add(hit.stripped);
+      }
+    }
+    if (mp === "light" || mp === "dark") {
+      for (const [k, v] of out.entries()) {
+        if (!hasExplicitModeKey(k) && typeof v === "string" && /\blight-dark\s*\(/i.test(v)) {
+          set.add(canonKey(k));
+        }
+      }
+      for (const [k, rawComp] of composites.entries()) {
+        if (!hasExplicitModeKey(k) && typeof rawComp === "string" && /\blight-dark\s*\(/i.test(rawComp)) {
+          set.add(canonKey(k));
+        }
+      }
+    }
+    if (set.size > 0) modeAffectedCanons.set(mp, set);
+  }
+  for (const [mp, affectedSet] of modeAffectedCanons.entries()) {
+    let changed = true;
+    while (changed) {
+      changed = false;
+      for (const [k, target] of [...aliases.entries()]) {
+        if (hasExplicitModeKey(k)) continue;
+        const ck = canonKey(k);
+        if (affectedSet.has(ck)) continue;
+        if (affectedSet.has(canonKey(target))) {
+          affectedSet.add(ck);
+          changed = true;
+          const synthKey = `${mp}.${k}`;
+          const synthCk = canonKey(synthKey);
+          if (
+            !hasCanonInMap(out, synthCk) &&
+            !hasCanonInMap(aliases, synthCk) &&
+            !hasCanonInMap(composites, synthCk) &&
+            !hasCanonInMap(pointerRefs, synthCk)
+          ) {
+            aliases.set(synthKey, target);
+            if (pointerRefs && pointerRefs.has(k) && !pointerRefs.has(synthKey)) {
+              pointerRefs.set(synthKey, pointerRefs.get(k));
+            }
+          }
+        }
+      }
+      if (pointerRefs) {
+        for (const [k, rawPtr] of [...pointerRefs.entries()]) {
+          if (hasExplicitModeKey(k)) continue;
+          const ck = canonKey(k);
+          if (affectedSet.has(ck)) continue;
+          const basePtr = resolvePointerBaseKey(rawPtr);
+          if (basePtr && affectedSet.has(canonKey(basePtr))) {
+            affectedSet.add(ck);
+            changed = true;
+            const synthKey = `${mp}.${k}`;
+            const synthCk = canonKey(synthKey);
+            if (
+              !hasCanonInMap(out, synthCk) &&
+              !hasCanonInMap(aliases, synthCk) &&
+              !hasCanonInMap(composites, synthCk) &&
+              !hasCanonInMap(pointerRefs, synthCk)
+            ) {
+              pointerRefs.set(synthKey, rawPtr);
+              if (aliases.has(k) && !aliases.has(synthKey)) {
+                aliases.set(synthKey, aliases.get(k));
+              }
+            }
+          }
+        }
+      }
+      for (const [k, rawComp] of [...composites.entries()]) {
+        if (hasExplicitModeKey(k)) continue;
+        const ck = canonKey(k);
+        if (affectedSet.has(ck)) continue;
+        const refs = collectRefsInComposite(rawComp);
+        if (refs.some((r) => affectedSet.has(canonKey(r)))) {
+          affectedSet.add(ck);
+          changed = true;
+          const synthKey = `${mp}.${k}`;
+          const synthCk = canonKey(synthKey);
+          if (
+            !hasCanonInMap(out, synthCk) &&
+            !hasCanonInMap(aliases, synthCk) &&
+            !hasCanonInMap(composites, synthCk) &&
+            !hasCanonInMap(pointerRefs, synthCk)
+          ) {
+            composites.set(synthKey, rawComp);
+          }
+        }
+      }
+    }
+  }
 }
 
 function getExtModes(node) {
@@ -1515,6 +1768,7 @@ function flattenGenericTokens(
 
 function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), compositeRaws = null) {
   const canonValues = new Map();
+  const modeResolvedCache = new Map();
   const canonAliases = new Map();
   const canonFallbacks = new Map();
   const canonComposites = new Map();
@@ -1574,23 +1828,54 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
     }
     return "";
   };
-  const resolvePointerDirectVal = (refStr, modeHintKey, nextStack) => {
+  const resolvePointerDirectVal = (refStr, modeHintKey, nextStack, reqMode = null) => {
     if (!rawTree || typeof refStr !== "string") return null;
+    const effReqMode = reqMode === "light" || reqMode === "dark" ? reqMode : null;
     const hintMode = findModeSeg(modeHintKey, true).toLowerCase();
+    const tryPtrWithMode = (mk) => {
+      const segs = refStr.trim().slice(2).split("/").filter(Boolean);
+      if (segs.length === 0) return undefined;
+      const cands = [`#/${mk}/${segs.join("/")}`];
+      const cutIdx = segs.findIndex(
+        (seg, idx) => idx > 0 && (seg === "$value" || seg === "value" || seg === "$extensions" || seg === "extensions")
+      );
+      const baseLen = cutIdx > 0 ? cutIdx : segs.length;
+      for (let d = 1; d < baseLen; d++) {
+        cands.push(`#/${[...segs.slice(0, d), mk, ...segs.slice(d)].join("/")}`);
+      }
+      if (baseLen >= 1) {
+        cands.push(`#/${[...segs.slice(0, baseLen), mk, ...segs.slice(baseLen)].join("/")}`);
+      }
+      for (const cand of cands) {
+        const v = resolveJsonPointerInTree(cand, rawTree);
+        if (v !== undefined) return v;
+      }
+      return undefined;
+    };
     let ptrVal = resolveJsonPointerInTree(refStr, rawTree);
-    if (ptrVal === undefined && hintMode && refStr.trim().startsWith("#/")) {
-      ptrVal = resolveJsonPointerInTree(`#/${hintMode}/${refStr.trim().slice(2)}`, rawTree);
+    if (ptrVal === undefined && refStr.trim().startsWith("#/")) {
+      const modeFallback = hintMode || effReqMode;
+      if (modeFallback) {
+        ptrVal = tryPtrWithMode(modeFallback);
+      } else {
+        for (const mk of ["light", "dark"]) {
+          ptrVal = tryPtrWithMode(mk);
+          if (ptrVal !== undefined) break;
+        }
+      }
     }
     if (ptrVal === undefined) return null;
-    const substituted = substituteRefs(ptrVal, nextStack, modeHintKey);
-    const evalMode = hintMode === "light" || hintMode === "dark" ? hintMode : null;
+    const substituted = substituteRefs(ptrVal, nextStack, modeHintKey, effReqMode);
+    const evalMode = hintMode === "light" || hintMode === "dark" ? hintMode : effReqMode;
     return normalizeValue(substituted, evalMode);
   };
-  const tryModeTargets = (rawTarget, modeHintKey, nextStack) => {
+  const tryModeTargets = (rawTarget, modeHintKey, nextStack, reqMode = null) => {
     if (!rawTarget) return null;
     const isModeExplicit = Boolean(findModeSeg(rawTarget, false));
     const hintSeg = findModeSeg(modeHintKey, true);
     const keyMode = hintSeg ? hintSeg.toLowerCase() : null;
+    const effReqMode = reqMode === "light" || reqMode === "dark" ? reqMode : (keyMode === "light" || keyMode === "dark" ? keyMode : null);
+    const tryMode = keyMode || effReqMode;
     const originFm = extModeOrigin ? extModeOrigin.get(canonKey(modeHintKey)) || null : null;
     const tryWithMode = (mk) => {
       let found = resolveOne(`${mk}.${rawTarget}`, nextStack);
@@ -1601,19 +1886,19 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
       }
       return resolveOne(`${rawTarget}.${mk}`, nextStack);
     };
-    if (!isModeExplicit && keyMode) {
+    if (!isModeExplicit && tryMode) {
       let found = null;
       if (!originFm) {
-        found = tryWithMode(keyMode);
+        found = tryWithMode(tryMode);
       } else {
-        const candKey = `${keyMode}.${rawTarget}`;
+        const candKey = `${tryMode}.${rawTarget}`;
         const targetOrigin = extModeOrigin.get(canonKey(candKey)) || null;
         if (!targetOrigin || targetOrigin === originFm) {
           found = resolveOne(candKey, nextStack);
         }
         if (found === null) {
           for (let dotIdx = rawTarget.indexOf("."); dotIdx !== -1; dotIdx = rawTarget.indexOf(".", dotIdx + 1)) {
-            const midCand = `${rawTarget.slice(0, dotIdx)}.${keyMode}.${rawTarget.slice(dotIdx + 1)}`;
+            const midCand = `${rawTarget.slice(0, dotIdx)}.${tryMode}.${rawTarget.slice(dotIdx + 1)}`;
             const midOrigin = extModeOrigin.get(canonKey(midCand)) || null;
             if (!midOrigin || midOrigin === originFm) {
               found = resolveOne(midCand, nextStack);
@@ -1622,7 +1907,7 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
           }
         }
         if (found === null) {
-          const sufCand = `${rawTarget}.${keyMode}`;
+          const sufCand = `${rawTarget}.${tryMode}`;
           const sufOrigin = extModeOrigin.get(canonKey(sufCand)) || null;
           if (!sufOrigin || sufOrigin === originFm) {
             found = resolveOne(sufCand, nextStack);
@@ -1630,14 +1915,14 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
         }
       }
       if (found !== null) return found;
-      if (originFm && originFm !== keyMode) {
+      if (originFm && originFm !== tryMode) {
         found = tryWithMode(originFm);
         if (found !== null) return found;
       }
     }
-    let found = resolveOne(rawTarget, nextStack);
+    let found = resolveOne(rawTarget, nextStack, effReqMode);
     if (found === null && !isModeExplicit) {
-      const modeCandidates = keyMode ? [] : ["light", "dark"];
+      const modeCandidates = tryMode ? [] : ["light", "dark"];
       for (const mk of modeCandidates) {
         found = tryWithMode(mk);
         if (found !== null) break;
@@ -1646,21 +1931,48 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
     return found;
   };
 
-  const substituteRefs = (rawVal, nextStack, modeHintKey) => {
+  const substituteRefs = (rawVal, nextStack, modeHintKey, reqMode = null) => {
     if (typeof rawVal === "string") {
-      const trimmed = rawVal.trim();
+      const reqLdMode = reqMode === "light" || reqMode === "dark" ? reqMode : null;
+      const effRawVal =
+        reqLdMode && /\blight-dark\s*\(/i.test(rawVal) ? resolveEmbeddedLightDark(rawVal, reqLdMode) : rawVal;
+      const trimmed = effRawVal.trim();
       if (/^\{([^}]+)\}$/.test(trimmed)) {
         const targetKey = normalizeKey(trimmed.slice(1, -1)).replace(/\.\$root$/i, "");
-        const resolved = tryModeTargets(targetKey, modeHintKey, nextStack);
-        return resolved !== null ? resolved : rawVal;
+        const resolved = tryModeTargets(targetKey, modeHintKey, nextStack, reqLdMode);
+        return resolved !== null ? resolved : effRawVal;
       }
-      return rawVal.replace(/\{([^}]+)\}/g, (full, inner) => {
+      if (/\blight-dark\s*\(/i.test(effRawVal)) {
+        const existingMode = findModeSeg(modeHintKey, true).toLowerCase();
+        const hintCanon = modeHintKey ? canonKey(modeHintKey) : "";
+        const strippedHint = modeHintKey ? String(modeHintKey).replace(/^(?:light|dark)\./i, "") : "";
+        const ldReplacements = [];
+        const skeleton = mapEmbeddedLightDark(effRawVal, (branchExpr, bMode) => {
+          const effMode = existingMode === "light" || existingMode === "dark" ? existingMode : bMode;
+          const effHint = existingMode ? modeHintKey : strippedHint ? `${bMode}.${strippedHint}` : bMode;
+          const branchStack =
+            !existingMode && hintCanon && nextStack.length > 0 && nextStack[nextStack.length - 1] === hintCanon
+              ? [...nextStack.slice(0, -1), `${bMode}\0${hintCanon}`]
+              : nextStack;
+          const res = substituteRefs(branchExpr, branchStack, effHint, effMode);
+          const idx = ldReplacements.length;
+          ldReplacements.push(String(res ?? branchExpr));
+          return `\u0001LD:${idx}\u0001`;
+        });
+        const outerResolved = skeleton.replace(/\{([^}]+)\}/g, (full, inner) => {
+          const tk = normalizeKey(inner).replace(/\.\$root$/i, "");
+          const resolved = tryModeTargets(tk, modeHintKey, nextStack, reqLdMode);
+          return resolved !== null ? String(resolved) : full;
+        });
+        return outerResolved.replace(/\u0001LD:(\d+)\u0001/g, (_, idx) => ldReplacements[Number(idx)]);
+      }
+      return effRawVal.replace(/\{([^}]+)\}/g, (full, inner) => {
         const tk = normalizeKey(inner).replace(/\.\$root$/i, "");
-        const resolved = tryModeTargets(tk, modeHintKey, nextStack);
+        const resolved = tryModeTargets(tk, modeHintKey, nextStack, reqLdMode);
         return resolved !== null ? String(resolved) : full;
       });
     }
-    if (Array.isArray(rawVal)) return rawVal.map((item) => substituteRefs(item, nextStack, modeHintKey));
+    if (Array.isArray(rawVal)) return rawVal.map((item) => substituteRefs(item, nextStack, modeHintKey, reqMode));
     if (rawVal && typeof rawVal === "object") {
       if (typeof rawVal.$ref === "string") {
         const ptrStr = rawVal.$ref.trim();
@@ -1669,28 +1981,28 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
           /\/\$?value\/.+/i.test(ptrStr) ||
           /\/(?:mode|modes|com\.figma\.modes?|org\.designtokens\.mode)\/[^/]+\/.+/i.test(ptrStr);
         if (hasDeepSubPath) {
-          const directPtr = resolvePointerDirectVal(ptrStr, modeHintKey, nextStack);
+          const directPtr = resolvePointerDirectVal(ptrStr, modeHintKey, nextStack, reqMode);
           return directPtr !== null ? directPtr : rawVal;
         }
         const ptr = resolvePointerKey(rawVal.$ref);
         if (isExtPointer) {
           if (ptr) {
-            const exactExt = resolveOne(ptr, nextStack);
+            const exactExt = resolveOne(ptr, nextStack, reqMode);
             if (exactExt !== null) return exactExt;
           }
-          const directPtr = resolvePointerDirectVal(ptrStr, modeHintKey, nextStack);
+          const directPtr = resolvePointerDirectVal(ptrStr, modeHintKey, nextStack, reqMode);
           return directPtr !== null ? directPtr : rawVal;
         }
         if (ptr) {
-          const resolved = tryModeTargets(ptr, modeHintKey, nextStack);
+          const resolved = tryModeTargets(ptr, modeHintKey, nextStack, reqMode);
           if (resolved !== null) return resolved;
         }
-        const directPtr = resolvePointerDirectVal(ptrStr, modeHintKey, nextStack);
+        const directPtr = resolvePointerDirectVal(ptrStr, modeHintKey, nextStack, reqMode);
         if (directPtr !== null) return directPtr;
       }
       const copy = {};
       for (const [ck2, cv2] of Object.entries(rawVal)) {
-        copy[ck2] = substituteRefs(cv2, nextStack, modeHintKey);
+        copy[ck2] = substituteRefs(cv2, nextStack, modeHintKey, reqMode);
       }
       return copy;
     }
@@ -1752,33 +2064,72 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
     return out;
   };
 
-  const resolveOne = (key, stack = []) => {
-    if (valuesMap.has(key)) return valuesMap.get(key);
+  const resolveOne = (key, stack = [], reqMode = null) => {
     const ck = canonKey(key);
-    if (canonValues.has(ck)) return canonValues.get(ck);
-    if (stack.includes(ck)) return null;
-    const nextStack = [...stack, ck];
+    const modeSeg = findModeSeg(key, true).toLowerCase();
+    const ownMode = modeSeg === "light" || modeSeg === "dark" ? modeSeg : null;
+    const reqLdMode = reqMode === "light" || reqMode === "dark" ? reqMode : null;
+    const evalMode = ownMode || reqLdMode;
+    const isModeScopedCall = Boolean(reqLdMode && !ownMode);
+    const mCacheKey = isModeScopedCall ? `${evalMode}\0${ck}` : null;
+    if (isModeScopedCall) {
+      if (modeResolvedCache.has(mCacheKey)) return modeResolvedCache.get(mCacheKey);
+      if (valuesMap.has(key) || canonValues.has(ck)) {
+        const existing = valuesMap.has(key) ? valuesMap.get(key) : canonValues.get(ck);
+        if (typeof existing === "string" && /\blight-dark\s*\(/i.test(existing)) {
+          const collapsed = normalizeValue(resolveEmbeddedLightDark(existing, evalMode), evalMode);
+          if (collapsed !== null) modeResolvedCache.set(mCacheKey, collapsed);
+          return collapsed;
+        }
+        return existing;
+      }
+    } else {
+      if (valuesMap.has(key)) return valuesMap.get(key);
+      if (canonValues.has(ck)) return canonValues.get(ck);
+    }
+    const stackKey = evalMode ? `${evalMode}\0${ck}` : ck;
+    if (stack.includes(stackKey)) return null;
+    const nextStack = [...stack, stackKey];
     if (compositeRaws && (compositeRaws.has(key) || canonComposites.has(ck))) {
       const rawComp = compositeRaws.has(key) ? compositeRaws.get(key) : canonComposites.get(ck);
-      const modeSeg = findModeSeg(key, true).toLowerCase();
-      const evalMode = modeSeg === "light" || modeSeg === "dark" ? modeSeg : null;
       if (rawComp && typeof rawComp === "object" && typeof rawComp.__cssVarComposite === "string") {
         const substituted = resolveCssVarsInComposite(rawComp.__cssVarComposite, nextStack);
         const norm = normalizeValue(substituted, evalMode);
         if (norm !== null) {
-          valuesMap.set(key, norm);
-          canonValues.set(ck, norm);
+          if (isModeScopedCall) modeResolvedCache.set(mCacheKey, norm);
+          else {
+            valuesMap.set(key, norm);
+            canonValues.set(ck, norm);
+          }
         }
         return norm;
       }
-      const substituted = substituteRefs(rawComp, nextStack, key);
+      const preSub =
+        typeof rawComp === "string" && evalMode && /\blight-dark\s*\(/i.test(rawComp)
+          ? resolveEmbeddedLightDark(rawComp, evalMode)
+          : rawComp;
+      const substituted = substituteRefs(preSub, nextStack, key, evalMode);
       const norm = normalizeValue(substituted, evalMode);
       if (norm !== null) {
-        valuesMap.set(key, norm);
-        canonValues.set(ck, norm);
+        if (isModeScopedCall) modeResolvedCache.set(mCacheKey, norm);
+        else {
+          valuesMap.set(key, norm);
+          canonValues.set(ck, norm);
+        }
       }
       return norm;
     }
+    const finalizeVal = (rawRes) => {
+      let outVal = rawRes;
+      if (evalMode && typeof outVal === "string" && /\blight-dark\s*\(/i.test(outVal)) {
+        outVal = normalizeValue(resolveEmbeddedLightDark(outVal, evalMode), evalMode);
+      }
+      if (outVal !== null) {
+        if (isModeScopedCall) modeResolvedCache.set(mCacheKey, outVal);
+        else canonValues.set(ck, outVal);
+      }
+      return outVal;
+    };
     const target = aliasesMap.get(key) ?? canonAliases.get(ck);
     const rawPtr = (pointerRefs && pointerRefs.get(key)) ?? canonPointerRefs.get(ck) ?? null;
     const isExtPointer = Boolean(rawPtr && /\/\$?extensions\//i.test(rawPtr));
@@ -1788,30 +2139,26 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
           /\/(?:mode|modes|com\.figma\.modes?|org\.designtokens\.mode)\/[^/]+\/.+/i.test(rawPtr))
     );
     if (hasDeepSubPath) {
-      const val = resolvePointerDirectVal(rawPtr, key, nextStack);
-      if (val !== null) canonValues.set(ck, val);
-      return val;
+      return finalizeVal(resolvePointerDirectVal(rawPtr, key, nextStack, evalMode));
     }
     if (isExtPointer) {
-      let val = target ? resolveOne(target, nextStack) : null;
-      if (val === null) val = resolvePointerDirectVal(rawPtr, key, nextStack);
-      if (val !== null) canonValues.set(ck, val);
-      return val;
+      let val = target ? resolveOne(target, nextStack, evalMode) : null;
+      if (val === null) val = resolvePointerDirectVal(rawPtr, key, nextStack, evalMode);
+      return finalizeVal(val);
     }
-    let val = target ? tryModeTargets(target, key, nextStack) : null;
+    let val = target ? tryModeTargets(target, key, nextStack, evalMode) : null;
     if (val === null && rawPtr) {
-      val = resolvePointerDirectVal(rawPtr, key, nextStack);
+      val = resolvePointerDirectVal(rawPtr, key, nextStack, evalMode);
     }
     if (val === null) {
       const fbChain = fallbacksMap.get(key) ?? canonFallbacks.get(ck);
       const steps = Array.isArray(fbChain) ? fbChain : fbChain ? [fbChain] : [];
       for (const step of steps) {
-        val = step.alias ? tryModeTargets(step.alias, key, nextStack) : step.literal ?? null;
+        val = step.alias ? tryModeTargets(step.alias, key, nextStack, evalMode) : step.literal ?? null;
         if (val !== null) break;
       }
     }
-    if (val !== null) canonValues.set(ck, val);
-    return val;
+    return finalizeVal(val);
   };
   for (const k of new Set([...aliasesMap.keys(), ...(pointerRefs ? pointerRefs.keys() : [])])) {
     const val = resolveOne(k);
@@ -1860,6 +2207,7 @@ export function loadFigmaVariables(figmaPath) {
       ? Object.fromEntries(Object.entries(raw).filter(([k]) => k !== "components"))
       : raw;
   flattenGenericTokens(root, [], out, aliases, composites);
+  propagateModeAffectedTokens(out, aliases, composites);
   resolveAliases(out, aliases, new Map(), composites);
   const figmaComponents = Array.isArray(raw.components) ? raw.components.map(String) : [];
   return { variables: out, components: figmaComponents };
@@ -2946,141 +3294,14 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
     }
     const expandedTree = resolveDtcgExtends(combinedRawTree);
     flattenGenericTokens(expandedTree, [], out, aliases, composites, out.__modes, true);
-
-    const modeLocalCanonKeys = { light: new Set(), dark: new Set() };
-    for (const mapRef of [out, aliases, composites]) {
-      for (const k of mapRef.keys()) {
-        const m = /^(light|dark)\.(.+)$/i.exec(k);
-        if (m) modeLocalCanonKeys[m[1].toLowerCase()].add(canonKey(m[2]));
-      }
-    }
-    const hasExplicitModeKey = (k) =>
-      /^(light|dark)(?:\.|$)/i.test(k) ||
-      [...(out.__modes || [])].some((m) => {
-        const cm = canonKey(m);
-        const ck2 = canonKey(k);
-        return ck2 === cm || ck2.startsWith(`${cm}.`);
-      });
-    for (const [k, target] of [...aliases.entries()]) {
-      const m = /^(light|dark)\.(.+)$/i.exec(k);
-      if (!m) continue;
-      const fm = m[1].toLowerCase();
-      if (!hasExplicitModeKey(target) && modeLocalCanonKeys[fm].has(canonKey(target))) {
-        aliases.set(k, `${fm}.${target}`);
-      }
-    }
-
-    const pointerRefs = out.__pointerRefs instanceof Map ? out.__pointerRefs : null;
-    const allModePrefixes = [...new Set(["light", "dark", ...(out.__modes || [])].map((x) => normalizeKey(x).toLowerCase()).filter(Boolean))];
-    const hasCanonInMap = (mapRef, ck) => [...mapRef.keys()].some((k2) => canonKey(k2) === ck);
-    const collectRefsInComposite = (rawV) => {
-      const refs = [];
-      const walk = (item) => {
-        if (typeof item === "string") {
-          for (const rm of item.matchAll(/\{([^}]+)\}/g)) {
-            const cleaned = normalizeKey(rm[1]).replace(/\.\$root$/i, "");
-            if (cleaned) refs.push(cleaned);
-          }
-        } else if (Array.isArray(item)) {
-          for (const sub of item) walk(sub);
-        } else if (item && typeof item === "object") {
-          if (typeof item.$ref === "string") {
-            const ptr = resolvePointerKey(item.$ref);
-            if (ptr) refs.push(ptr);
-          }
-          for (const [ck2, cv2] of Object.entries(item)) {
-            if (ck2 !== "$ref") walk(cv2);
-          }
-        }
-      };
-      walk(rawV);
-      return refs;
-    };
-    const allModeSeqs = allModePrefixes
-      .map((mp) => ({
-        modeStr: mp,
-        seq: canonKey(mp).toLowerCase().split(".").filter(Boolean),
-      }))
-      .filter((entry) => entry.seq.length > 0)
-      .sort((a, b) => b.seq.length - a.seq.length);
-    const findModeSegAny = (k) => {
-      const segs = canonKey(k).toLowerCase().split(".").filter(Boolean);
-      for (let i = 0; i < segs.length; i++) {
-        for (const { modeStr, seq: mSeq } of allModeSeqs) {
-          const end = i + mSeq.length;
-          if (end > segs.length) continue;
-          let match = true;
-          for (let j = 0; j < mSeq.length; j++) {
-            if (segs[i + j] !== mSeq[j]) {
-              match = false;
-              break;
-            }
-          }
-          if (match) {
-            return { mode: modeStr, stripped: [...segs.slice(0, i), ...segs.slice(end)].join(".") };
-          }
-        }
-      }
-      return null;
-    };
-    const modeAffectedCanons = new Map();
-    for (const mp of allModePrefixes) {
-      const set = new Set();
-      for (const mapRef of [out, aliases, composites]) {
-        for (const k of mapRef.keys()) {
-          const hit = findModeSegAny(k);
-          if (hit && hit.mode === mp && hit.stripped) set.add(hit.stripped);
-        }
-      }
-      if (mp === "light" || mp === "dark") {
-        for (const [k, v] of out.entries()) {
-          if (!hasExplicitModeKey(k) && typeof v === "string" && /\blight-dark\s*\(/i.test(v)) {
-            set.add(canonKey(k));
-          }
-        }
-      }
-      if (set.size > 0) modeAffectedCanons.set(mp, set);
-    }
-    for (const [mp, affectedSet] of modeAffectedCanons.entries()) {
-      let changed = true;
-      while (changed) {
-        changed = false;
-        for (const [k, target] of [...aliases.entries()]) {
-          if (hasExplicitModeKey(k)) continue;
-          const ck = canonKey(k);
-          if (affectedSet.has(ck)) continue;
-          if (affectedSet.has(canonKey(target))) {
-            affectedSet.add(ck);
-            changed = true;
-            const synthKey = `${mp}.${k}`;
-            const synthCk = canonKey(synthKey);
-            if (!hasCanonInMap(out, synthCk) && !hasCanonInMap(aliases, synthCk) && !hasCanonInMap(composites, synthCk)) {
-              aliases.set(synthKey, target);
-              if (pointerRefs && pointerRefs.has(k) && !pointerRefs.has(synthKey)) {
-                pointerRefs.set(synthKey, pointerRefs.get(k));
-              }
-            }
-          }
-        }
-        for (const [k, rawComp] of [...composites.entries()]) {
-          if (hasExplicitModeKey(k)) continue;
-          const ck = canonKey(k);
-          if (affectedSet.has(ck)) continue;
-          const refs = collectRefsInComposite(rawComp);
-          if (refs.some((r) => affectedSet.has(canonKey(r)))) {
-            affectedSet.add(ck);
-            changed = true;
-            const synthKey = `${mp}.${k}`;
-            const synthCk = canonKey(synthKey);
-            if (!hasCanonInMap(out, synthCk) && !hasCanonInMap(aliases, synthCk) && !hasCanonInMap(composites, synthCk)) {
-              composites.set(synthKey, rawComp);
-            }
-          }
-        }
-      }
-    }
+    propagateModeAffectedTokens(out, aliases, composites);
   }
-  const rawDtcgKeys = new Set([...out.keys(), ...aliases.keys(), ...composites.keys()]);
+  const rawDtcgKeys = new Set([
+    ...out.keys(),
+    ...aliases.keys(),
+    ...composites.keys(),
+    ...(out.__pointerRefs instanceof Map ? out.__pointerRefs.keys() : []),
+  ]);
 
   // Pass 2 & 3: merge all :root/@theme CSS custom properties before component-scoped rules
   const rootCssChunks = [];
@@ -6951,6 +7172,111 @@ function runSelfTest() {
       );
       const r70NegCmp = compareVertices({ figmaPath: r70NegFig, tokensArg: r70CssLdDir });
       assert.equal(r70NegCmp.summary.valueDriftCount, 1, "R70 #6 negative: <prefix>.dark.bg with light color must report drift vs light-dark()");
+
+      // Round 73 (A3 #1 composite object mismatch; A3 #4 mode-scoped $value/$extensions pointer; A3 #5 acyclic cross-branch light-dark())
+      assert.equal(
+        valuesMatch(
+          { fontFamily: "Inter", fontSize: "12px", fontWeight: 400, lineHeight: 1.2 },
+          { fontFamily: "Inter", fontSize: "48px", fontWeight: 900, lineHeight: 2.0 }
+        ),
+        false,
+        "R73 A3 #1 negative: mismatched typography objects with matching fontFamily must return false"
+      );
+      assert.equal(
+        valuesMatch(
+          { align: "left", padding: "8px" },
+          { align: "left", padding: "64px" }
+        ),
+        false,
+        "R73 A3 #1 negative: mismatched non-typography objects must return false"
+      );
+      assert.equal(
+        valuesMatch(
+          { fontFamily: "Inter", fontSize: "16px", fontWeight: 500, lineHeight: 1.5 },
+          { fontFamily: "Inter", fontSize: { value: 16, unit: "px" }, fontWeight: "500", lineHeight: "1.5" }
+        ),
+        true,
+        "R73 A3 #1 positive: matching typography objects must return true"
+      );
+
+      const r73PtrJson = {
+        light: {
+          palette: { bg: { $type: "color", $value: { hex: "#ffffff" } } },
+          semantic: { surface: { $type: "color", $value: { $ref: "#/palette/bg/$value/hex" } } },
+        },
+        dark: {
+          palette: { bg: { $type: "color", $value: { hex: "#0f172a" } } },
+          semantic: { surface: { $type: "color", $value: { $ref: "#/palette/bg/$value/hex" } } },
+        },
+      };
+      const r73PtrFig = join(scratch, "r73-ptr-modes.fig.json");
+      const r73PtrDefDir = join(scratch, "r73-ptr-def");
+      mkdirSync(r73PtrDefDir, { recursive: true });
+      writeFileSync(r73PtrFig, JSON.stringify(r73PtrJson));
+      writeFileSync(join(r73PtrDefDir, "tokens.json"), JSON.stringify(r73PtrJson));
+      const r73PtrFigMap = loadFigmaVariables(r73PtrFig);
+      const r73PtrDefMap = loadDefinedTokens(r73PtrDefDir);
+      assert.equal(r73PtrFigMap.variables.get("light.semantic.surface"), "#ffffff", "R73 A3 #4 Figma: mode-scoped #/palette/bg/$value/hex light");
+      assert.equal(r73PtrFigMap.variables.get("dark.semantic.surface"), "#0f172a", "R73 A3 #4 Figma: mode-scoped #/palette/bg/$value/hex dark");
+      assert.equal(r73PtrDefMap.get("light.semantic.surface"), "#ffffff", "R73 A3 #4 Defined: mode-scoped #/palette/bg/$value/hex light");
+      assert.equal(r73PtrDefMap.get("dark.semantic.surface"), "#0f172a", "R73 A3 #4 Defined: mode-scoped #/palette/bg/$value/hex dark");
+      const r73PtrCmp = compareVertices({ figmaPath: r73PtrFig, tokensArg: r73PtrDefDir });
+      assert.equal(r73PtrCmp.summary.valueDriftCount, 0, "R73 A3 #4: mode-scoped pointer compare has zero value drift");
+      assert.equal(r73PtrCmp.summary.designOnlyCount, 0, "R73 A3 #4: mode-scoped pointer compare has zero designOnly");
+
+      const r73LdJson = {
+        a: { $type: "color", $value: "light-dark({b}, #000000)" },
+        c: { $type: "color", $value: "{a}" },
+        b: { $type: "color", $value: "light-dark(#ffffff, {c})" },
+        light: {
+          surface: { $type: "color", $value: "{a}" },
+          accent: { $type: "color", $value: "{b}" },
+        },
+        dark: {
+          surface: { $type: "color", $value: "{a}" },
+          accent: { $type: "color", $value: "{b}" },
+        },
+      };
+      const r73LdFig = join(scratch, "r73-acyclic-ld.fig.json");
+      const r73LdDefDir = join(scratch, "r73-acyclic-ld-def");
+      const r73LdCssDir = join(scratch, "r73-acyclic-ld-css");
+      mkdirSync(r73LdDefDir, { recursive: true });
+      mkdirSync(r73LdCssDir, { recursive: true });
+      writeFileSync(r73LdFig, JSON.stringify(r73LdJson));
+      writeFileSync(join(r73LdDefDir, "tokens.json"), JSON.stringify(r73LdJson));
+      writeFileSync(
+        join(r73LdCssDir, "tokens.css"),
+        ":root { --a: light-dark(#ffffff, #000000); --b: light-dark(#ffffff, #000000); --c: light-dark(#ffffff, #000000); --surface: #ffffff; --accent: #ffffff; }\n.dark { --surface: #000000; --accent: #000000; }\n"
+      );
+      const r73LdFigMap = loadFigmaVariables(r73LdFig);
+      const r73LdDefMap = loadDefinedTokens(r73LdDefDir);
+      assert.equal(r73LdFigMap.variables.get("a"), "light-dark(#ffffff, #000000)", "R73 A3 #5 Figma: acyclic cross-branch a");
+      assert.equal(r73LdFigMap.variables.get("b"), "light-dark(#ffffff, #000000)", "R73 A3 #5 Figma: acyclic cross-branch b");
+      assert.equal(r73LdFigMap.variables.get("c"), "light-dark(#ffffff, #000000)", "R73 A3 #5 Figma: indirect alias c");
+      assert.equal(r73LdFigMap.variables.get("light.surface"), "#ffffff", "R73 A3 #5 Figma: light.surface");
+      assert.equal(r73LdFigMap.variables.get("dark.surface"), "#000000", "R73 A3 #5 Figma: dark.surface");
+      assert.equal(r73LdFigMap.variables.get("light.accent"), "#ffffff", "R73 A3 #5 Figma: light.accent");
+      assert.equal(r73LdFigMap.variables.get("dark.accent"), "#000000", "R73 A3 #5 Figma: dark.accent");
+      assert.equal(r73LdDefMap.get("a"), "light-dark(#ffffff, #000000)", "R73 A3 #5 Defined: acyclic cross-branch a");
+      assert.equal(r73LdDefMap.get("b"), "light-dark(#ffffff, #000000)", "R73 A3 #5 Defined: acyclic cross-branch b");
+      assert.equal(r73LdDefMap.get("c"), "light-dark(#ffffff, #000000)", "R73 A3 #5 Defined: indirect alias c");
+      assert.equal(r73LdDefMap.get("light.surface"), "#ffffff", "R73 A3 #5 Defined: light.surface");
+      assert.equal(r73LdDefMap.get("dark.surface"), "#000000", "R73 A3 #5 Defined: dark.surface");
+      assert.equal(r73LdDefMap.get("light.accent"), "#ffffff", "R73 A3 #5 Defined: light.accent");
+      assert.equal(r73LdDefMap.get("dark.accent"), "#000000", "R73 A3 #5 Defined: dark.accent");
+      const r73LdCmp = compareVertices({ figmaPath: r73LdFig, tokensArg: r73LdCssDir });
+      assert.equal(r73LdCmp.summary.valueDriftCount, 0, "R73 A3 #5: acyclic cross-branch light-dark() matches CSS with zero value drift");
+
+      const r73LdCycleFig = join(scratch, "r73-ld-cycle.fig.json");
+      writeFileSync(
+        r73LdCycleFig,
+        JSON.stringify({
+          x: { $type: "color", $value: "light-dark({y}, #000000)" },
+          y: { $type: "color", $value: "light-dark({x}, #111111)" },
+        })
+      );
+      const r73LdCycleMap = loadFigmaVariables(r73LdCycleFig);
+      assert.ok(r73LdCycleMap.variables instanceof Map, "R73 A3 #5 negative: genuine same-branch light-dark() cycle must terminate without hanging");
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

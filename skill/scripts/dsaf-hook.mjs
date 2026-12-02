@@ -4748,6 +4748,7 @@ export function maskTailwindQuotedContentPreservingLines(src, fillChar = "_", is
   };
   let cssQ = null;
   let qStart = -1;
+  let brDepth = 0;
   for (let di = 0; di < dec.length; di++) {
     const ch = dec[di].ch;
     if (cssQ) {
@@ -4763,10 +4764,17 @@ export function maskTailwindQuotedContentPreservingLines(src, fillChar = "_", is
         maskDecSpan(qStart, di, qFill);
         cssQ = null;
         qStart = -1;
+        brDepth = 0;
       }
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if (ch === "\n") {
+      brDepth = 0;
+    } else if (ch === "[") {
+      brDepth++;
+    } else if (ch === "]") {
+      brDepth = Math.max(0, brDepth - 1);
+    } else if (brDepth > 0 && (ch === '"' || ch === "'")) {
       cssQ = ch;
       qStart = di;
     }
@@ -10835,7 +10843,7 @@ export function scanUiContent(raw, filePath, options = {}) {
         const val = am[1] !== undefined ? am[1] : am[2];
         const qChar = am[1] !== undefined ? '"' : "'";
         const valStart = am.index + am[0].indexOf(qChar) + 1;
-        if (val.length > 0) outRanges.push({ start: valStart, end: valStart + val.length, isTemplate: false, exprSpans: [] });
+        if (val.length > 0) outRanges.push({ start: valStart, end: valStart + val.length, isTemplate: false, isJsString: false, exprSpans: [] });
       }
       for (const sm of baseSrc.matchAll(/(?<![a-zA-Z0-9_-])(style|sx|css)\s*=\s*\{/gi)) {
         const attrName = sm[1];
@@ -10847,14 +10855,32 @@ export function scanUiContent(raw, filePath, options = {}) {
         for (const sp of collectTopLevelAttrCssStringSpans(baseSrc, openBrace + 1, closeBrace)) {
           if (sp.end <= sp.start) continue;
           if (taggedTplRanges.some(([ts, te]) => sp.start >= ts && sp.end <= te)) continue;
-          outRanges.push(sp);
+          outRanges.push({ ...sp, isJsString: !sp.isTemplate });
+        }
+      }
+      for (const vm of baseSrc.matchAll(/(?:^|\s)(?::|v-bind:)style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+        const attrOff = vm.index + vm[0].search(/[:v]/i);
+        if (!ciIsRealOpenTagAttrPos(surfCtx, attrOff)) continue;
+        const vVal = vm[1] !== undefined ? vm[1] : vm[2];
+        if (!vVal) continue;
+        const qChar = vm[1] !== undefined ? '"' : "'";
+        const vStart = vm.index + vm[0].indexOf(qChar) + 1;
+        for (const sp of collectTopLevelAttrCssStringSpans(baseSrc, vStart, vStart + vVal.length)) {
+          if (sp.end <= sp.start) continue;
+          if (taggedTplRanges.some(([ts, te]) => sp.start >= ts && sp.end <= te)) continue;
+          const afterTok = baseSrc.slice(sp.fullEnd, Math.min(baseSrc.length, sp.fullEnd + 8));
+          if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(baseSrc, sp.fullStart)) continue;
+          outRanges.push({ ...sp, isJsString: !sp.isTemplate });
         }
       }
       return outRanges;
     };
     const maskRawCssAttrCustomPropsAndTokens = (charsOut, srcStr, ar) => {
       const rawSlice = srcStr.slice(ar.start, ar.end);
-      const noCmt = stripCssCommentsInTemplatePreservingLines(rawSlice);
+      const normRaw = ar.isJsString ? normalizeJsCssQuoteEscapesPreservingOffsets(rawSlice) : rawSlice;
+      const noCmt = ar.isTemplate
+        ? normalizeJsCssQuoteEscapesPreservingOffsets(stripCssCommentsInTemplatePreservingLines(rawSlice))
+        : stripRawCssCommentsPreservingLines(normRaw);
       const afterCust = blankCssCustomPropDeclsPreservingLines(noCmt, ar.isTemplate ? { allowTemplateExpr: true } : {});
       for (let k = 0; k < rawSlice.length && ar.start + k < charsOut.length; k++) {
         if (afterCust[k] !== noCmt[k] && charsOut[ar.start + k] !== "\n") {
@@ -11054,7 +11080,7 @@ export function scanUiContent(raw, filePath, options = {}) {
       "gi"
     );
     const twArbSpaceRe =
-      /(?<=^|[\s"'`:!])(-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\[-?\d+(?:\.\d+)?px\]!?|\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:\s*-?\d+(?:\.\d+)?px\]!?)/gi;
+      /(?<=^|[\s"'`:!])(-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\[-?\d+(?:\.\d+)?px\]!?|\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:[\s_]*-?\d+(?:\.\d+)?px\]!?)/gi;
     const nonTwChars = nonVars.split("");
     for (const m of twSurface.matchAll(twArbColorRe)) {
       if (!isHardcodedTwArbitraryColor(m[1]) && !isTokenizedTwArbitraryColor(m[1])) continue;
@@ -15747,6 +15773,91 @@ function runSelfTest() {
       for (const [src, fn] of r72JsEscSafe) {
         assert.equal(scanUiContent(src, fn, { tier: "all" }).active.length, 0, `R72 #5/#6 (${fn}): JS-escaped CSS string content must not leak fake findings`);
       }
+
+      // Round 73 (#1 JS whitespace escapes in single-line JS CSS strings, #2 TW apostrophe scoping, #3 Vue :style custom props, #4 underscore arbitrary spacing):
+      assert.equal(
+        scanUiContent(
+          'export const D = () => <style>{".b {\\ntransition: all 200ms;\\nwidth: 100vw;\\n}\\n.c:focus {\\noutline: none;\\n}"}</style>;\n',
+          "r73-js-ws-floor.tsx",
+          { tier: "floor" }
+        ).counts.floor,
+        3,
+        "R73 A2 #1: \\n escapes inside single-line <style>{...} must detect transition-all, 100vw, and outline:none"
+      );
+      assert.equal(
+        scanUiContent('export const X = css(".a {\\ntransition: all 200ms;\\n}");\n', "r73-css-fn.tsx", { tier: "floor" }).counts.floor,
+        1
+      );
+      assert.equal(
+        scanUiContent(
+          'export const Y = () => <style dangerouslySetInnerHTML={{ __html: ".a {\\ntransition: all 200ms;\\n}" }} />;\n',
+          "r73-danger-ws.tsx",
+          { tier: "floor" }
+        ).counts.floor,
+        1
+      );
+      const r73ApplyWs = scanUiContent(
+        'export const Z = () => <style>{".btn {\\n@apply transition-all bg-[#ff00aa];\\n}"}</style>;\n',
+        "r73-apply-ws.tsx",
+        { tier: "all" }
+      );
+      assert.equal(r73ApplyWs.counts.floor, 1);
+      assert.equal(r73ApplyWs.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 1);
+      assert.equal(
+        scanUiContent('export const R = () => <style>{":root {\\n--brand: #ff00aa;\\n}"}</style>;\n', "r73-root-ws.tsx", { tier: "all" }).active.length,
+        0,
+        "R73 A2 #1: :root custom property block inside single-line JS CSS string must stay excluded"
+      );
+      assert.equal(
+        scanUiContent(
+          'export const F = () => <style>{".btn:focus { outline: none; }\\n.btn:focus-visible { outline: 2px solid currentColor; }"}</style>;\n',
+          "r73-focus-ws.tsx",
+          { tier: "all" }
+        ).active.length,
+        0,
+        "R73 A2 #1: \\n between .btn:focus and .btn:focus-visible must preserve focus-visible safety"
+      );
+
+      for (const [src, fn] of [
+        ['export const A = () => <div className="a\'b transition-all w-screen outline-none bg-[#ff00aa]" />;\n', "r73-ap1.tsx"],
+        ['export const A = () => <div className={"it\'s transition-all w-screen outline-none bg-[#ff00aa]"} />;\n', "r73-ap2.tsx"],
+        ['export const A = () => <div className={"a\\"b transition-all w-screen outline-none bg-[#ff00aa]"} />;\n', "r73-ap3.tsx"],
+      ]) {
+        const res = scanUiContent(src, fn, { tier: "all" });
+        assert.equal(res.counts.floor, 3, `R73 A2 #2 (${fn}): unmatched apostrophe/escaped quote outside [...] must not hide Floor issues`);
+        assert.equal(res.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 1, `R73 A2 #2 (${fn}): must still catch bg-[#ff00aa]`);
+      }
+
+      for (const vueSrc of [
+        "<template><div :style=\"'--c: #111111'\">x</div></template>\n",
+        "<template><div v-bind:style=\"`--c: #111111; color: var(--c)`\">x</div></template>\n",
+        "<template><div :style=\"['--c: #111111', { '--y': '#222222' }]\">x</div></template>\n",
+      ]) {
+        assert.equal(
+          scanUiContent(vueSrc, "R73VueStyle.vue", { tier: "all" }).active.length,
+          0,
+          `R73 A2 #3: Vue bound style custom property must produce 0 findings: ${vueSrc.trim()}`
+        );
+      }
+      assert.equal(
+        scanUiContent(
+          "<template><div :style=\"cond ? '--c: #111111' : 'color: #ff00aa'\">x</div></template>\n",
+          "R73VueTernary.vue",
+          { tier: "all" }
+        ).active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length,
+        1,
+        "R73 A2 #3: Vue ternary bound style must still blank --c and catch real color: #ff00aa"
+      );
+
+      assert.equal(
+        scanUiContent(
+          'export const A = () => <div className="[padding:_13px] [margin:_10px] [gap:_8px] [width:_50px] [border-radius:_4px]" />;\n',
+          "r73-arb-underscore.tsx",
+          { tier: "reflex" }
+        ).active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length,
+        5,
+        "R73 A2 #4: underscore-spaced arbitrary px properties must trigger dsaf/tailwind-arbitrary"
+      );
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

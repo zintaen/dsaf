@@ -663,8 +663,12 @@ function pointerTarget(ref, byPath) {
 }
 
 function collectRefsWithModeHints(val, byPath, inheritedMode = null) {
+  const directRawRef =
+    val && typeof val === "object" && typeof val.$ref === "string" && val.$ref.trim().startsWith("#/")
+      ? val.$ref.trim()
+      : null;
   const direct = aliasTarget(val);
-  if (direct) return [{ target: direct, modeKey: inheritedMode }];
+  if (direct) return [{ target: direct, modeKey: inheritedMode, rawRef: directRawRef }];
   if (typeof val === "string") {
     const trimmed = val.trim();
     if (/\{([^{}\s:;,"'()]+)\}/.test(trimmed)) {
@@ -708,7 +712,7 @@ function collectRefsWithModeHints(val, byPath, inheritedMode = null) {
       }
       for (const rm of masked.matchAll(/\{([^{}\s:;,"'()]+)\}/g)) {
         const clean = rm[1].trim().replace(/\.\$root$/i, "");
-        if (clean) out.push({ target: clean, modeKey: inheritedMode });
+        if (clean) out.push({ target: clean, modeKey: inheritedMode, rawRef: null });
       }
       return out;
     }
@@ -716,11 +720,12 @@ function collectRefsWithModeHints(val, byPath, inheritedMode = null) {
   }
   if (Array.isArray(val)) return val.flatMap((item) => collectRefsWithModeHints(item, byPath, inheritedMode));
   if (val && typeof val === "object") {
+    const rawRefStr = typeof val.$ref === "string" && val.$ref.trim().startsWith("#/") ? val.$ref.trim() : null;
     const refT = val.$ref ? pointerTarget(val.$ref, byPath) : null;
     const nested = Object.entries(val)
       .filter(([k]) => k !== "$ref")
       .flatMap(([, item]) => collectRefsWithModeHints(item, byPath, inheritedMode));
-    return refT ? [{ target: refT, modeKey: inheritedMode }, ...nested] : nested;
+    return refT ? [{ target: refT, modeKey: inheritedMode, rawRef: rawRefStr }, ...nested] : nested;
   }
   return [];
 }
@@ -743,7 +748,8 @@ export function validateDtcgTokens(source) {
     if (/(?:^|\.)dark(?:\.|$)/i.test(t.path)) hasDarkModeTokens = true;
     const valRefs = collectRefsWithModeHints(t.value, byPath, null);
     const refT = t.ref ? pointerTarget(t.ref, byPath) : null;
-    const baseRefs = refT ? [...valRefs, { target: refT, modeKey: null }] : [...valRefs];
+    const rawTRef = typeof t.ref === "string" && t.ref.trim().startsWith("#/") ? t.ref.trim() : null;
+    const baseRefs = refT ? [...valRefs, { target: refT, modeKey: null, rawRef: rawTRef }] : [...valRefs];
     baseRefsByPath.set(t.path, baseRefs);
     const extMode = getTokenExtModes(t);
     const extModeEntries = [];
@@ -755,7 +761,7 @@ export function validateDtcgTokens(source) {
         modeNames.add(mkLow);
         const modeHint = mkLow === "light" || mkLow === "dark" ? mkLow : null;
         for (const rEntry of collectRefsWithModeHints(mv, byPath, modeHint)) {
-          extModeEntries.push({ target: rEntry.target, modeKey: rEntry.modeKey || modeHint });
+          extModeEntries.push({ target: rEntry.target, modeKey: rEntry.modeKey || modeHint, rawRef: rEntry.rawRef || null });
         }
       }
     }
@@ -823,23 +829,74 @@ export function validateDtcgTokens(source) {
     }
     return [...new Set([...lightHits, ...darkHits])];
   };
+  const resolvePointerRefTargets = (rawRef, callerPath = "", explicitMode = null, requireFullModeParity = false) => {
+    if (typeof rawRef !== "string" || !rawRef.startsWith("#/")) {
+      return rawRef ? resolveRefTargets(rawRef, callerPath, explicitMode, requireFullModeParity) : [];
+    }
+    const segs = rawRef
+      .slice(2)
+      .split("/")
+      .filter(Boolean)
+      .map((p) => p.replaceAll("~1", "/").replaceAll("~0", "~"));
+    const callerHasExplicitMode = /(?:^|\.)(light|dark)\./i.test(String(callerPath || ""));
+    for (let i = segs.length; i > 0; i--) {
+      const candidate = segs.slice(0, i).filter((seg) => seg !== "$root").join(".");
+      if (!candidate) continue;
+      const candTargets = resolveRefTargets(candidate, callerPath, explicitMode, requireFullModeParity);
+      if (candTargets.length === 0) continue;
+      const rest = segs.slice(i);
+      if (rest.length === 0) return candTargets;
+      if (rest[0] === "$value" || rest[0] === "value") {
+        const sub = rest.slice(1);
+        if (sub.length === 0) return candTargets;
+        const matching = candTargets.filter((cp) => traversePointerSubPath(byPath.get(cp)?.value, sub).found);
+        if (requireFullModeParity) {
+          const allMatch = matching.length === candTargets.length;
+          const hasNeededModes =
+            callerHasExplicitMode ||
+            Boolean(explicitMode) ||
+            ((!hasLightModeTokens || candTargets.some((cp) => /(?:^|\.)light(?:\.|$)/i.test(cp))) &&
+              (!hasDarkModeTokens || candTargets.some((cp) => /(?:^|\.)dark(?:\.|$)/i.test(cp))));
+          if (allMatch && (hasNeededModes || byPath.has(candidate))) return matching;
+          continue;
+        }
+        if (matching.length > 0) return matching;
+        continue;
+      }
+      if (rest[0] === "$extensions" || rest[0] === "extensions") {
+        const sub = rest.slice(1);
+        const matching = candTargets.filter((cp) => traversePointerSubPath(byPath.get(cp)?.rawExtensions, sub).found);
+        if (requireFullModeParity ? matching.length === candTargets.length : matching.length > 0) return matching;
+      }
+    }
+    return [];
+  };
+  const resolveEntryTargets = (entry, callerPath = "", explicitMode = null, requireFullModeParity = false) =>
+    entry.rawRef
+      ? resolvePointerRefTargets(entry.rawRef, callerPath, explicitMode, requireFullModeParity)
+      : resolveRefTargets(entry.target, callerPath, explicitMode, requireFullModeParity);
 
   function resolveType(tok, stack = []) {
     if (typeByPath.has(tok.path)) return typeByPath.get(tok.path);
     if (stack.includes(tok.path)) return tok.type ?? null;
-    const valRefTarget =
-      tok.value && typeof tok.value === "object" && typeof tok.value.$ref === "string"
-        ? pointerTarget(tok.value.$ref, byPath)
-        : null;
+    const rawValRef =
+      tok.value && typeof tok.value === "object" && typeof tok.value.$ref === "string" ? tok.value.$ref.trim() : null;
+    const rawTokRef = rawValRef || (typeof tok.ref === "string" ? tok.ref.trim() : null);
+    const valRefTarget = rawValRef ? pointerTarget(rawValRef, byPath) : null;
     const target = aliasTarget(tok.value) ?? valRefTarget ?? (tok.ref ? pointerTarget(tok.ref, byPath) : null);
-    const targets = target ? resolveRefTargets(target, tok.path) : [];
+    const targets =
+      rawTokRef && rawTokRef.startsWith("#/")
+        ? resolvePointerRefTargets(rawTokRef, tok.path)
+        : target
+        ? resolveRefTargets(target, tok.path)
+        : [];
     const nextTarget = targets.find((rt) => !stack.includes(rt));
     let resolved = null;
     if (nextTarget) {
       resolved = resolveType(byPath.get(nextTarget), [...stack, tok.path]);
     } else if (tok.type == null && tok.value === null && !tok.ref) {
       for (const entry of extModeRefsByPath.get(tok.path) ?? []) {
-        const modeTargets = resolveRefTargets(entry.target, tok.path, entry.modeKey);
+        const modeTargets = resolveEntryTargets(entry, tok.path, entry.modeKey);
         const mt = modeTargets.find((rt) => rt !== tok.path && !stack.includes(rt));
         if (!mt) continue;
         const candType = resolveType(byPath.get(mt), [...stack, tok.path]);
@@ -856,7 +913,7 @@ export function validateDtcgTokens(source) {
       let hasColorRef = false;
       let hasNonColorRef = false;
       for (const entry of baseRefsByPath.get(tok.path) ?? []) {
-        const modeTargets = resolveRefTargets(entry.target, tok.path, entry.modeKey);
+        const modeTargets = resolveEntryTargets(entry, tok.path, entry.modeKey);
         for (const mt of modeTargets) {
           if (mt === tok.path || stack.includes(mt)) continue;
           const candType = resolveType(byPath.get(mt), [...stack, tok.path]);
@@ -878,7 +935,7 @@ export function validateDtcgTokens(source) {
   const unresolvedSeen = new Set();
   for (const t of tokens) {
     for (const entry of baseRefsByPath.get(t.path) ?? []) {
-      if (resolveRefTargets(entry.target, t.path, entry.modeKey, true).length === 0) {
+      if (resolveEntryTargets(entry, t.path, entry.modeKey, true).length === 0) {
         const uk = `${t.path}\0${entry.target}`;
         if (!unresolvedSeen.has(uk)) {
           unresolvedSeen.add(uk);
@@ -887,7 +944,7 @@ export function validateDtcgTokens(source) {
       }
     }
     for (const entry of extModeRefsByPath.get(t.path) ?? []) {
-      if (resolveRefTargets(entry.target, t.path, entry.modeKey, false).length === 0) {
+      if (resolveEntryTargets(entry, t.path, entry.modeKey, false).length === 0) {
         const uk = `${t.path}\0${entry.target}`;
         if (!unresolvedSeen.has(uk)) {
           unresolvedSeen.add(uk);
@@ -899,9 +956,10 @@ export function validateDtcgTokens(source) {
 
   function runCycleCheck(graphRefs, activeMode = null, extModeOverridePaths = null) {
     const fullyExplored = new Set();
-    function detectCycles(path, stack = []) {
-      if (stack.includes(path)) {
-        const cycle = [...stack.slice(stack.indexOf(path)), path];
+    function detectCycles(path, branchMode = null, stack = []) {
+      const stateKey = `${branchMode || ""}\0${path}`;
+      if (stack.includes(stateKey)) {
+        const cycle = [...stack.slice(stack.indexOf(stateKey)).map((sk) => sk.slice(sk.indexOf("\0") + 1)), path];
         const key = [...cycle.slice(0, -1)].sort().join(">");
         if (!circularSeen.has(key)) {
           circularSeen.add(key);
@@ -909,19 +967,22 @@ export function validateDtcgTokens(source) {
         }
         return;
       }
-      if (fullyExplored.has(path)) return;
+      if (fullyExplored.has(stateKey)) return;
       const fromExtMode = Boolean(extModeOverridePaths && extModeOverridePaths.has(path));
-      const callerOwnMode = /(?:^|\.)(light|dark)(?:\.|$)/i.test(path);
-      const refMode = fromExtMode ? activeMode : callerOwnMode ? null : activeMode;
+      const callerOwnModeM = /(?:^|\.)(light|dark)(?:\.|$)/i.exec(path);
+      const callerOwnMode = callerOwnModeM ? callerOwnModeM[1].toLowerCase() : null;
+      const curMode = fromExtMode ? activeMode : callerOwnMode || branchMode || activeMode;
       for (const entry of graphRefs.get(path) ?? []) {
-        const effMode = entry.modeKey || refMode;
-        for (const rt of resolveRefTargets(entry.target, path, effMode)) {
-          detectCycles(rt, [...stack, path]);
+        if (entry.modeKey && curMode && entry.modeKey !== curMode) continue;
+        const effMode = entry.modeKey || (callerOwnMode ? null : curMode);
+        const nextBranchMode = entry.modeKey || callerOwnMode || curMode;
+        for (const rt of resolveEntryTargets(entry, path, effMode)) {
+          detectCycles(rt, nextBranchMode, [...stack, stateKey]);
         }
       }
-      fullyExplored.add(path);
+      fullyExplored.add(stateKey);
     }
-    for (const t of tokens) detectCycles(t.path);
+    for (const t of tokens) detectCycles(t.path, activeMode, []);
   }
 
   runCycleCheck(baseRefsByPath, null);
@@ -8954,6 +9015,82 @@ function runSelfTest() {
       assert.ok(r72SingleModes.contrast.wcagFailures >= 1, "R72 #3: single-file mode-scoped $ref with $value/hex must catch dark contrast fail");
       const r72Map = new Map(flattenTokens(r72SingleTree).map((t) => [t.path, t]));
       assert.equal(resolveColorRgba({ $ref: "#/loop/a" }, r72Map, ["loop.a"], "dark"), null, "R72 #3: cyclic $ref must terminate cleanly with null");
+
+      // Round 73 (#2 mode-scoped $value/$extensions pointer $ref validation, #3 cross-branch light-dark() cycle check)
+      const r73PtrTree = {
+        light: {
+          palette: {
+            bg: {
+              $type: "color",
+              $value: { colorSpace: "srgb", components: [1, 1, 1], hex: "#ffffff" },
+              $extensions: { modes: { hc: "#f8fafc" } },
+            },
+            fg: { $type: "color", $value: "#111111" },
+          },
+        },
+        dark: {
+          palette: {
+            bg: {
+              $type: "color",
+              $value: { colorSpace: "srgb", components: [0.035, 0.035, 0.043], hex: "#09090b" },
+              $extensions: { modes: { hc: "#020617" } },
+            },
+            fg: { $type: "color", $value: "#f4f4f5" },
+          },
+        },
+        surface: {
+          bg: { $type: "color", $ref: "#/palette/bg/$value/hex" },
+          bgUntyped: { $ref: "#/palette/bg/$value/hex" },
+          bgHc: { $type: "color", $ref: "#/palette/bg/$extensions/modes/hc" },
+        },
+        text: { fg: { $type: "color", $ref: "#/palette/fg" } },
+      };
+      const r73PtrVal = validateDtcgTokens(r73PtrTree);
+      assert.deepEqual(
+        r73PtrVal.blockingIssues,
+        [],
+        "R73 A3 #2: mode-scoped $ref with $value/hex and $extensions sub-paths must pass validateDtcgTokens"
+      );
+      assert.deepEqual(
+        r73PtrVal.missingTypeIssues,
+        [],
+        "R73 A3 #2: untyped mode-scoped $ref with $value/hex must inherit color $type"
+      );
+
+      const r73PtrBad = validateDtcgTokens({
+        light: { palette: { bg: { $type: "color", $value: { hex: "#ffffff" } } } },
+        dark: { palette: { bg: { $type: "color", $value: { hex: "#09090b" } } } },
+        surface: { bg: { $type: "color", $ref: "#/palette/bg/$value/missing" } },
+      });
+      assert.equal(
+        r73PtrBad.blockingIssues.some((i) => i.type === "unresolved_reference" && i.path === "surface.bg"),
+        true,
+        "R73 A3 #2 negative: nonexistent sub-path must still emit unresolved_reference"
+      );
+
+      const r73CrossBranchTree = {
+        a: { $type: "color", $value: "light-dark({b}, #000000)" },
+        b: { $type: "color", $value: "light-dark(#ffffff, {a})" },
+      };
+      const r73CrossVal = validateDtcgTokens(r73CrossBranchTree);
+      assert.deepEqual(
+        r73CrossVal.blockingIssues,
+        [],
+        "R73 A3 #3: acyclic cross-branch light-dark({b}, #000000) / light-dark(#ffffff, {a}) must not emit circular_reference"
+      );
+      const r73CrossModes = analyzeDtcgModesAndContrast(r73CrossBranchTree);
+      assert.equal(r73CrossModes.parity.lightCount, 2);
+      assert.equal(r73CrossModes.parity.darkCount, 2);
+
+      const r73SameBranchCycle = validateDtcgTokens({
+        a: { $type: "color", $value: "light-dark({b}, #000000)" },
+        b: { $type: "color", $value: "light-dark({a}, #ffffff)" },
+      });
+      assert.equal(
+        r73SameBranchCycle.blockingIssues.some((i) => i.type === "circular_reference"),
+        true,
+        "R73 A3 #3 negative: true same-branch light-dark() cycle must still emit circular_reference"
+      );
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

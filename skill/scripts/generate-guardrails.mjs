@@ -59,7 +59,7 @@ const SVG_PROP_HEX_RE =
 const TW_ARB_COLOR_RE =
   /(?<=^|[\\s"'\`:!])(!?(?:bg|text|border(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block|[trblxyse]))?|divide(?:-[xy])?|(?:drop-|inset-|text-)?shadow|caret|(?:inset-)?ring(?:-offset)?|placeholder|fill|stroke|from|to|via|accent|outline|decoration)-\\[[^\\]\\s]+\\]!?|!?\\[(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color):[^\\]\\s]+\\]!?)/gi;
 const TW_ARB_SPACE_RE =
-  /(?<=^|[\\s"'\`:!])(!?-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\\[-?\\d+(?:\\.\\d+)?px\\]!?|!?\\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:\\s*-?\\d+(?:\\.\\d+)?px\\]!?)/gi;
+  /(?<=^|[\\s"'\`:!])(!?-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\\[-?\\d+(?:\\.\\d+)?px\\]!?|!?\\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:[\\s_]*-?\\d+(?:\\.\\d+)?px\\]!?)/gi;
 const TW_ARB_RE = new RegExp(TW_ARB_COLOR_RE.source + "|" + TW_ARB_SPACE_RE.source, "gi");
 
 function findSvgBlockRanges(src, isMarkupSfc = false, ext = "") {
@@ -6775,6 +6775,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     const chars = raw.split("");
     let q = null;
     let qStart = -1;
+    let brDepth = 0;
     for (let qi = 0; qi < raw.length; qi++) {
       const ch = raw[qi];
       if (q) {
@@ -6790,10 +6791,17 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
           for (let p = qStart; p < qi; p++) if (chars[p] !== "\\n") chars[p] = "_";
           q = null;
           qStart = -1;
+          brDepth = 0;
         }
         continue;
       }
-      if (ch === '"' || ch === "'") {
+      if (ch === "\\n") {
+        brDepth = 0;
+      } else if (ch === "[") {
+        brDepth++;
+      } else if (ch === "]") {
+        brDepth = Math.max(0, brDepth - 1);
+      } else if (brDepth > 0 && (ch === '"' || ch === "'")) {
         q = ch;
         qStart = qi;
       }
@@ -11765,6 +11773,26 @@ export const Logo = () => (
       const r72WaivedSfc = join(r72Dir, "waived.vue");
       writeFileSync(r72WaivedSfc, "<template><div /></template>\n<style>\n/* dsaf-ignore dsaf/tailwind-arbitrary -- custom gradient badge color */\n.btn { @apply [&_svg{stroke:red}]:bg-[#ff00aa]; }\n</style>\n");
       assert.equal(runGate(checker, r72WaivedSfc).status, 0, "R72 #1: SFC waived @apply [&_svg{stroke:red}]:bg-[#ff00aa] must pass");
+
+      // Round 73 (#2 Tailwind apostrophe / escaped-quote scoping, #4 underscore arbitrary spacing):
+      const r73ApostropheTsx = join(r72Dir, "r73-apostrophe.tsx");
+      writeFileSync(
+        r73ApostropheTsx,
+        [
+          'export const A = () => <div className="a\'b bg-[#ff00aa]" />;',
+          'export const B = () => <div className={"it\'s bg-[#112233]"} />;',
+          'export const C = () => <div className={"a\\"b bg-[#445566]"} />;',
+          "",
+        ].join("\n")
+      );
+      assert.match(runGate(reactChecker, r73ApostropheTsx).stdout, /styleColors=0.*twArbitrary=3/, "R73 A2 #2: apostrophes and escaped quotes outside [...] must not mask trailing TW arbitrary tokens");
+
+      const r73UnderscorePx = join(r72Dir, "r73-underscore-px.tsx");
+      writeFileSync(
+        r73UnderscorePx,
+        'export const A = () => <div className="[padding:_13px] [margin:_10px] [gap:_8px] [width:_50px] [border-radius:_4px]" />;\n'
+      );
+      assert.match(runGate(reactChecker, r73UnderscorePx).stdout, /twArbitrary=5/, "R73 A2 #4: underscore-spaced arbitrary px properties must match TW_ARB_SPACE_RE");
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)
