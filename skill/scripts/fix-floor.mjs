@@ -235,47 +235,50 @@ function findCssDeclEnd(body, startIdx) {
   return -1;
 }
 
-function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLines, cleanComments, externalCssBlocks = [], opts = {}) {
-  const edits = [];
-  const skipped = [];
-  const blocks = Array.isArray(opts.blocks) ? opts.blocks : extractCssRuleBlocks(sliceText);
-  const docCandidateBlocks = Array.isArray(opts.docBlocks) ? opts.docBlocks : blocks;
-  const extBlocksArr = Array.isArray(externalCssBlocks) ? externalCssBlocks : [];
-  const allCandidateBlocks = extBlocksArr.length > 0 ? [...new Set([...docCandidateBlocks, ...extBlocksArr])] : docCandidateBlocks;
-  const isSelectorSafeForOutlineNone = typeof opts.checker === "function" ? opts.checker : createFocusSafetyChecker(blocks, externalCssBlocks);
-  const getBlockOrder = (b) => (typeof b?.docBodyStart === "number" ? b.docBodyStart : typeof b?.bodyStart === "number" ? b.bodyStart : null);
-  const normBaseKey = (sel) =>
-    String(sel || "")
-      .replace(/(?<!\\):focus(?:-visible|-within)?(?![a-z-])/gi, "")
-      .replace(/\s*([>+~])\s*/g, " $1 ")
-      .replace(/\s+/g, " ")
-      .trim()
-      .toLowerCase();
-  const condCovers = (otherBlk, targetBlk) => {
-    const reqConds = Array.isArray(otherBlk?.conditions) ? otherBlk.conditions : [];
-    if (reqConds.length === 0) return true;
-    const targetConds = new Set(Array.isArray(targetBlk?.conditions) ? targetBlk.conditions : []);
-    return reqConds.every((c) => targetConds.has(c));
+function normFocusBaseKey(sel) {
+  return String(sel || "")
+    .replace(/(?<!\\):focus(?:-visible|-within)?(?![a-z-])/gi, "")
+    .replace(/\s*([>+~])\s*/g, " $1 ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function focusCondCovers(otherBlk, targetBlk) {
+  const reqConds = Array.isArray(otherBlk?.conditions) ? otherBlk.conditions : [];
+  if (reqConds.length === 0) return true;
+  const targetConds = new Set(Array.isArray(targetBlk?.conditions) ? targetBlk.conditions : []);
+  return reqConds.every((c) => targetConds.has(c));
+}
+
+function hasAnyImportantOutlineRemoval(body) {
+  return findOutlineRemovals(body).some((om) => om.isImportant) || findAtApplyOutlineRemovals(body).some((om) => om.isImportant);
+}
+
+function createFocusReplacementState(sharedEdits = null, readOnlyParentState = null) {
+  return {
+    directPatchedFvBody: new Map(),
+    directPatchedCoveredLines: new Map(),
+    directPatchedEdit: new Map(),
+    scheduledFvEntries: [],
+    sharedEdits: Array.isArray(sharedEdits) ? sharedEdits : null,
+    readOnlyParentState: readOnlyParentState || null,
+    preScanned: false,
   };
-  const externalBlockSet = new Set(extBlocksArr);
-  const directPatchedFvBody = new Map();
-  const directPatchedCoveredLines = new Map();
-  const directPatchedEdit = new Map();
-  const recordDirectCoveredLine = (targetBlk, ln) => {
-    if (directPatchedEdit.has(targetBlk)) {
-      const ed = directPatchedEdit.get(targetBlk);
-      if (!Array.isArray(ed.coveredLines)) ed.coveredLines = [ed.line];
-      ed.coveredLines.push(ln);
-      ed.findingCount = ed.coveredLines.length;
-    } else {
-      if (!directPatchedCoveredLines.has(targetBlk)) directPatchedCoveredLines.set(targetBlk, []);
-      directPatchedCoveredLines.get(targetBlk).push(ln);
-    }
-  };
-  const hasAnyImportantOutlineRemoval = (body) =>
-    findOutlineRemovals(body).some((om) => om.isImportant) ||
-    findAtApplyOutlineRemovals(body).some((om) => om.isImportant);
-  const scheduledFvEntries = [];
+}
+
+function preScanDirectPatchedFvBlocks({
+  sliceText,
+  raw,
+  baseOffset,
+  activeOutlineLines,
+  cleanComments,
+  blocks,
+  allCandidateBlocks,
+  isSelectorSafeForOutlineNone,
+  isJsxStyle = false,
+  directPatchedFvBody,
+}) {
   for (const preBlk of blocks) {
     if (preBlk.inKeyframes) continue;
     const preMatches = findOutlineRemovals(preBlk.body);
@@ -289,18 +292,19 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
     const preSelStart = baseOffset + preBlk.selectorStart + (preSpan.length - preSpan.trimStart().length);
     const preSelEnd = baseOffset + preBlk.bodyStart - 1 - (preSpan.length - preSpan.trimEnd().length);
     if (/\/\*|\/\//.test(raw.slice(preSelStart, preSelEnd))) continue;
+    if (isJsxStyle && /\\["']/.test(raw.slice(preSelStart, preSelEnd))) continue;
     const preRawBrs = splitTopLevelCommas(preSpan.trim()).map((rb) => rb.trim()).filter(Boolean);
     if (preRawBrs.length === 0 || preRawBrs.some((b) => !isSimpleFocusSelector(b))) continue;
     const preResBrs = splitTopLevelCommas(preBlk.resolvedSelector || preBlk.selector || "").map((rb) => rb.trim()).filter(Boolean);
     if (preResBrs.length > 0 && preResBrs.every((b) => /(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(b)))) {
-      const preResBases = new Set(preResBrs.map(normBaseKey).filter(Boolean));
+      const preResBases = new Set(preResBrs.map(normFocusBaseKey).filter(Boolean));
       const needsImp =
         preMatches.some((om) => om.isImportant) ||
         allCandidateBlocks.some((other) => {
-          if (other === preBlk || !condCovers(other, preBlk)) return false;
+          if (other === preBlk || !focusCondCovers(other, preBlk)) return false;
           if (!hasAnyImportantOutlineRemoval(other.body)) return false;
           return splitTopLevelCommas(other.resolvedSelector || other.selector || "").some(
-            (ob) => !/(?<!\\):not\([^)]*:focus-visible[^)]*\)/i.test(ob) && preResBases.has(normBaseKey(ob))
+            (ob) => !/(?<!\\):not\([^)]*:focus-visible[^)]*\)/i.test(ob) && preResBases.has(normFocusBaseKey(ob))
           );
         });
       directPatchedFvBody.set(
@@ -310,6 +314,56 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
           : "outline: 2px solid var(--focus, currentColor); outline-offset: 2px;"
       );
     }
+  }
+}
+
+function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLines, cleanComments, externalCssBlocks = [], opts = {}) {
+  const edits = [];
+  const skipped = [];
+  const blocks = Array.isArray(opts.blocks) ? opts.blocks : extractCssRuleBlocks(sliceText);
+  const docCandidateBlocks = Array.isArray(opts.docBlocks) ? opts.docBlocks : blocks;
+  const extBlocksArr = Array.isArray(externalCssBlocks) ? externalCssBlocks : [];
+  const allCandidateBlocks = extBlocksArr.length > 0 ? [...new Set([...docCandidateBlocks, ...extBlocksArr])] : docCandidateBlocks;
+  const isSelectorSafeForOutlineNone = typeof opts.checker === "function" ? opts.checker : createFocusSafetyChecker(blocks, externalCssBlocks);
+  const getBlockOrder = (b) => (typeof b?.docBodyStart === "number" ? b.docBodyStart : typeof b?.bodyStart === "number" ? b.bodyStart : null);
+  const normBaseKey = normFocusBaseKey;
+  const condCovers = focusCondCovers;
+  const externalBlockSet = new Set(extBlocksArr);
+  const focusState = opts.focusState || createFocusReplacementState();
+  const { directPatchedFvBody, directPatchedCoveredLines, directPatchedEdit, scheduledFvEntries } = focusState;
+  const parentFocusState = focusState.readOnlyParentState || null;
+  const sharedEdits = Array.isArray(focusState.sharedEdits) ? focusState.sharedEdits : null;
+  const hasDirectPatched = (b) => directPatchedFvBody.has(b) || Boolean(parentFocusState?.directPatchedFvBody.has(b));
+  const getDirectPatchedBody = (b) => directPatchedFvBody.get(b) ?? parentFocusState?.directPatchedFvBody.get(b);
+  const recordDirectCoveredLine = (targetBlk, ln) => {
+    const owner = directPatchedFvBody.has(targetBlk)
+      ? focusState
+      : parentFocusState?.directPatchedFvBody.has(targetBlk)
+      ? parentFocusState
+      : focusState;
+    if (owner.directPatchedEdit.has(targetBlk)) {
+      const ed = owner.directPatchedEdit.get(targetBlk);
+      if (!Array.isArray(ed.coveredLines)) ed.coveredLines = [ed.line];
+      ed.coveredLines.push(ln);
+      ed.findingCount = ed.coveredLines.length;
+    } else {
+      if (!owner.directPatchedCoveredLines.has(targetBlk)) owner.directPatchedCoveredLines.set(targetBlk, []);
+      owner.directPatchedCoveredLines.get(targetBlk).push(ln);
+    }
+  };
+  if (!focusState.preScanned) {
+    preScanDirectPatchedFvBlocks({
+      sliceText,
+      raw,
+      baseOffset,
+      activeOutlineLines,
+      cleanComments,
+      blocks,
+      allCandidateBlocks,
+      isSelectorSafeForOutlineNone,
+      isJsxStyle: Boolean(opts.isJsxStyle),
+      directPatchedFvBody,
+    });
   }
 
   for (const blk of blocks) {
@@ -625,14 +679,14 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
             const otherBorderSupp = isSelectorSafeForOutlineNone.getBorderSuppression
               ? isSelectorSafeForOutlineNone.getBorderSuppression(trimOs, other, keepsPlainFocus ? blk : null)
               : {};
-            const effOtherBody = directPatchedFvBody.get(other) ?? other.body;
+            const effOtherBody = getDirectPatchedBody(other) ?? other.body;
             const isVis = hasVisibleFocusIndicator(effOtherBody, trimOs, {
               ...visOpts,
               requireImportantOutlineOnly,
               outlineUnrecoverable,
               ...otherBorderSupp,
             });
-            if (isVis && directPatchedFvBody.has(other)) matchedDirectBlks.push(other);
+            if (isVis && hasDirectPatched(other)) matchedDirectBlks.push(other);
             return isVis;
           });
         })
@@ -642,8 +696,11 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
         return true;
       }
       let matchedScheduled = null;
+      const allScheduledEntries = parentFocusState
+        ? [...parentFocusState.scheduledFvEntries, ...scheduledFvEntries]
+        : scheduledFvEntries;
       const coveredByScheduled = targets.every((tNorm) =>
-        scheduledFvEntries.some((entry) => {
+        allScheduledEntries.some((entry) => {
           if (!entry.normTargets.has(tNorm) || !conditionsCover(entry.blk, blk)) return false;
           const layerCmp = compareCascadeLayerOrder(entry.blk, blk);
           if (importantSuppressedProps.length > 0 && (layerCmp > 0 || layerCmp === 0)) return false;
@@ -685,7 +742,7 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
     const normBaseKeyWithWrappers = (sel, includeWhere = false) => normBaseKey(stripFocusWrappers(sel, includeWhere));
     const sliceBlkSet = new Set(blocks);
     const isBlockUnfixableOutlineRemoval = (other) => {
-      if (!other || other.inKeyframes || directPatchedFvBody.has(other)) return false;
+      if (!other || other.inKeyframes || hasDirectPatched(other)) return false;
       const oRem = findOutlineRemovals(other.body);
       const oApp = findAtApplyOutlineRemovals(other.body);
       if (oRem.length === 0 && oApp.length === 0) return false;
@@ -743,7 +800,7 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       missingFv.some((fvSel) => {
         const fvBases = new Set(resolvedTargetsForFv(fvSel).map((t) => normBaseKeyWithWrappers(t, true)).filter(Boolean));
         return allCandidateBlocks.some((other) => {
-          if (other === blk || directPatchedFvBody.has(other) || !conditionsCover(other, blk)) return false;
+          if (other === blk || hasDirectPatched(other) || !conditionsCover(other, blk)) return false;
           if (!hasAnyImportantOutlineRemoval(other.body)) return false;
           return splitTopLevelCommas(other.resolvedSelector || other.selector || "").some(
             (ob) => !/(?<!\\):not\([^)]*:focus-visible[^)]*\)/i.test(ob) && fvBases.has(normBaseKeyWithWrappers(ob, true))
@@ -830,6 +887,10 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
             if (keptSelectors.length === 0) {
               const eIdx = edits.indexOf(entry.edit);
               if (eIdx !== -1) edits.splice(eIdx, 1);
+              else if (sharedEdits) {
+                const sIdx = sharedEdits.indexOf(entry.edit);
+                if (sIdx !== -1) sharedEdits.splice(sIdx, 1);
+              }
               inheritedFindings += entry.edit.findingCount;
               if (Array.isArray(entry.edit.coveredLines) && entry.edit.coveredLines.length > 0) {
                 inheritedLines.push(...entry.edit.coveredLines);
@@ -941,6 +1002,31 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     allScopedDocBlocks.length > 0
       ? createFocusSafetyChecker([...allScopedDocBlocks, ...allUnscopedDocBlocks], externalCssBlocks)
       : unscopedChecker;
+  const unscopedFocusState = createFocusReplacementState(edits, null);
+  const scopedFocusState = createFocusReplacementState(edits, unscopedFocusState);
+  unscopedFocusState.preScanned = true;
+  scopedFocusState.preScanned = true;
+  if (outLines.size > 0) {
+    for (const { slice, cssBlocks } of parsedSlices) {
+      const targetState = slice.isScoped ? scopedFocusState : unscopedFocusState;
+      const targetChecker = slice.isScoped ? scopedChecker : unscopedChecker;
+      const docCandidateBlocks = slice.isScoped ? [...allScopedDocBlocks, ...allUnscopedDocBlocks] : allUnscopedDocBlocks;
+      const allCandidateBlocks =
+        externalCssBlocks.length > 0 ? [...new Set([...docCandidateBlocks, ...externalCssBlocks])] : docCandidateBlocks;
+      preScanDirectPatchedFvBlocks({
+        sliceText: slice.text,
+        raw,
+        baseOffset: slice.baseOffset,
+        activeOutlineLines: outLines,
+        cleanComments,
+        blocks: cssBlocks,
+        allCandidateBlocks,
+        isSelectorSafeForOutlineNone: targetChecker,
+        isJsxStyle: Boolean(slice.isJsxStyle),
+        directPatchedFvBody: targetState.directPatchedFvBody,
+      });
+    }
+  }
 
   for (const { slice, cssBlocks } of parsedSlices) {
     const isSelectorSafeForOutlineNone = slice.isScoped ? scopedChecker : unscopedChecker;
@@ -1371,6 +1457,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         blocks: cssBlocks,
         docBlocks: slice.isScoped ? [...allScopedDocBlocks, ...allUnscopedDocBlocks] : allUnscopedDocBlocks,
         checker: isSelectorSafeForOutlineNone,
+        focusState: slice.isScoped ? scopedFocusState : unscopedFocusState,
         isSingleLineJsString: Boolean(slice.isSingleLineJsString),
         jsStringSpans: slice.jsStringSpans || [],
         isJsxStyle: Boolean(slice.isJsxStyle),
@@ -3592,6 +3679,141 @@ function runSelfTest() {
       const r73ApostropheRes = applyFloorFixes(r73ApostropheTw, { dryRun: false });
       assert.equal(r73ApostropheRes.beforeFloor, 3, "R73 #2: apostrophe in Tailwind className must not mask trailing utilities");
       assert.equal(r73ApostropheRes.afterFloor, 0);
+
+      // Round 75 A2 #2: shared cross-slice focus replacement state across multiple <style> blocks
+      const r75MultiADirty = join(r72Dir, "multi_a_nonrewritable.html");
+      writeFileSync(
+        r75MultiADirty,
+        [
+          "<style>",
+          ".btn:focus { color: red; outline: none; }",
+          "</style>",
+          "<style>",
+          ".btn:focus { background: blue; outline: none; }",
+          "</style>",
+          "",
+        ].join("\n")
+      );
+      const r75MultiARes = applyFloorFixes(r75MultiADirty, { dryRun: false });
+      assert.equal(r75MultiARes.beforeFloor, 2);
+      assert.equal(r75MultiARes.afterFloor, 0, "R75 A2 #2 multi_a_nonrewritable: afterFloor must be 0");
+      const r75MultiAAfter = readFileSync(r75MultiADirty, "utf8");
+      assert.equal(
+        (r75MultiAAfter.match(/\.btn:focus-visible\b/g) || []).length,
+        1,
+        `R75 A2 #2 multi_a_nonrewritable: must emit single .btn:focus-visible rule, got:\n${r75MultiAAfter}`
+      );
+
+      const r75MultiARewrite = join(r72Dir, "multi_a_rewritable.html");
+      writeFileSync(
+        r75MultiARewrite,
+        [
+          "<style>",
+          ".btn:focus { outline: none; }",
+          "</style>",
+          "<style>",
+          ".btn:focus { outline: none; }",
+          "</style>",
+          "",
+        ].join("\n")
+      );
+      const r75MultiARewRes = applyFloorFixes(r75MultiARewrite, { dryRun: false });
+      assert.equal(r75MultiARewRes.beforeFloor, 2);
+      assert.equal(r75MultiARewRes.afterFloor, 0);
+      const r75MultiARewAfter = readFileSync(r75MultiARewrite, "utf8");
+      assert.equal(
+        (r75MultiARewAfter.match(/(?<!:not\()\.btn:focus-visible\b|\.btn:focus-visible\s*\{/g) || []).length,
+        1,
+        `R75 A2 #2 multi_a_rewritable: must emit single .btn:focus-visible rule, got:\n${r75MultiARewAfter}`
+      );
+
+      const r75MultiC = join(r72Dir, "multi_c.html");
+      writeFileSync(
+        r75MultiC,
+        [
+          "<style>",
+          ".btn:focus-visible { outline: none; }",
+          "</style>",
+          "<style>",
+          ".btn:focus { outline: none; }",
+          "</style>",
+          "",
+        ].join("\n")
+      );
+      const r75MultiCRes = applyFloorFixes(r75MultiC, { dryRun: false });
+      assert.equal(r75MultiCRes.beforeFloor, 2);
+      assert.equal(r75MultiCRes.afterFloor, 0, "R75 A2 #2 multi_c: afterFloor must be 0");
+      const r75MultiCAfter = readFileSync(r75MultiC, "utf8");
+      assert.equal(
+        (r75MultiCAfter.match(/\.btn:focus-visible\s*\{/g) || []).length,
+        1,
+        `R75 A2 #2 multi_c: must not emit duplicate .btn:focus-visible rule, got:\n${r75MultiCAfter}`
+      );
+
+      const r75MultiG = join(r72Dir, "multi_g.html");
+      writeFileSync(
+        r75MultiG,
+        [
+          "<style>",
+          ".btn:focus { outline: none; }",
+          "</style>",
+          "<style>",
+          ".btn:focus-visible { outline: none; }",
+          "</style>",
+          "",
+        ].join("\n")
+      );
+      const r75MultiGRes = applyFloorFixes(r75MultiG, { dryRun: false });
+      assert.equal(r75MultiGRes.beforeFloor, 2);
+      assert.equal(r75MultiGRes.afterFloor, 0, "R75 A2 #2 multi_g: afterFloor must be 0");
+      const r75MultiGAfter = readFileSync(r75MultiG, "utf8");
+      assert.equal(
+        (r75MultiGAfter.match(/\.btn:focus-visible\s*\{/g) || []).length,
+        1,
+        `R75 A2 #2 multi_g: pre-scan across slices must prevent duplicate .btn:focus-visible rule, got:\n${r75MultiGAfter}`
+      );
+
+      const r75MultiScoped = join(r72Dir, "multi_scoped.vue");
+      writeFileSync(
+        r75MultiScoped,
+        [
+          "<template><button class=\"btn\">Go</button></template>",
+          "<style>",
+          ".btn:focus { color: red; outline: none; }",
+          "</style>",
+          "<style scoped>",
+          ".btn:focus { color: blue; outline: none; }",
+          "</style>",
+          "",
+        ].join("\n")
+      );
+      const r75ScopedRes = applyFloorFixes(r75MultiScoped, { dryRun: false });
+      assert.equal(r75ScopedRes.beforeFloor, 2);
+      assert.equal(r75ScopedRes.afterFloor, 0, "R75 A2 #2 scoped: unscoped and scoped slices must both stay clean");
+      const r75ScopedAfter = readFileSync(r75MultiScoped, "utf8");
+      assert.equal(
+        (r75ScopedAfter.match(/\.btn:focus-visible\s*\{/g) || []).length,
+        2,
+        "R75 A2 #2 scoped: scoped slice must not delete unscoped fallback edit"
+      );
+
+      // Round 75 A2 #3 fix parity: single-arg object-config cva({ base, variants, defaultVariants })
+      const r75CvaFixTsx = join(r72Dir, "r75-cva-fix.tsx");
+      writeFileSync(
+        r75CvaFixTsx,
+        [
+          "export const b = cva({",
+          '  base: "transition-all",',
+          '  variants: { s: { sm: "w-[100vw]" } },',
+          '  defaultVariants: { s: "transition-all" },',
+          "});",
+          "",
+        ].join("\n")
+      );
+      const r75CvaFixRes = applyFloorFixes(r75CvaFixTsx, { dryRun: false });
+      assert.equal(r75CvaFixRes.beforeFloor, 2);
+      assert.equal(r75CvaFixRes.afterFloor, 0);
+      assert.match(readFileSync(r75CvaFixTsx, "utf8"), /defaultVariants:\s*\{\s*s:\s*"transition-all"\s*\}/);
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

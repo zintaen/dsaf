@@ -838,7 +838,7 @@ export function validateDtcgTokens(source) {
       .split("/")
       .filter(Boolean)
       .map((p) => p.replaceAll("~1", "/").replaceAll("~0", "~"));
-    const callerHasExplicitMode = /(?:^|\.)(light|dark)\./i.test(String(callerPath || ""));
+    const callerHasExplicitMode = /(?:^|\.)(light|dark)(?:\.|$)/i.test(String(callerPath || ""));
     for (let i = segs.length; i > 0; i--) {
       const candidate = segs.slice(0, i).filter((seg) => seg !== "$root").join(".");
       if (!candidate) continue;
@@ -9154,6 +9154,41 @@ function runSelfTest() {
       writeFileSync(r74TwFile, 'export const A = () => <div className="[padding:_13px]" />;\n');
       const r74TwScan = scanTarget(r74TwFile);
       assert.equal(r74TwScan.drift.tailwind.arbitrarySpacing, 1, "R74 parity: [padding:_13px] must count as arbitrarySpacing=1");
+
+      // Round 75 A3 #1: suffix-mode caller path ending in .light/.dark (e.g., accent.light) must match callerHasExplicitMode
+      const r75SuffixOk = validateDtcgTokens({
+        shadow: {
+          card: {
+            light: { $type: "shadow", $value: { color: "#112233", offsetX: "0px", offsetY: "2px", blur: "4px" } },
+            dark: { $type: "shadow", $value: { color: "#aabbcc", offsetX: "0px", offsetY: "2px", blur: "4px" } },
+          },
+        },
+        accent: {
+          light: { $type: "color", $ref: "#/shadow/card/$value/color" },
+          dark: { $type: "color", $ref: "#/shadow/card/$value/color" },
+        },
+      });
+      assert.deepEqual(
+        r75SuffixOk.blockingIssues,
+        [],
+        "R75 A3 #1: suffix-mode caller accent.light with pointer $ref must resolve against shadow.card.light"
+      );
+
+      const r75SuffixBad = validateDtcgTokens({
+        shadow: {
+          card: {
+            dark: { $type: "shadow", $value: { color: "#aabbcc", offsetX: "0px", offsetY: "2px", blur: "4px" } },
+          },
+        },
+        accent: {
+          light: { $type: "color", $ref: "#/shadow/card/$value/color" },
+        },
+      });
+      assert.equal(
+        r75SuffixBad.blockingIssues.some((i) => i.type === "unresolved_reference" && i.path === "accent.light"),
+        true,
+        "R75 A3 #1 negative: accent.light with missing shadow.card.light must still emit unresolved_reference"
+      );
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

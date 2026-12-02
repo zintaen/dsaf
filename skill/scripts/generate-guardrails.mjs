@@ -7274,7 +7274,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
         if (helperName === "tv") {
           if (args.length > 0) scanCvaConfigVal(clean, args[0][0], args[0][1], hBase, true, openP + 1);
         } else {
-          if (args.length > 0) scanCvaConfigVal(clean, args[0][0], args[0][1], hBase, false, openP + 1);
+          if (args.length > 0) scanCvaConfigVal(clean, args[0][0], args[0][1], hBase, args.length === 1, openP + 1);
           for (const [as0, ae0] of args.slice(1)) {
             scanCvaConfigVal(clean, as0, ae0, hBase, true, openP + 1);
           }
@@ -11849,6 +11849,27 @@ export const Logo = () => (
       const r74TwVarBad2Res = runGate(reactChecker, r74TwVarBad2);
       assert.equal(r74TwVarBad2Res.status, 1);
       assert.match(r74TwVarBad2Res.stdout, /twArbitrary=1\b/);
+
+      // Round 75 A2 #4: single-argument cva({ ... }) must treat defaultVariants and compoundVariants discriminators as non-TW config
+      const r75CvaSingleObj = join(r72Dir, "r75-cva-single.tsx");
+      writeFileSync(
+        r75CvaSingleObj,
+        [
+          "export const badge = cva({",
+          '  base: "p-[13px]",',
+          "  variants: {",
+          '    tone: { warn: "bg-[#ff00aa]" },',
+          "  },",
+          '  defaultVariants: { tone: "p-[13px]" },',
+          '  compoundVariants: [{ tone: "p-[17px]", class: "m-[19px]" }],',
+          "});",
+          "",
+        ].join("\n")
+      );
+      const r75CvaRes = runGate(reactChecker, r75CvaSingleObj);
+      assert.equal(r75CvaRes.status, 1, "R75 A2 #4: single-arg cva object config must still flag base/variants/compoundVariants class");
+      assert.match(r75CvaRes.stdout, /twArbitrary=3\b/, `Expected exact twArbitrary=3 (skipping defaultVariants & compound discriminator), got: ${r75CvaRes.stdout}`);
+      assert.doesNotMatch(r75CvaRes.stdout, /p-\[17px\]/, "R75 A2 #4: compoundVariants discriminator token must not be reported");
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

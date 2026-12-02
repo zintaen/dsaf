@@ -4463,7 +4463,7 @@ export function extractClassAttributes(src, options = {}) {
       const args = splitTopLevelSpan(openP + 1, closeP, ",");
       const isCva = hm[1] === "cva";
       const isTv = hm[1] === "tv";
-      if (isTv && args.length > 0) {
+      if ((isTv || (isCva && args.length === 1)) && args.length > 0) {
         let tl = args[0][0];
         let tr = args[0][1];
         while (true) {
@@ -4474,8 +4474,14 @@ export function extractClassAttributes(src, options = {}) {
             tr = nextTr;
             continue;
           }
+          if (tl < tr && s[tl] === "(" && findBalancedDelimEnd(tl, "(", ")") === tr - 1) {
+            tl++;
+            tr--;
+            continue;
+          }
           break;
         }
+        const CVA_CONFIG_KEYS = new Set(["base", "variants", "defaultVariants", "compoundVariants", "compoundSlots", "slots"]);
         if (tl < tr && s[tl] === "{" && findBalancedDelimEnd(tl, "{", "}") === tr - 1) {
           const topEnts = [];
           for (const [es, ee] of splitTopLevelSpan(tl + 1, tr - 1, ",")) {
@@ -4489,19 +4495,23 @@ export function extractClassAttributes(src, options = {}) {
             const rawKey = unwrapStaticJsPropKey(s.slice(eL, cIdx));
             topEnts.push({ rawKey, cIdx, eR });
           }
-          const baseEnt = topEnts.find((e) => e.rawKey === "base");
-          const baseGroup = baseEnt ? collectExprLits(baseEnt.cIdx + 1, baseEnt.eR) : [];
-          const baseUncond = baseGroup.filter((x) => x.unconditional).map((x) => maskedLitText(x)).join(" ").trim();
-          if (baseGroup.length > 0) emitExprLits(baseGroup, "");
-          if (options.includeAllCvaArgs) {
-            for (const ent of topEnts) {
-              if (ent.rawKey === "base" || ent.rawKey === "defaultVariants") continue;
-              if (ent.rawKey === "compoundVariants" || ent.rawKey === "compoundSlots") {
-                scanCompoundArr(ent.cIdx + 1, ent.eR, baseUncond);
-              } else {
-                scanCvaVariantArg(ent.cIdx + 1, ent.eR, baseUncond, false);
+          if (isTv || topEnts.some((e) => CVA_CONFIG_KEYS.has(e.rawKey))) {
+            const baseEnt = topEnts.find((e) => e.rawKey === "base");
+            const baseGroup = baseEnt ? collectExprLits(baseEnt.cIdx + 1, baseEnt.eR) : [];
+            const baseUncond = baseGroup.filter((x) => x.unconditional).map((x) => maskedLitText(x)).join(" ").trim();
+            if (baseGroup.length > 0) emitExprLits(baseGroup, "");
+            if (options.includeAllCvaArgs) {
+              for (const ent of topEnts) {
+                if (ent.rawKey === "base" || ent.rawKey === "defaultVariants") continue;
+                if (ent.rawKey === "compoundVariants" || ent.rawKey === "compoundSlots") {
+                  scanCompoundArr(ent.cIdx + 1, ent.eR, baseUncond);
+                } else {
+                  scanCvaVariantArg(ent.cIdx + 1, ent.eR, baseUncond, false);
+                }
               }
             }
+          } else {
+            emitExprLits(collectExprLits(args[0][0], args[0][1]), "");
           }
         } else {
           emitExprLits(collectExprLits(args[0][0], args[0][1]), "");
@@ -7779,8 +7789,9 @@ export function scanUiContent(raw, filePath, options = {}) {
     nonStyleClean = nChars.join("");
   }
 
-  const checkCssDeclsFloor = (body, baseOff, effSelector, blk, isSelectorSafeForOutlineNone) => {
+  const checkCssDeclsFloor = (body, baseOff, effSelector, blk, isSelectorSafeForOutlineNone, checkOpts = {}) => {
     const inKeyframes = Boolean(blk?.inKeyframes);
+    const focusBody = typeof checkOpts?.focusContextBody === "string" ? checkOpts.focusContextBody : body;
     const maskedBody = maskCssQuotedStringsPreservingLines(body);
     const cssDeclBody = maskAtApplyDeclsPreservingLines(maskCssUrlsPreservingLines(maskedBody));
     // 1 & 2. Floor: transition: all & layout-reflow transitions (width, height, top, left) scoped inside declaration bodies
@@ -7892,7 +7903,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             if (u.targetPrefixes && u.targetPrefixes.size > 0) return !targetCovered;
             const uCovered =
               selfSafe ||
-              hasVisibleFocusIndicator(body, effSelector, {
+              hasVisibleFocusIndicator(focusBody, effSelector, {
                 ignoreApplyOutline,
                 requiredCondPrefixes: u.condPrefixes,
                 requiredRemovalTok: u.tokStr,
@@ -7919,7 +7930,7 @@ export function scanUiContent(raw, filePath, options = {}) {
           const suppressedRem = activeNonTargetRems.find(
             (rem) =>
               !selfSafe &&
-              !hasVisibleFocusIndicator(body, effSelector, {
+              !hasVisibleFocusIndicator(focusBody, effSelector, {
                 ignoreApplyOutline: false,
                 requiredCondPrefixes: rem.condPrefixes,
                 requiredRemovalTok: rem.tokStr,
@@ -7945,7 +7956,7 @@ export function scanUiContent(raw, filePath, options = {}) {
     if (outRemovals.length > 0) {
       const outMatch = outRemovals[outRemovals.length - 1];
       const borderSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(effSelector, blk) : {};
-      const hasReplacement = hasVisibleFocusIndicator(body, effSelector, borderSupp);
+      const hasReplacement = hasVisibleFocusIndicator(focusBody, effSelector, borderSupp);
       if (!hasReplacement && !isSelectorSafeForOutlineNone(effSelector, blk)) {
         findings.push({
           file: filePath,
@@ -10070,7 +10081,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             for (const { expr, offset } of unwrapStyledInterpolationExpr(rawExpr, meta.es + 2)) {
               const { values } = extractJsStyleExprValues(expr, offset, null);
               for (const item of values) {
-                if (!item.val || !item.val.includes(":")) continue;
+                if (!item.val || (!item.val.includes(":") && !/@apply\b/i.test(item.val))) continue;
                 const cleanLit = blankCssCustomPropDeclsPreservingLines(
                   stripRawCssCommentsPreservingLines(normalizeJsCssQuoteEscapesPreservingOffsets(item.val))
                 );
@@ -10086,7 +10097,15 @@ export function scanUiContent(raw, filePath, options = {}) {
                     checkCssDeclsFloor(sb.body, sb.bodyStart, sbSel, sb, subSafeFocus);
                   }
                 } else {
-                  checkCssDeclsFloor(cleanLit, item.offset, effSel, containingBlk, safeFocus);
+                  const rawBody = containingBlk.body || "";
+                  const relStart = tr.start + meta.sRel - (containingBlk.bodyStart ?? tr.start);
+                  const relEnd = tr.start + meta.eRel - (containingBlk.bodyStart ?? tr.start);
+                  const evalBody =
+                    relStart >= 0 && relEnd <= rawBody.length && relStart <= relEnd
+                      ? `${rawBody.slice(0, relStart)};\n${cleanLit};\n${rawBody.slice(relEnd)}`
+                      : `${rawBody};\n${cleanLit};`;
+                  const evalBlk = { ...containingBlk, body: evalBody, _origBlk: containingBlk };
+                  checkCssDeclsFloor(cleanLit, item.offset, effSel, evalBlk, safeFocus, { focusContextBody: evalBody });
                 }
               }
             }
@@ -15857,6 +15876,82 @@ function runSelfTest() {
         ).active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length,
         5,
         "R73 A2 #4: underscore-spaced arbitrary px properties must trigger dsaf/tailwind-arbitrary"
+      );
+
+      // Round 75 A2 #1: non-decl styled interpolation must check focus visibility against full containing block body
+      assert.equal(
+        scanUiContent(
+          'export const R75Ok1 = styled.div`&:focus { box-shadow: 0 0 0 2px currentColor; ${({ $h }) => $h && "outline: none;"} }`;\n',
+          "r75-styled-ok1.tsx",
+          { tier: "all" }
+        ).active.length,
+        0,
+        "R75 A2 #1: sibling box-shadow in containing rule must satisfy conditional outline: none"
+      );
+      assert.equal(
+        scanUiContent(
+          'export const R75Ok2 = styled.div`&:focus { @apply focus-visible:ring-2; ${({ $h }) => $h && "outline: none;"} }`;\n',
+          "r75-styled-ok2.tsx",
+          { tier: "all" }
+        ).active.length,
+        0,
+        "R75 A2 #1: sibling @apply focus-visible:ring-2 in containing rule must satisfy conditional outline: none"
+      );
+      assert.equal(
+        scanUiContent(
+          'export const R75Bad1 = styled.div`&:focus { box-shadow: 0 0 0 2px currentColor; ${({ $h }) => $h && "outline: none; box-shadow: none;"} }`;\n',
+          "r75-styled-bad1.tsx",
+          { tier: "all" }
+        ).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length,
+        1,
+        "R75 A2 #1 negative: conditional box-shadow: none must suppress sibling box-shadow"
+      );
+      assert.equal(
+        scanUiContent(
+          'export const R75Bad2 = styled.div`&:focus { color: red; ${({ $h }) => $h && "outline: none;"} }`;\n',
+          "r75-styled-bad2.tsx",
+          { tier: "all" }
+        ).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length,
+        1,
+        "R75 A2 #1 negative: color: red alone must still report naked outline: none"
+      );
+
+      // Round 75 A2 #3: single-argument object-config cva({ base, variants, defaultVariants, compoundVariants })
+      const r75CvaObjRes = scanUiContent(
+        [
+          "export const badge = cva({",
+          '  base: "focus-visible:ring-2",',
+          '  variants: { v: { a: "outline-none", b: "transition-all" } },',
+          '  defaultVariants: { v: "transition-all" },',
+          '  compoundVariants: [{ v: "transition-all", class: "w-[100vw]" }],',
+          "});",
+          "",
+        ].join("\n"),
+        "r75-cva-obj.tsx",
+        { tier: "all" }
+      );
+      assert.equal(r75CvaObjRes.counts.floor, 2, `R75 A2 #3: expected 2 floor violations (transition-all + w-[100vw]), got ${JSON.stringify(r75CvaObjRes.active)}`);
+      assert.equal(r75CvaObjRes.active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length, 0);
+      assert.equal(r75CvaObjRes.active.filter((f) => f.ruleId === "dsaf/no-transition-all").length, 1);
+      assert.equal(r75CvaObjRes.active.filter((f) => f.ruleId === "dsaf/no-100vw").length, 1);
+
+      assert.equal(
+        scanUiContent(
+          'export const naked = cva({ base: "flex", variants: { v: { a: "outline-none" } } });\n',
+          "r75-cva-naked.tsx",
+          { tier: "all" }
+        ).active.filter((f) => f.ruleId === "dsaf/no-outline-none-naked").length,
+        1,
+        "R75 A2 #3 negative: cva object config without base focus ring must catch variant outline-none"
+      );
+      assert.equal(
+        scanUiContent(
+          'export const clsxMap = cva({ "transition-all": isReady });\n',
+          "r75-cva-clsx.tsx",
+          { tier: "all" }
+        ).active.filter((f) => f.ruleId === "dsaf/no-transition-all").length,
+        1,
+        "R75 A2 #3 parity: non-config clsx object inside cva(...) must still be scanned"
       );
     }
 

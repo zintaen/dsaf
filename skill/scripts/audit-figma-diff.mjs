@@ -1689,12 +1689,22 @@ function flattenGenericTokens(
       }
       if (extModes) {
         const extModeOrigin = out.__extModeOrigin instanceof Map ? out.__extModeOrigin : (out.__extModeOrigin = new Map());
+        const extModeLightTwins =
+          out.__extModeLightTwins instanceof Map ? out.__extModeLightTwins : (out.__extModeLightTwins = new Map());
         for (const [mKey, mRaw] of Object.entries(extModes)) {
           const cleanMode = normalizeKey(mKey);
           if (!cleanMode) continue;
           modeSet.add(cleanMode);
           const keyBaseForMode = /^(?:light|dark)\./i.test(key) ? key.replace(/^(?:light|dark)\./i, "") : key;
           const modeLeafKey = key.startsWith(`${cleanMode}.`) ? key : `${cleanMode}.${keyBaseForMode}`;
+          if ((hasVal || hasRef) && cleanMode === "light" && modeLeafKey !== key) {
+            const cBase = canonKey(key);
+            const cLight = canonKey(modeLeafKey);
+            if (cBase && cLight && cBase !== cLight) {
+              extModeLightTwins.set(cBase, cLight);
+              extModeLightTwins.set(cLight, cBase);
+            }
+          }
           const srcFmM = /^(light|dark)\./i.exec(key);
           if (srcFmM && cleanMode !== "light" && cleanMode !== "dark") {
             extModeOrigin.set(canonKey(modeLeafKey), srcFmM[1].toLowerCase());
@@ -3330,6 +3340,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
   if (out.__rawTree) baseOut.__rawTree = out.__rawTree;
   if (out.__pointerRefs) baseOut.__pointerRefs = out.__pointerRefs;
   if (out.__extModeOrigin) baseOut.__extModeOrigin = out.__extModeOrigin;
+  if (out.__extModeLightTwins) baseOut.__extModeLightTwins = out.__extModeLightTwins;
   resolveAliases(out, aliases, fallbacks, composites);
   out.__dtcgKeys = new Set([...rawDtcgKeys].filter((k) => out.has(k)));
 
@@ -3352,6 +3363,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
     if (out.__rawTree) mergedDarkOut.__rawTree = out.__rawTree;
     if (out.__pointerRefs) mergedDarkOut.__pointerRefs = out.__pointerRefs;
     if (out.__extModeOrigin) mergedDarkOut.__extModeOrigin = out.__extModeOrigin;
+    if (out.__extModeLightTwins) mergedDarkOut.__extModeLightTwins = out.__extModeLightTwins;
     const mergedDarkAliases = new Map([...aliases, ...darkAliases]);
     const mergedDarkFallbacks = new Map([...fallbacks, ...darkFallbacks]);
     const mergedDarkComposites = new Map([...composites, ...darkComposites]);
@@ -4283,7 +4295,8 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
   for (const [dKey, dVal] of [...defined.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
     const dotted = canonKey(dKey);
     baseDefinedCanons.add(dotted);
-    if (matchedDefinedCanons.has(dotted)) continue;
+    const extLightTwin = defined.__extModeLightTwins instanceof Map ? defined.__extModeLightTwins.get(dotted) : null;
+    if (matchedDefinedCanons.has(dotted) || (extLightTwin && matchedDefinedCanons.has(extLightTwin))) continue;
     if (effectiveCssPrefix && !(defined.__dtcgKeys instanceof Set && defined.__dtcgKeys.has(dKey))) {
       const { mode: dMode, rest: dRest } = splitLeadingMode(dotted);
       let bareMirror = null;
@@ -4292,14 +4305,17 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
       } else if (dMode && dRest.startsWith(`${effectiveCssPrefix}.`)) {
         bareMirror = `${dMode}.${dRest.slice(effectiveCssPrefix.length + 1)}`;
       }
+      const bareLightTwin =
+        bareMirror && !dMode && defined.__extModeLightTwins instanceof Map ? defined.__extModeLightTwins.get(bareMirror) : null;
       if (
         bareMirror &&
-        (matchedDefinedCanons.has(bareMirror) || (!dMode && matchedDefinedCanons.has(`light.${bareMirror}`)))
+        (matchedDefinedCanons.has(bareMirror) ||
+          (!dMode && (matchedDefinedCanons.has(`light.${bareMirror}`) || (bareLightTwin && matchedDefinedCanons.has(bareLightTwin)))))
       ) {
         continue;
       }
     }
-    if (seenCodeNorms.has(dotted)) continue;
+    if (seenCodeNorms.has(dotted) || (extLightTwin && seenCodeNorms.has(extLightTwin))) continue;
     seenCodeNorms.add(dotted);
     codeOnlyTokens.push({ key: dotted, definedValue: dVal });
   }
@@ -7462,6 +7478,50 @@ function runSelfTest() {
       const r74UnpairedDef = compareDefinedToShipped({ tokensArg: r74UnpairedTokDir, runtimePath: r74UnpairedRt });
       assert.equal(r74UnpairedDef.summary.matchedCount, 0, "R74 A3 #1 negative: unpaired color.light.500 must not strip .light. without paired dark");
       assert.equal(r74UnpairedDef.summary.definedNotShippedCount, 1);
+
+      // Round 75 A3 #2: tokens combining $value + $extensions.mode must not leave the unchosen base/light twin in codeOnlyTokens
+      const r75TwinDir = join(scratch, "r75-ext-mode-twins");
+      const r75TwinTokDir = join(r75TwinDir, "tokens");
+      mkdirSync(r75TwinTokDir, { recursive: true });
+      const r75TwinTree = {
+        surface: { $type: "color", $value: "#ffffff", $extensions: { mode: { light: "#ffffff", dark: "#0f172a" } } },
+      };
+      writeFileSync(join(r75TwinTokDir, "tokens.json"), JSON.stringify(r75TwinTree));
+
+      const r75FigPrefixed = join(r75TwinDir, "fig-prefixed.json");
+      writeFileSync(
+        r75FigPrefixed,
+        JSON.stringify({
+          light: { surface: { $type: "color", $value: "#ffffff" } },
+          dark: { surface: { $type: "color", $value: "#0f172a" } },
+        })
+      );
+      const r75CmpPrefixed = compareVertices({ figmaPath: r75FigPrefixed, tokensArg: r75TwinTokDir });
+      assert.equal(r75CmpPrefixed.summary.matchedCount, 2);
+      assert.equal(r75CmpPrefixed.summary.codeOnlyCount, 0, "R75 A3 #2: light/surface match must satisfy unprefixed surface twin");
+
+      const r75FigBare = join(r75TwinDir, "fig-bare.json");
+      writeFileSync(
+        r75FigBare,
+        JSON.stringify({
+          surface: { $type: "color", $value: "#ffffff" },
+          dark: { surface: { $type: "color", $value: "#0f172a" } },
+        })
+      );
+      const r75CmpBare = compareVertices({ figmaPath: r75FigBare, tokensArg: r75TwinTokDir });
+      assert.equal(r75CmpBare.summary.matchedCount, 2);
+      assert.equal(r75CmpBare.summary.codeOnlyCount, 0, "R75 A3 #2: bare surface match must satisfy light.surface twin");
+
+      const r75FigDarkOnly = join(r75TwinDir, "fig-dark-only.json");
+      writeFileSync(
+        r75FigDarkOnly,
+        JSON.stringify({
+          dark: { surface: { $type: "color", $value: "#0f172a" } },
+        })
+      );
+      const r75CmpDarkOnly = compareVertices({ figmaPath: r75FigDarkOnly, tokensArg: r75TwinTokDir });
+      assert.equal(r75CmpDarkOnly.summary.matchedCount, 1);
+      assert.equal(r75CmpDarkOnly.summary.codeOnlyCount, 1, "R75 A3 #2 negative: unmatched light mode reports once (not duplicated for twin)");
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");
