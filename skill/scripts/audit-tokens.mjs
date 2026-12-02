@@ -2131,7 +2131,7 @@ function selectLightDarkBranches(cssStr, mode) {
   return cur;
 }
 
-function resolveModeScopedJsonPointerRef(ref, byPath, pickModeTarget, stack = []) {
+function resolveModeScopedJsonPointerRef(ref, byPath, pickModeTarget, stack = [], mode = null) {
   if (typeof ref === "string" && ref.startsWith("#/") && typeof pickModeTarget === "function") {
     const segs = ref
       .slice(2)
@@ -2156,8 +2156,10 @@ function resolveModeScopedJsonPointerRef(ref, byPath, pickModeTarget, stack = []
         if (rest[0] === "$value" || rest[0] === "value") {
           const sub = rest.slice(1);
           if (sub.length === 0) return { valid: true, path: cand, subPath: [], extSubPath: null };
-          const trav = traversePointerSubPath(tok?.value, sub);
-          if (trav.found) return { valid: true, path: cand, subPath: sub, extSubPath: null };
+          const modeVal = resolveTokenModeValue(tok, mode);
+          if ((modeVal !== undefined && traversePointerSubPath(modeVal, sub).found) || traversePointerSubPath(tok?.value, sub).found) {
+            return { valid: true, path: cand, subPath: sub, extSubPath: null };
+          }
           continue;
         }
         if (rest[0] === "$extensions" || rest[0] === "extensions") {
@@ -2181,9 +2183,16 @@ function extractPointerValue(ref, byPath, mode = null, resolvedInfo = null) {
     return trav.found ? unwrapModeEntry(trav.value) : undefined;
   }
   if (info.subPath.length > 0) {
-    const baseVal = tTok.value != null ? tTok.value : resolveTokenModeValue(tTok, mode);
-    const trav = traversePointerSubPath(baseVal, info.subPath);
-    return trav.found ? trav.value : undefined;
+    const modeVal = resolveTokenModeValue(tTok, mode);
+    if (modeVal !== undefined) {
+      const travMode = traversePointerSubPath(modeVal, info.subPath);
+      if (travMode.found) return travMode.value;
+    }
+    if (tTok.value != null && tTok.value !== modeVal) {
+      const travBase = traversePointerSubPath(tTok.value, info.subPath);
+      if (travBase.found) return travBase.value;
+    }
+    return undefined;
   }
   return resolveTokenModeValue(tTok, mode);
 }
@@ -2249,7 +2258,7 @@ function resolveColorToCssExpr(val, byPath, stack = [], mode = null) {
   }
   if (val && typeof val === "object") {
     if (val.$ref) {
-      const ptrInfo = resolveModeScopedJsonPointerRef(val.$ref, byPath, pickModeTarget, stack);
+      const ptrInfo = resolveModeScopedJsonPointerRef(val.$ref, byPath, pickModeTarget, stack, mode);
       if (ptrInfo.valid && ptrInfo.path && !stack.includes(ptrInfo.path)) {
         if (ptrInfo.subPath.length > 0 || ptrInfo.extSubPath) {
           const subVal = extractPointerValue(val.$ref, byPath, mode, ptrInfo);
@@ -2380,7 +2389,7 @@ function resolveColorRgba(val, byPath, stack = [], mode = null) {
   }
   if (val && typeof val === "object") {
     if (val.$ref) {
-      const ptrInfo = resolveModeScopedJsonPointerRef(val.$ref, byPath, pickModeTarget, stack);
+      const ptrInfo = resolveModeScopedJsonPointerRef(val.$ref, byPath, pickModeTarget, stack, mode);
       if (ptrInfo.valid && ptrInfo.path && !stack.includes(ptrInfo.path)) {
         if (ptrInfo.subPath.length > 0 || ptrInfo.extSubPath) {
           const subVal = extractPointerValue(val.$ref, byPath, mode, ptrInfo);
@@ -9200,6 +9209,26 @@ function runSelfTest() {
       });
       assert.equal(r76ExtRes.tokenCount, 1, "R76 #4: group-level extensions bag must not emit phantom child token");
       assert.deepEqual(r76ExtRes.blockingIssues, []);
+
+      // Round 78 #6: extractPointerValue must resolve $extensions.mode overrides for sub-property JSON pointers
+      const r78PtrRes = analyzeDtcgModesAndContrast({
+        brand: {
+          $type: "color",
+          $value: { colorSpace: "srgb", components: [0.0667, 0.0667, 0.0667], hex: "#111111" },
+          $extensions: {
+            mode: { dark: { colorSpace: "srgb", components: [1, 1, 1], hex: "#ffffff" } },
+          },
+        },
+        surface: {
+          bg: { $type: "color", $value: "#ffffff", $extensions: { mode: { dark: "#111111" } } },
+        },
+        text: {
+          primary: { $type: "color", $ref: "#/brand/$value/hex" },
+        },
+      });
+      assert.equal(r78PtrRes.parity.lightCount, 3, `R78 #6: expected lightCount=3, got ${JSON.stringify(r78PtrRes.parity)}`);
+      assert.equal(r78PtrRes.parity.darkCount, 3, `R78 #6: expected darkCount=3, got ${JSON.stringify(r78PtrRes.parity)}`);
+      assert.deepEqual(r78PtrRes.contrast.failingPairs, [], `R78 #6: dark $ref sub-property must pass contrast, got ${JSON.stringify(r78PtrRes.contrast.failingPairs)}`);
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

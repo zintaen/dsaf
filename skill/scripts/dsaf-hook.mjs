@@ -2659,7 +2659,7 @@ export function findAtApplyOutlineRemovals(body) {
   if (blkApplies.length === 0) return [];
   const out = [];
   for (const { rawStmt, baseOffset } of blkApplies) {
-    const safeStmt = maskCssQuotedStringsPreservingLines(maskTailwindQuotedContentPreservingLines(rawStmt, "_", false), "_");
+    const safeStmt = maskAtApplyQuotedStringsPreservingLines(maskTailwindQuotedContentPreservingLines(rawStmt, "_", false), "_");
     const stmtImp = /\s*!\s*important\s*$/i.test(safeStmt);
     const appNoImp = stmtImp ? safeStmt.replace(/\s*!\s*important\s*$/i, "") : safeStmt;
     for (const { tok, index } of scanTwTokensWithOffsets(appNoImp)) {
@@ -4862,10 +4862,49 @@ export function maskTailwindQuotedContentPreservingLines(src, fillChar = "_", is
   return chars.join("");
 }
 
+export function maskAtApplyQuotedStringsPreservingLines(src, fillChar = "_") {
+  const s = String(src || "");
+  if (!s) return s;
+  const qFill = String(fillChar || "_")[0] || "_";
+  const chars = s.split("");
+  let brDepth = 0;
+  let cssQ = null;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (cssQ) {
+      if (ch !== "\n") chars[i] = qFill;
+      if (ch === "\\" && i + 1 < s.length) {
+        if (s[i + 1] !== "\n") chars[i + 1] = qFill;
+        i++;
+        continue;
+      }
+      if (ch === cssQ || ch === "\n") {
+        cssQ = null;
+        if (ch === "\n") brDepth = 0;
+      }
+      continue;
+    }
+    if (ch === "\n") {
+      brDepth = 0;
+    } else if (ch === "[") {
+      brDepth++;
+    } else if (ch === "]") {
+      brDepth = Math.max(0, brDepth - 1);
+    } else if (ch === '"' || ch === "'") {
+      if (brDepth > 0 && i > 0 && s[i - 1] === " " && (i === 1 || !/\s/.test(s[i - 2]))) {
+        chars[i - 1] = qFill;
+      }
+      chars[i] = qFill;
+      cssQ = ch;
+    }
+  }
+  return chars.join("");
+}
+
 export function buildTailwindScanSurfacePreservingLines(surface, isStyle = false, markupOpts = null, styleTagRanges = []) {
   const s = String(surface || "");
   const extractApplyOnlyPreservingLines = (cssStr) => {
-    const masked = maskCssQuotedStringsPreservingLines(stripRawCssCommentsPreservingLines(cssStr));
+    const masked = maskAtApplyQuotedStringsPreservingLines(stripRawCssCommentsPreservingLines(cssStr), "_");
     const applyOut = masked.split("").map((c) => (c === "\n" ? "\n" : " "));
     for (const st of extractAtApplyStatements(masked)) {
       for (let k = st.start; k < st.bodyEnd && k < applyOut.length; k++) {
@@ -4888,8 +4927,15 @@ export function buildTailwindScanSurfacePreservingLines(surface, isStyle = false
       }
     };
     for (const rangeEntry of styleTagRanges || []) {
-      const [s0, e0, isJsxStyle] = rangeEntry;
-      const rawSeg = isJsxStyle ? cleanStyleBlockTextPreservingLines(s.slice(s0, e0), true) : s.slice(s0, e0);
+      const [s0, e0, isJsxStyle, isJsEscapedCss, isTemplateCss] = rangeEntry;
+      let rawSeg = s.slice(s0, e0);
+      if (isJsxStyle) {
+        rawSeg = cleanStyleBlockTextPreservingLines(rawSeg, true);
+      } else if (isJsEscapedCss) {
+        rawSeg = normalizeJsCssQuoteEscapesPreservingOffsets(
+          isTemplateCss ? stripCssCommentsInTemplatePreservingLines(rawSeg) : rawSeg
+        );
+      }
       copySlice(s0, e0, extractApplyOnlyPreservingLines(rawSeg));
     }
     for (const sp of extractTailwindClassSpans(s, { ...opts, markupCtx: ctx, includeAllCvaArgs: true })) {
@@ -5307,7 +5353,7 @@ function collectRuleBorderAndShadowFromRawBody(rawBody, options = {}) {
 
   for (const st of extractAtApplyStatements(rawStr)) {
     const appStart = st.bodyStart;
-    const rawStmt = maskCssQuotedStringsPreservingLines(st.body, "_");
+    const rawStmt = maskAtApplyQuotedStringsPreservingLines(st.body, "_");
     const stmtImp = /\s*!\s*important\s*$/i.test(rawStmt);
     const appNoImp = stmtImp ? rawStmt.replace(/\s*!\s*important\s*$/i, "") : rawStmt;
     let tokSeq = 0;
@@ -5501,8 +5547,8 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
       ? reqRemovalInfo.focusKind
       : null;
   const condsCovered = (tokConds) => [...tokConds].every((c) => reqConds.has(c));
-  const applyMaskedBody = maskCssQuotedStringsPreservingLines(rawBody, "_");
-  const applyStmts = extractAtApplyStatements(maskedBody);
+  const applyMaskedBody = maskAtApplyQuotedStringsPreservingLines(rawBody, "_");
+  const applyStmts = extractAtApplyStatements(applyMaskedBody);
   const events = [];
   if (applyStmts.length > 0) {
     const nonOutlineEntries = [];
@@ -6154,6 +6200,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     return tokens.some((t) => !/^(?:none|transparent|initial|inherit|unset)$/i.test(t));
   };
   const conditionsCover = (candidateBlk, targetBlk) => {
+    if (candidateBlk?.inStartingStyle && !targetBlk?.inStartingStyle) return false;
     const reqConds = Array.isArray(candidateBlk?.conditions) ? candidateBlk.conditions : [];
     if (reqConds.length === 0) return true;
     const targetConds = new Set(Array.isArray(targetBlk?.conditions) ? targetBlk.conditions : []);
@@ -6309,7 +6356,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     const kinds = new Set();
     const rawBody = String(b?.body || "");
     if (!/@apply\b/i.test(rawBody)) return kinds;
-    const masked = maskCssQuotedStringsPreservingLines(rawBody, "_");
+    const masked = maskAtApplyQuotedStringsPreservingLines(rawBody, "_");
     for (const am of extractAtApplyStatements(masked)) {
       const stmt = am.body.replace(/\s*!\s*important\s*$/i, "");
       for (const { tok } of scanTwTokensWithOffsets(stmt)) {
@@ -6505,9 +6552,10 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
       if (impFilter === "important-only" && !info.isImportant) continue;
       applyEvents.push({ offset: m.index, kind: "css", prop, info });
     }
-    for (const am of extractAtApplyStatements(maskedBody)) {
+    const applyMaskedBody = maskAtApplyQuotedStringsPreservingLines(body, "_");
+    for (const am of extractAtApplyStatements(applyMaskedBody)) {
       const appStart = am.bodyStart;
-      const rawStmt = maskedBody.slice(appStart, am.bodyEnd);
+      const rawStmt = applyMaskedBody.slice(appStart, am.bodyEnd);
       const stmtImp = /\s*!\s*important\s*$/i.test(rawStmt);
       const appNoImp = stmtImp ? rawStmt.replace(/\s*!\s*important\s*$/i, "") : rawStmt;
       for (const { tok, index: tokPos } of scanTwTokensWithOffsets(appNoImp)) {
@@ -7600,6 +7648,36 @@ export function scanUiContent(raw, filePath, options = {}) {
     }
     return -1;
   };
+  const skipTsGen = (srcStr, startCur) => {
+    let cur = startCur;
+    while (cur < srcStr.length && /\s/.test(srcStr[cur])) cur++;
+    if (cur >= srcStr.length || srcStr[cur] !== "<") return { cur, ok: true };
+    let angle = 0;
+    let brace = 0;
+    let q = null;
+    const limit = Math.min(srcStr.length, cur + 800);
+    while (cur < limit) {
+      const c = srcStr[cur];
+      if (q) {
+        if (c === "\\" && cur + 1 < limit) { cur += 2; continue; }
+        if (c === q || (q !== "`" && c === "\n")) q = null;
+        cur++;
+        continue;
+      }
+      if (c === '"' || c === "'" || c === "`") { q = c; cur++; continue; }
+      if (c === "{") brace++;
+      else if (c === "}") brace = Math.max(0, brace - 1);
+      else if (c === "<" && brace === 0) angle++;
+      else if (c === ">" && srcStr[cur - 1] !== "=" && brace === 0) {
+        angle--;
+        if (angle === 0) { cur++; break; }
+      } else if (c === ";" && brace === 0 && angle <= 0) break;
+      cur++;
+    }
+    if (angle !== 0) return { cur: startCur, ok: false };
+    while (cur < srcStr.length && /\s/.test(srcStr[cur])) cur++;
+    return { cur, ok: true };
+  };
   const stripOuterBalancedParens = (rawExpr) => {
     let e = String(rawExpr || "").trim();
     while (e.startsWith("(") && e.endsWith(")")) {
@@ -7869,8 +7947,8 @@ export function scanUiContent(raw, filePath, options = {}) {
     }
 
     // Tailwind @apply utilities inside CSS/SCSS rule bodies
-    const applyMaskedBody = maskCssQuotedStringsPreservingLines(String(body || ""), "_");
-    const applyMatches = extractAtApplyStatements(maskedBody).map((am) => {
+    const applyMaskedBody = maskAtApplyQuotedStringsPreservingLines(String(body || ""), "_");
+    const applyMatches = extractAtApplyStatements(applyMaskedBody).map((am) => {
       const appRelStart = am.bodyStart;
       const appText = applyMaskedBody.slice(appRelStart, am.bodyEnd);
       const stmtImp = /\s*!\s*important\s*$/i.test(appText);
@@ -8390,36 +8468,6 @@ export function scanUiContent(raw, filePath, options = {}) {
     }
     // 5b. CSS-in-JS templates, HTML style="...", JSX/Vue style={{...}} / :style, and Svelte style:* Floor checks
     {
-      const skipTsGen = (srcStr, startCur) => {
-        let cur = startCur;
-        while (cur < srcStr.length && /\s/.test(srcStr[cur])) cur++;
-        if (cur >= srcStr.length || srcStr[cur] !== "<") return { cur, ok: true };
-        let angle = 0;
-        let brace = 0;
-        let q = null;
-        const limit = Math.min(srcStr.length, cur + 800);
-        while (cur < limit) {
-          const c = srcStr[cur];
-          if (q) {
-            if (c === "\\" && cur + 1 < limit) { cur += 2; continue; }
-            if (c === q || (q !== "`" && c === "\n")) q = null;
-            cur++;
-            continue;
-          }
-          if (c === '"' || c === "'" || c === "`") { q = c; cur++; continue; }
-          if (c === "{") brace++;
-          else if (c === "}") brace = Math.max(0, brace - 1);
-          else if (c === "<" && brace === 0) angle++;
-          else if (c === ">" && srcStr[cur - 1] !== "=" && brace === 0) {
-            angle--;
-            if (angle === 0) { cur++; break; }
-          } else if (c === ";" && brace === 0 && angle <= 0) break;
-          cur++;
-        }
-        if (angle !== 0) return { cur: startCur, ok: false };
-        while (cur < srcStr.length && /\s/.test(srcStr[cur])) cur++;
-        return { cur, ok: true };
-      };
       const VW_WIDTH_KEYS = new Set([
         "width",
         "minwidth",
@@ -10936,6 +10984,74 @@ export function scanUiContent(raw, filePath, options = {}) {
       }
       return outRanges;
     };
+    const collectReflexCssInJsCallRanges = (baseSrc, surfCtx) => {
+      const outCallRanges = [];
+      const seenStarts = new Set();
+      const taggedTplRanges = findCssInJsTemplateRanges(baseSrc, surfCtx, markupOpts).map((tr) => [tr.contentStart, tr.contentEnd]);
+      const isInNonCode = (idx) =>
+        surfCtx.proseSpans.some(([a, b]) => idx >= a && idx < b) ||
+        surfCtx.jsStringSpans.some(([a, b]) => idx >= a && idx < b) ||
+        surfCtx.openTags.some((t) => idx > t.start && idx < t.end && t.attrValueSpans.some(([a, b]) => idx >= a && idx < b));
+      const callRe = /(?<![a-zA-Z0-9_$.])(?:styled\b|\bcss\b|\bcreateGlobalStyle\b|\bkeyframes\b)\s*/g;
+      for (const m of baseSrc.matchAll(callRe)) {
+        if (isInNonCode(m.index)) continue;
+        const isBareHelper = !/^styled(?:\s|$)/.test(m[0]);
+        if (isBareHelper && /\bfunction\s*\*?\s*$/.test(baseSrc.slice(Math.max(0, m.index - 24), m.index))) continue;
+        let cur = m.index + m[0].length;
+        if (!isBareHelper) {
+          const gPre = skipTsGen(baseSrc, cur);
+          if (!gPre.ok) continue;
+          cur = gPre.cur;
+          if (baseSrc[cur] === ".") {
+            const memM = /^\.\s*[a-zA-Z0-9_$]+\b\s*/.exec(baseSrc.slice(cur, cur + 128));
+            if (!memM) continue;
+            cur += memM[0].length;
+          } else if (baseSrc[cur] === "[") {
+            const brkM = /^\[\s*(?:"[^"\n]*"|'[^'\n]*')\s*\]\s*/.exec(baseSrc.slice(cur, cur + 128));
+            if (!brkM) continue;
+            cur += brkM[0].length;
+          } else if (baseSrc[cur] === "(") {
+            const endArg = findBal(baseSrc, cur, "(", ")");
+            if (endArg === -1) continue;
+            cur = endArg + 1;
+            while (cur < baseSrc.length && /\s/.test(baseSrc[cur])) cur++;
+          } else {
+            continue;
+          }
+        }
+        while (cur < baseSrc.length) {
+          const chainM = /^\s*\.(?:attrs|withConfig)\b\s*/.exec(baseSrc.slice(cur, cur + 64));
+          if (!chainM) break;
+          cur += chainM[0].length;
+          const gC = skipTsGen(baseSrc, cur);
+          if (!gC.ok) { cur = -1; break; }
+          cur = gC.cur;
+          if (baseSrc[cur] === "(") {
+            const endP = findBal(baseSrc, cur, "(", ")");
+            if (endP === -1) { cur = -1; break; }
+            cur = endP + 1;
+            while (cur < baseSrc.length && /\s/.test(baseSrc[cur])) cur++;
+          }
+        }
+        if (cur === -1) continue;
+        const gRes = skipTsGen(baseSrc, cur);
+        if (!gRes.ok) continue;
+        cur = gRes.cur;
+        if (baseSrc[cur] !== "(") continue;
+        const endCall = findBal(baseSrc, cur, "(", ")");
+        if (endCall === -1) continue;
+        if (isBareHelper && isNonCallHelperDecl(baseSrc, m.index, cur, endCall, findBal)) continue;
+        for (const sp of collectTopLevelAttrCssStringSpans(baseSrc, cur + 1, endCall)) {
+          if (sp.end <= sp.start || seenStarts.has(sp.start)) continue;
+          if (taggedTplRanges.some(([ts, te]) => sp.start >= ts && sp.end <= te)) continue;
+          const afterTok = baseSrc.slice(sp.fullEnd, Math.min(baseSrc.length, sp.fullEnd + 8));
+          if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(baseSrc, sp.fullStart)) continue;
+          seenStarts.add(sp.start);
+          outCallRanges.push({ start: sp.start, end: sp.end, isTemplate: Boolean(sp.isTemplate) });
+        }
+      }
+      return outCallRanges;
+    };
     const maskRawCssAttrCustomPropsAndTokens = (charsOut, srcStr, ar) => {
       const rawSlice = srcStr.slice(ar.start, ar.end);
       const normRaw = ar.isJsString ? normalizeJsCssQuoteEscapesPreservingOffsets(rawSlice) : rawSlice;
@@ -11076,13 +11192,16 @@ export function scanUiContent(raw, filePath, options = {}) {
     if (!isStyle) {
       const twSurfCtx = reflexSurfCtx || (surface === cleanComments ? fullMarkupCtx : scanMarkupContexts(surface, markupOpts));
       for (const blk of extractRealStyleBlocks(surface, twSurfCtx, markupOpts)) {
-        styleTagRanges.push([blk.bodyStart, blk.bodyEnd, Boolean(blk.isDangerousHtml)]);
+        styleTagRanges.push([blk.bodyStart, blk.bodyEnd, Boolean(blk.isJsxStyle)]);
       }
       for (const tr of findCssInJsTemplateRanges(surface, twSurfCtx, markupOpts)) {
         styleTagRanges.push([tr.contentStart, tr.contentEnd]);
       }
       for (const ar of collectReflexRawCssAttrRanges(surface, twSurfCtx)) {
         styleTagRanges.push([ar.start, ar.end]);
+      }
+      for (const cr of collectReflexCssInJsCallRanges(surface, twSurfCtx)) {
+        styleTagRanges.push([cr.start, cr.end, false, true, Boolean(cr.isTemplate)]);
       }
     }
     let twInput = isStyle ? nonVars : cleanComments;
@@ -16081,6 +16200,55 @@ function runSelfTest() {
         assert.equal(res.active.length, 1, `R77 #8 negative (${fn}): spoofed waiver must NOT waive #ff00aa`);
         assert.equal(res.counts.waived, 0);
       }
+
+      // Round 78 #3: Floor @apply checks with JS-escaped quotes inside <style jsx>, <style dangerouslySetInnerHTML>, and css(...)
+      const r78ApplyStyleJsx = 'export const A = () => <style jsx>{".btn { @apply data-[x=\\"a\\"]:transition-all data-[x=\\"a\\"]:w-[100vw] data-[x=\\"a\\"]:outline-none; }"}</style>;\n';
+      assert.equal(
+        scanUiContent(r78ApplyStyleJsx, "r78-apply-jsx.tsx", { tier: "floor" }).counts.floor,
+        3,
+        "R78 #3: <style jsx> @apply with escaped quotes must report 3 Floor issues"
+      );
+      const r78ApplyDanger = 'export const B = () => <style dangerouslySetInnerHTML={{ __html: ".btn { @apply data-[x=\\"a\\"]:transition-all; }" }} />;\n';
+      assert.equal(
+        scanUiContent(r78ApplyDanger, "r78-apply-danger.tsx", { tier: "floor" }).counts.floor,
+        1,
+        "R78 #3: <style dangerouslySetInnerHTML> @apply with escaped quotes must report 1 Floor issue"
+      );
+      const r78ApplyCssFn = 'const C = css(".a { @apply data-[x=\\"a\\"]:transition-all data-[x=\\"a\\"]:w-[100vw] data-[x=\\"a\\"]:outline-none; }");\n';
+      assert.equal(
+        scanUiContent(r78ApplyCssFn, "r78-apply-cssfn.tsx", { tier: "floor" }).counts.floor,
+        3,
+        "R78 #3: css(...) @apply with escaped quotes must report 3 Floor issues"
+      );
+
+      // Round 78 #4: @starting-style :focus-visible must NOT suppress dsaf/no-outline-none-naked for unconditional rule
+      assert.equal(
+        scanUiContent(".btn { outline: none; }\n@starting-style { .btn:focus-visible { outline: 2px solid blue; } }\n", "r78-ss-bad.css", { tier: "floor" }).active.filter(
+          (f) => f.ruleId === "dsaf/no-outline-none-naked"
+        ).length,
+        1,
+        "R78 #4: @starting-style :focus-visible must not waive unconditional .btn { outline: none; }"
+      );
+      assert.equal(
+        scanUiContent("@starting-style { .btn { outline: none; } .btn:focus-visible { outline: 2px solid blue; } }\n", "r78-ss-ok.css", { tier: "floor" }).active.length,
+        0,
+        "R78 #4 negative: @starting-style focus-visible paired inside same @starting-style block must pass"
+      );
+
+      // Round 78 #5: CSS-in-JS string-literal calls must participate in Reflex @apply tailwind-arbitrary checks without duplicating hardcoded-color
+      const r78CssCallRef = scanUiContent('const s = css(".a { @apply w-[123px] text-[#ff00aa]; }");\n', "r78-css-call-reflex.tsx", { tier: "reflex" });
+      assert.equal(
+        r78CssCallRef.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length,
+        2,
+        `R78 #5: expected 2 tailwind-arbitrary in css(...), got ${JSON.stringify(r78CssCallRef.active)}`
+      );
+      assert.equal(
+        r78CssCallRef.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length,
+        0,
+        "R78 #5: @apply text-[#ff00aa] in css(...) must not duplicate hardcoded-color"
+      );
+      const r78GlobalCallRef = scanUiContent('const G = createGlobalStyle(".a { @apply w-[123px]; }");\n', "r78-global-call-reflex.tsx", { tier: "reflex" });
+      assert.equal(r78GlobalCallRef.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 1);
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

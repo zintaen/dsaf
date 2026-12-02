@@ -1842,14 +1842,18 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
     if (!rawTree || typeof refStr !== "string") return null;
     const effReqMode = reqMode === "light" || reqMode === "dark" ? reqMode : null;
     const hintMode = findModeSeg(modeHintKey, true).toLowerCase();
+    const trimmedRef = refStr.trim();
+    const isHashPtr = trimmedRef.startsWith("#/");
+    const segs = isHashPtr ? trimmedRef.slice(2).split("/").filter(Boolean) : [];
+    const cutIdx = segs.findIndex(
+      (seg, idx) => idx > 0 && (seg === "$value" || seg === "value" || seg === "$extensions" || seg === "extensions")
+    );
+    const baseLen = cutIdx > 0 ? cutIdx : segs.length;
+    const baseSegs = segs.slice(0, baseLen);
+    const isRefModeExplicit = baseSegs.length > 0 && Boolean(findModeSeg(baseSegs.join("."), false));
     const tryPtrWithMode = (mk) => {
-      const segs = refStr.trim().slice(2).split("/").filter(Boolean);
       if (segs.length === 0) return undefined;
       const cands = [`#/${mk}/${segs.join("/")}`];
-      const cutIdx = segs.findIndex(
-        (seg, idx) => idx > 0 && (seg === "$value" || seg === "value" || seg === "$extensions" || seg === "extensions")
-      );
-      const baseLen = cutIdx > 0 ? cutIdx : segs.length;
       for (let d = 1; d < baseLen; d++) {
         cands.push(`#/${[...segs.slice(0, d), mk, ...segs.slice(d)].join("/")}`);
       }
@@ -1860,14 +1864,31 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
         const v = resolveJsonPointerInTree(cand, rawTree);
         if (v !== undefined) return v;
       }
+      if (cutIdx > 0 && (segs[cutIdx] === "$value" || segs[cutIdx] === "value")) {
+        const subTail = segs.slice(cutIdx + 1);
+        for (const extKey of ["$extensions", "extensions"]) {
+          for (const modeKey of ["mode", "modes"]) {
+            const v = resolveJsonPointerInTree(`#/${[...baseSegs, extKey, modeKey, mk, ...subTail].join("/")}`, rawTree);
+            if (v !== undefined) return v;
+          }
+        }
+      }
       return undefined;
     };
-    let ptrVal = resolveJsonPointerInTree(refStr, rawTree);
-    if (ptrVal === undefined && refStr.trim().startsWith("#/")) {
-      const modeFallback = hintMode || effReqMode;
-      if (modeFallback) {
-        ptrVal = tryPtrWithMode(modeFallback);
-      } else {
+    const modeFallback = hintMode || effReqMode;
+    const originFm = extModeOrigin ? extModeOrigin.get(canonKey(modeHintKey)) || null : null;
+    let ptrVal;
+    if (isHashPtr && !isRefModeExplicit && modeFallback) {
+      ptrVal = tryPtrWithMode(modeFallback);
+      if (ptrVal === undefined && originFm && originFm !== modeFallback) {
+        ptrVal = tryPtrWithMode(originFm);
+      }
+      if (ptrVal === undefined) {
+        ptrVal = resolveJsonPointerInTree(refStr, rawTree);
+      }
+    } else {
+      ptrVal = resolveJsonPointerInTree(refStr, rawTree);
+      if (ptrVal === undefined && isHashPtr && !isRefModeExplicit) {
         for (const mk of ["light", "dark"]) {
           ptrVal = tryPtrWithMode(mk);
           if (ptrVal !== undefined) break;
@@ -7577,6 +7598,48 @@ function runSelfTest() {
       const r76ExtCmp = compareVertices({ figmaPath: r76ExtFig, tokensArg: r76ExtTokDir });
       assert.equal(r76ExtCmp.summary.matchedCount, 1);
       assert.equal(r76ExtCmp.summary.codeOnlyCount, 0);
+
+      // Round 78 #7: resolvePointerDirectVal must prioritize mode-scoped targets and $extensions.mode before unscoped root
+      const r78Dir = join(r76Dir, "r78-ptr");
+      mkdirSync(r78Dir, { recursive: true });
+      const r78FigStruct = join(r78Dir, "fig-struct.json");
+      const r78TokStruct = join(r78Dir, "tok-struct.tokens.json");
+      writeFileSync(r78FigStruct, JSON.stringify({
+        light: { surface: { bg: "#ffffff" } },
+        dark: { surface: { bg: "#000000" } },
+      }));
+      writeFileSync(r78TokStruct, JSON.stringify({
+        palette: { bg: { $type: "color", $value: { colorSpace: "srgb", components: [1, 1, 1], hex: "#ffffff" } } },
+        light: { surface: { bg: { $type: "color", $ref: "#/palette/bg/$value/hex" } } },
+        dark: {
+          palette: { bg: { $type: "color", $value: { colorSpace: "srgb", components: [0, 0, 0], hex: "#000000" } } },
+          surface: { bg: { $type: "color", $ref: "#/palette/bg/$value/hex" } },
+        },
+      }));
+      const r78CmpStruct = compareVertices({ figmaPath: r78FigStruct, tokensArg: r78TokStruct });
+      assert.equal(r78CmpStruct.summary.valueDriftCount, 0, `R78 #7 struct mode pointer must resolve dark.palette.bg, got ${JSON.stringify(r78CmpStruct.valueDrift)}`);
+
+      const r78FigExt = join(r78Dir, "fig-ext.json");
+      const r78TokExt = join(r78Dir, "tok-ext.tokens.json");
+      writeFileSync(r78FigExt, JSON.stringify({
+        light: { surface: { bg: "#ffffff" } },
+        dark: { surface: { bg: "#111111" } },
+      }));
+      writeFileSync(r78TokExt, JSON.stringify({
+        palette: {
+          bg: {
+            $type: "color",
+            $value: { colorSpace: "srgb", components: [1, 1, 1], hex: "#ffffff" },
+            $extensions: {
+              mode: { dark: { colorSpace: "srgb", components: [0.0667, 0.0667, 0.0667], hex: "#111111" } },
+            },
+          },
+        },
+        light: { surface: { bg: { $type: "color", $ref: "#/palette/bg/$value/hex" } } },
+        dark: { surface: { bg: { $type: "color", $ref: "#/palette/bg/$value/hex" } } },
+      }));
+      const r78CmpExt = compareVertices({ figmaPath: r78FigExt, tokensArg: r78TokExt });
+      assert.equal(r78CmpExt.summary.valueDriftCount, 0, `R78 #7 $extensions.mode pointer must resolve dark.hex, got ${JSON.stringify(r78CmpExt.valueDrift)}`);
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

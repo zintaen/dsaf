@@ -14,7 +14,20 @@ import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, resolve, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { cleanStyleBlockTextPreservingLines, exitAfterStdoutFlush, extractRealStyleBlocks, findStyleJsxSingleLineStringSpans, isDirectCliEntry, maskCssUrlsPreservingLines, maskRangePreservingLines, offsetToLine, splitTopLevelCommas, stripCommentsPreservingLines } from "./ci-report.mjs";
+import {
+  cleanStyleBlockTextPreservingLines,
+  exitAfterStdoutFlush,
+  extractRealStyleBlocks,
+  findStyleJsxSingleLineStringSpans,
+  isDirectCliEntry,
+  maskCssUrlsPreservingLines,
+  maskRangePreservingLines,
+  normalizeJsCssQuoteEscapesPreservingOffsets,
+  offsetToLine,
+  splitTopLevelCommas,
+  stripCommentsPreservingLines,
+  stripCssCommentsInTemplatePreservingLines,
+} from "./ci-report.mjs";
 import {
   analyzeTailwindOutline,
   checkTarget,
@@ -35,6 +48,7 @@ import {
   isInvisibleTwFocusUtility,
   isUnmutedAutoplayVideo,
   maskAtApplyDeclsPreservingLines,
+  maskAtApplyQuotedStringsPreservingLines,
   maskCssQuotedStringsPreservingLines,
   maskTailwindQuotedContentPreservingLines,
   scanTwTokensWithOffsets,
@@ -245,6 +259,7 @@ function normFocusBaseKey(sel) {
 }
 
 function focusCondCovers(otherBlk, targetBlk) {
+  if (otherBlk?.inStartingStyle && !targetBlk?.inStartingStyle) return false;
   const reqConds = Array.isArray(otherBlk?.conditions) ? otherBlk.conditions : [];
   if (reqConds.length === 0) return true;
   const targetConds = new Set(Array.isArray(targetBlk?.conditions) ? targetBlk.conditions : []);
@@ -267,6 +282,25 @@ function createFocusReplacementState(sharedEdits = null, readOnlyParentState = n
   };
 }
 
+function hasJsxSelectorDynamicInterp(raw, baseOffset, blk, leadingWs = 0, jsStringSpans = []) {
+  const selLocalStart = blk.selectorStart + leadingWs;
+  if (Array.isArray(jsStringSpans) && jsStringSpans.some(([s0, e0]) => selLocalStart >= s0 && blk.bodyEnd <= e0)) {
+    return false;
+  }
+  const spanStart = blk.selectorStart;
+  const spanEnd = blk.bodyStart - 1;
+  if (spanEnd <= spanStart) return false;
+  const chars = raw.slice(baseOffset + spanStart, baseOffset + spanEnd).split("");
+  if (Array.isArray(jsStringSpans) && jsStringSpans.length > 0) {
+    for (const [s0, e0] of jsStringSpans) {
+      const qStart = Math.max(0, s0 - 1 - spanStart);
+      const qEnd = Math.min(chars.length, e0 + 1 - spanStart);
+      if (qEnd > qStart) maskRangePreservingLines(chars, qStart, qEnd);
+    }
+  }
+  return /\$\{/.test(stripCssCommentsInTemplatePreservingLines(chars.join("")));
+}
+
 function preScanDirectPatchedFvBlocks({
   sliceText,
   raw,
@@ -277,6 +311,7 @@ function preScanDirectPatchedFvBlocks({
   allCandidateBlocks,
   isSelectorSafeForOutlineNone,
   isJsxStyle = false,
+  jsStringSpans = [],
   directPatchedFvBody,
 }) {
   for (const preBlk of blocks) {
@@ -289,10 +324,12 @@ function preScanDirectPatchedFvBlocks({
     const preSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(preEffSel, preBlk) : {};
     if (hasVisibleFocusIndicator(preBlk.body, preEffSel, preSupp) || isSelectorSafeForOutlineNone(preEffSel, preBlk)) continue;
     const preSpan = sliceText.slice(preBlk.selectorStart, preBlk.bodyStart - 1);
-    const preSelStart = baseOffset + preBlk.selectorStart + (preSpan.length - preSpan.trimStart().length);
+    const preLeadingWs = preSpan.length - preSpan.trimStart().length;
+    const preSelStart = baseOffset + preBlk.selectorStart + preLeadingWs;
     const preSelEnd = baseOffset + preBlk.bodyStart - 1 - (preSpan.length - preSpan.trimEnd().length);
-    if (/\/\*|\/\//.test(raw.slice(preSelStart, preSelEnd))) continue;
-    if (isJsxStyle && /\\["']/.test(raw.slice(preSelStart, preSelEnd))) continue;
+    const preRawSel = raw.slice(preSelStart, preSelEnd);
+    if (/\/\*|\/\//.test(preRawSel)) continue;
+    if (isJsxStyle && (/\\["']/.test(preRawSel) || hasJsxSelectorDynamicInterp(raw, baseOffset, preBlk, preLeadingWs, jsStringSpans))) continue;
     const preRawBrs = splitTopLevelCommas(preSpan.trim()).map((rb) => rb.trim()).filter(Boolean);
     if (preRawBrs.length === 0 || preRawBrs.some((b) => !isSimpleFocusSelector(b))) continue;
     const preResBrs = splitTopLevelCommas(preBlk.resolvedSelector || preBlk.selector || "").map((rb) => rb.trim()).filter(Boolean);
@@ -362,6 +399,7 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       allCandidateBlocks,
       isSelectorSafeForOutlineNone,
       isJsxStyle: Boolean(opts.isJsxStyle),
+      jsStringSpans: opts.jsStringSpans || [],
       directPatchedFvBody,
     });
   }
@@ -384,11 +422,16 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
     const trailingWs = cleanSpan.length - cleanSpan.trimEnd().length;
     const selStartAbs = baseOffset + blk.selectorStart + leadingWs;
     const selEndAbs = bodyStartAbs - 1 - trailingWs;
-    if (/\/\*|\/\//.test(raw.slice(selStartAbs, selEndAbs))) {
+    const rawSelSlice = raw.slice(selStartAbs, selEndAbs);
+    if (/\/\*|\/\//.test(rawSelSlice)) {
       skipped.push({ line: ruleLine, ruleId: "dsaf/no-outline-none-naked", reason: "selector contains inline comment — review manually" });
       continue;
     }
-    if (opts.isJsxStyle && /\\["']/.test(raw.slice(selStartAbs, selEndAbs))) {
+    if (opts.isJsxStyle && hasJsxSelectorDynamicInterp(raw, baseOffset, blk, leadingWs, opts.jsStringSpans)) {
+      skipped.push({ line: ruleLine, ruleId: "dsaf/no-outline-none-naked", reason: "dynamic template interpolation in selector — review manually" });
+      continue;
+    }
+    if (opts.isJsxStyle && /\\["']/.test(rawSelSlice)) {
       skipped.push({ line: ruleLine, ruleId: "dsaf/no-outline-none-naked", reason: "JS-escaped quote in selector — review manually" });
       continue;
     }
@@ -623,6 +666,7 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       return tailMatches.length > 0 ? tailMatches : [fvSel];
     };
     const conditionsCover = (otherBlk, targetBlk) => {
+      if (otherBlk?.inStartingStyle && !targetBlk?.inStartingStyle) return false;
       const reqConds = Array.isArray(otherBlk?.conditions) ? otherBlk.conditions : [];
       if (reqConds.length === 0) return true;
       const targetConds = new Set(Array.isArray(targetBlk?.conditions) ? targetBlk.conditions : []);
@@ -1023,6 +1067,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         allCandidateBlocks,
         isSelectorSafeForOutlineNone: targetChecker,
         isJsxStyle: Boolean(slice.isJsxStyle),
+        jsStringSpans: slice.jsStringSpans || [],
         directPatchedFvBody: targetState.directPatchedFvBody,
       });
     }
@@ -1124,13 +1169,16 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
 
       if (transLines.size > 0 || vwLines.size > 0 || outLines.size > 0) {
         const applyMatches = extractAtApplyStatements(String(blk.body || "")).map((st) => {
-          const rawAppText = st.body;
-          const appText = maskCssQuotedStringsPreservingLines(rawAppText, "_");
+          const sanAppText = st.body;
+          const appBase = bodyOffset + st.bodyStart;
+          const rawAppText = raw.slice(appBase, appBase + sanAppText.length);
+          const appText = maskAtApplyQuotedStringsPreservingLines(sanAppText, "_");
           const stmtImp = /\s*!\s*important\s*$/i.test(appText);
           const cleanAppText = stmtImp ? appText.replace(/\s*!\s*important\s*$/i, "") : appText;
           return {
-            appBase: bodyOffset + st.bodyStart,
+            appBase,
             rawAppText,
+            sanAppText,
             appText,
             cleanAppText,
             stmtImp,
@@ -1145,7 +1193,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         const applyTransCoreRe = new RegExp(`^${TW_TRANS_ALL_CORE}$`, "i");
         const applyVwCoreRe = new RegExp(`^${TW_VW_CORE}$`, "i");
         for (let amIdx = 0; amIdx < applyMatches.length; amIdx++) {
-          const { appBase, rawAppText, appText, cleanAppText, stmtImp } = applyMatches[amIdx];
+          const { appBase, rawAppText, sanAppText, appText, cleanAppText, stmtImp } = applyMatches[amIdx];
           const prevApplyText = applyMatches
             .slice(0, amIdx)
             .map(formatSiblingApply)
@@ -1226,15 +1274,23 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             const appOut = analyzeTailwindOutline(cleanAppText, afterApplyText, prevApplyText, { forceMainImportant: stmtImp });
             const appUncovered = appOut.uncovered || (appOut.firstRemoval ? [appOut.firstRemoval] : []);
             const appRelStart = appBase - bodyOffset;
-            const appRelEnd = appRelStart + rawAppText.length;
+            const appRelEnd = appRelStart + sanAppText.length;
             const testCandidateRepl = (remItem, replStr) => {
               const insOff = remItem.tokIdx + remItem.tokStr.length;
-              const maskedReplStr = maskCssQuotedStringsPreservingLines(replStr, "_");
+              const maskedReplStr = slice.isJsxStyle
+                ? maskTailwindQuotedContentPreservingLines(replStr, "_", true)
+                : maskAtApplyQuotedStringsPreservingLines(replStr, "_");
               const candAppText = cleanAppText.slice(0, insOff) + maskedReplStr + cleanAppText.slice(insOff);
-              const candRawApp = rawAppText.slice(0, insOff) + replStr + rawAppText.slice(insOff);
+              const candStmt =
+                sanAppText.slice(0, insOff) +
+                maskAtApplyQuotedStringsPreservingLines(
+                  slice.isJsxStyle ? normalizeJsCssQuoteEscapesPreservingOffsets(replStr) : replStr,
+                  "_"
+                ) +
+                sanAppText.slice(insOff);
               const candOut = analyzeTailwindOutline(candAppText, afterApplyText, prevApplyText, { forceMainImportant: stmtImp });
               if (candOut.uncovered.some((u) => u.tokIdx === remItem.tokIdx)) return false;
-              const candBody = String(blk.body || "").slice(0, appRelStart) + candRawApp + String(blk.body || "").slice(appRelEnd);
+              const candBody = String(blk.body || "").slice(0, appRelStart) + candStmt + String(blk.body || "").slice(appRelEnd);
               const candBlk = { ...blk, body: candBody, _origBlk: blk };
               const candBorderSupp = isSelectorSafeForOutlineNone.getBorderSuppression
                 ? isSelectorSafeForOutlineNone.getBorderSuppression(effSel, candBlk)
@@ -3864,6 +3920,82 @@ function runSelfTest() {
         'export const E = () => <div className={"[&[data-x=\'a\\\\tb\']]:transition-colors"} />;\n',
         "R76 #1: transition-all fix must preserve JS \\t escape inside string literal"
       );
+
+      // Round 78 #1: @apply autofixes in <style jsx> / <style dangerouslySetInnerHTML> must preserve JS quote escapes and ${...} interpolations
+      const r78QuoteEscape = join(r72Dir, "r78-quote-escape.tsx");
+      writeFileSync(r78QuoteEscape, 'export const X = () => <style jsx>{\'.btn { @apply data-[x="a\\\'b"]:transition-all; }\'}</style>;\n');
+      const r78QeRes = applyFloorFixes(r78QuoteEscape, { dryRun: false });
+      assert.equal(r78QeRes.beforeFloor, 1);
+      assert.equal(r78QeRes.afterFloor, 0);
+      assert.equal(
+        readFileSync(r78QuoteEscape, "utf8"),
+        'export const X = () => <style jsx>{\'.btn { @apply data-[x="a\\\'b"]:transition-colors; }\'}</style>;\n',
+        "R78 #1: @apply fix in single-quoted <style jsx> must preserve \\' escape"
+      );
+
+      const r78Interp = join(r72Dir, "r78-interp.tsx");
+      writeFileSync(
+        r78Interp,
+        "export const X = ({id}: any) => <style jsx>{`.btn { @apply [data-x='${id}']:transition-all data-[y='${id}']:w-[100vw] data-[z='${id}']:outline-none; }`}</style>;\n"
+      );
+      const r78InterpRes = applyFloorFixes(r78Interp, { dryRun: false });
+      assert.equal(r78InterpRes.beforeFloor, 3);
+      assert.equal(r78InterpRes.afterFloor, 0);
+      assert.equal(
+        readFileSync(r78Interp, "utf8"),
+        "export const X = ({id}: any) => <style jsx>{`.btn { @apply [data-x='${id}']:transition-colors data-[y='${id}']:w-full data-[z='${id}']:outline-none data-[z='${id}']:focus-visible:ring-2 data-[z='${id}']:focus-visible:ring-offset-2; }`}</style>;\n",
+        "R78 #1: @apply fix in <style jsx> template must preserve ${id} interpolations"
+      );
+
+      const r78Danger = join(r72Dir, "r78-danger.tsx");
+      writeFileSync(
+        r78Danger,
+        "export const D = ({id}: any) => <style dangerouslySetInnerHTML={{ __html: `.btn { @apply [data-x='${id}']:transition-all data-[z='${id}']:outline-none; }` }} />;\n"
+      );
+      const r78DangerRes = applyFloorFixes(r78Danger, { dryRun: false });
+      assert.equal(r78DangerRes.beforeFloor, 2);
+      assert.equal(r78DangerRes.afterFloor, 0);
+      assert.equal(
+        readFileSync(r78Danger, "utf8"),
+        "export const D = ({id}: any) => <style dangerouslySetInnerHTML={{ __html: `.btn { @apply [data-x='${id}']:transition-colors data-[z='${id}']:outline-none data-[z='${id}']:focus-visible:ring-2 data-[z='${id}']:focus-visible:ring-offset-2; }` }} />;\n",
+        "R78 #1: @apply fix in <style dangerouslySetInnerHTML> must preserve ${id}"
+      );
+
+      // Round 78 #2: CSS selector with ${...} template interpolation must be skipped cleanly rather than stripped
+      for (const [fn, selCode] of [
+        ["r78-sel-focus.tsx", "export const X = ({id}: any) => <style jsx>{`.btn-${id}:focus { outline: none; }`}</style>;\n"],
+        ["r78-sel-base.tsx", "export const Y = ({id}: any) => <style jsx>{`.btn-${id} { outline: none; }`}</style>;\n"],
+        ["r78-sel-lead.tsx", "export const Z = ({p}: any) => <style jsx>{`${p}.btn { outline: none; }`}</style>;\n"],
+        ["r78-sel-danger.tsx", "export const W = ({id}: any) => <style dangerouslySetInnerHTML={{ __html: `.btn-${id} { outline: none; }` }} />;\n"],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, selCode);
+        const plan = planFloorFixes(fp);
+        assert.equal(plan.filesPlanned, 0, `R78 #2 (${fn}): ${selCode.trim()} must not auto-patch dynamic selector`);
+        assert.ok(plan.manualSkipped.some((s) => /dynamic template interpolation in selector/.test(s.reason)));
+        applyFloorFixes(fp, { dryRun: false });
+        assert.equal(readFileSync(fp, "utf8"), selCode);
+      }
+      const r78SelCmt = join(r72Dir, "r78-sel-cmt.tsx");
+      writeFileSync(r78SelCmt, "export const C = () => <style jsx>{`.a { color: red; }\n/* ${x} */\n.btn { outline: none; }`}</style>;\n");
+      const r78SelCmtRes = applyFloorFixes(r78SelCmt, { dryRun: false });
+      assert.equal(r78SelCmtRes.beforeFloor, 1, "R78 #2: ${x} inside leading CSS comment must not suppress floor detection");
+      assert.equal(r78SelCmtRes.afterFloor, 0, "R78 #2: ${x} inside leading CSS comment must still allow auto-fix");
+      assert.match(readFileSync(r78SelCmt, "utf8"), /\.btn:focus-visible/);
+      const r78SelStrCmt = join(r72Dir, "r78-sel-str-cmt.tsx");
+      writeFileSync(r78SelStrCmt, 'export const S = () => <style jsx>{"/* ${x} */ .btn { outline: none; }"}</style>;\n');
+      const r78SelStrCmtRes = applyFloorFixes(r78SelStrCmt, { dryRun: false });
+      assert.equal(r78SelStrCmtRes.beforeFloor, 1, "R78 #2: literal ${x} inside JS string CSS comment must not suppress detection");
+      assert.equal(r78SelStrCmtRes.afterFloor, 0, "R78 #2: literal ${x} inside JS string CSS comment must still allow auto-fix");
+      assert.match(readFileSync(r78SelStrCmt, "utf8"), /\.btn:focus-visible/);
+
+      // Round 78 #4: @starting-style :focus-visible must NOT suppress fixing unconditional .btn { outline: none; }
+      const r78StartStyle = join(r72Dir, "r78-starting-style.css");
+      writeFileSync(r78StartStyle, ".btn { outline: none; }\n@starting-style {\n  .btn:focus-visible { outline: 2px solid blue; }\n}\n");
+      const r78SsRes = applyFloorFixes(r78StartStyle, { dryRun: false });
+      assert.equal(r78SsRes.beforeFloor, 1, "R78 #4: unconditional .btn outline:none with @starting-style must report 1 floor error");
+      assert.equal(r78SsRes.afterFloor, 0, "R78 #4: steady-state :focus-visible fix must resolve floor error");
+      assert.match(readFileSync(r78StartStyle, "utf8"), /^\.btn:focus-visible \{ outline: 2px solid/m);
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

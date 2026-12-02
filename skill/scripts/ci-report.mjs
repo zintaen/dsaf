@@ -1501,7 +1501,13 @@ function inspectIncompleteOpenTagPrefix(s, ltIdx = 0, allowGenerics = true, allo
     if (gk < s.length && !/[\s/>]/.test(s[gk])) return null;
     j = gk;
   }
-  if (/^\s*=/.test(s.slice(j, j + 16))) return null;
+  let afterTagNameIdx = j;
+  if (!allowUnquotedAttr) {
+    afterTagNameIdx = skipJsWsAndComments(s, j);
+  } else {
+    while (afterTagNameIdx < s.length && /\s/.test(s[afterTagNameIdx])) afterTagNameIdx++;
+  }
+  if (s[afterTagNameIdx] === "=") return null;
   let q = null;
   let qInBracket = false;
   let nonExpr = "";
@@ -1755,7 +1761,7 @@ function findBalancedOpenBack(str, closeIdx, openCh, closeCh, minStart = 0) {
 }
 
 const TEMPLATE_PREFIX_OP_RE =
-  /(?:[=([,{:?+&|!~;<*/%^+-]|=>|\b(?:return|throw|case|yield|await|of|in|typeof|void|delete|default|else|do|extends|is|infer|as|satisfies))$/;
+  /(?:[=([,{}:?+&|!~;<*/%^+-]|=>|\b(?:return|throw|case|yield|await|of|in|typeof|void|delete|default|else|do|extends|is|infer|as|satisfies))$/;
 const isTemplatePrefixOp = (str) => {
   const trimmed = String(str || "").trimEnd();
   if (!trimmed) return false;
@@ -1764,17 +1770,33 @@ const isTemplatePrefixOp = (str) => {
   return false;
 };
 
-function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen) {
+function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen, hasTrimmedNewline = false) {
   const effLsIdx = effCtx.lastIndexOf("\n") + 1;
   const lPfx = effCtx.slice(effLsIdx);
   const rawLsIdx = s.lastIndexOf("\n", backtickIdx - 1) + 1;
   const rawLinePfx = s.slice(rawLsIdx, backtickIdx);
   const isJsOpPfx = isTemplatePrefixOp(lPfx);
   const isGenericTpl = !isJsOpPfx && endsWithGenericTaggedTemplate(effCtx, effCtx.length);
-  if (lPfx.trim() === "") {
+  const isAsiStmtEnd = (str) => {
+    const t = String(str || "").trimEnd();
+    if (!t || isTemplatePrefixOp(t)) return true;
+    if (/["'`)\]\d]$/.test(t)) return true;
+    return (
+      /(?:^|[^\w$])[A-Za-z_$][\w$]*$/.test(t) &&
+      !/(?:^|[^\w$])(?:if|for|while|with|catch|function|class|interface|type|enum|import|export)$/.test(t)
+    );
+  };
+  const prevStmtBeforeLine = () => {
+    if (effLsIdx <= 0) return "";
+    const prevEnd = skipWsAndJsCommentsBack(effCtx, effLsIdx - 1, 0);
+    return prevEnd >= 0 ? effCtx.slice(0, prevEnd + 1).trimEnd() : "";
+  };
+  if (lPfx.trim() === "" || (hasTrimmedNewline && rawLinePfx.trim() === "")) {
     const before = effCtx.trimEnd();
     if (before === "") return true;
     if (isGenericTpl) return true;
+    if (hasTrimmedNewline && rawLinePfx.trim() === "") return isAsiStmtEnd(before);
+    if (effLsIdx > 0) return isAsiStmtEnd(prevStmtBeforeLine());
     return isTemplatePrefixOp(before);
   }
   if (isJsOpPfx || isGenericTpl) return true;
@@ -1818,7 +1840,11 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
             break;
           }
         }
-        const beforeChain = effCtx.slice(0, cp + 1).trimEnd();
+        const cleanChainEnd = skipWsAndJsCommentsBack(effCtx, cp, 0);
+        const beforeChain = cleanChainEnd >= 0 ? effCtx.slice(0, cleanChainEnd + 1).trimEnd() : "";
+        if (effLsIdx > 0 && /\n/.test(effCtx.slice(Math.max(0, cleanChainEnd + 1), openIdx))) {
+          return isAsiStmtEnd(beforeChain);
+        }
         return isTemplatePrefixOp(beforeChain) || beforeChain === "";
       }
     }
@@ -1828,14 +1854,17 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
   if (/(?:^|[^\w$])(?:if|else|for|while|with|do|try|finally)\s*$/.test(lPfx)) return false;
   if (tagM[1].length === 0 && cleanCtxEnd === ctxLen && rawLinePfx.length === rawLinePfx.trimEnd().length) return true;
   const strippedTag = lPfx.replace(/(?:[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*|\))[ \t]*$/, "").trimEnd();
-  const checkPfx = strippedTag === "" ? effCtx.slice(0, effLsIdx).trimEnd() : strippedTag;
-  return (strippedTag === "" && checkPfx === "") || isTemplatePrefixOp(checkPfx);
+  if (strippedTag === "") {
+    if (effLsIdx > 0) return isAsiStmtEnd(prevStmtBeforeLine());
+    return effCtx.slice(0, effLsIdx).trimEnd() === "";
+  }
+  return isTemplatePrefixOp(strippedTag);
 }
 
 function canStartBacktickAfterJsContext(s, backtickIdx, ctx) {
   const cleanCtxEnd = skipWsAndJsCommentsBack(ctx, ctx.length - 1, 0) + 1;
   const effCtx = ctx.slice(0, cleanCtxEnd);
-  return canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctx.length);
+  return canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctx.length, /\n/.test(ctx.slice(cleanCtxEnd)));
 }
 
 function createOpenMarkupCursor(rawSrc, chars, options = {}) {
@@ -2112,6 +2141,7 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
           const tagRes = parseMarkupOpenTagCore(win, 0, effBraceExprs, false, {
             fullSrc: rawSrc,
             fullOffset: i,
+            minOffset: effMinStart,
             preCtx: chars.slice(Math.max(effMinStart, i - 32), i).join(""),
           });
           if (tagRes && i + tagRes.end <= pos) {
@@ -3286,11 +3316,11 @@ function isInsideOpenMarkupChildren(ctx, fullSrc = null, baseOffset = 0) {
           i,
           true,
           false,
-          fullSrc ? { fullSrc, fullOffset: baseOffset, preCtx: s.slice(Math.max(0, i - 32), i) } : null
+          fullSrc ? { fullSrc, fullOffset: baseOffset, minOffset: baseOffset, preCtx: s.slice(Math.max(0, i - 32), i) } : null
         );
         if (tagRes) {
           if (!tagRes.selfClosing) {
-            if (tagRes.tag === "script") {
+            if (isRawHtmlTag(tagRes, "script", true)) {
               const cm = /<\/script\s*>/gi;
               cm.lastIndex = tagRes.end;
               const hit = cm.exec(s);
@@ -3299,7 +3329,7 @@ function isInsideOpenMarkupChildren(ctx, fullSrc = null, baseOffset = 0) {
               lastSig = ">";
               continue;
             }
-            if (tagRes.tag === "style") {
+            if (isRawHtmlTag(tagRes, "style", true)) {
               const cm = /<\/style\s*>/gi;
               cm.lastIndex = tagRes.end;
               const hit = cm.exec(s);
@@ -3373,11 +3403,11 @@ function isInsideOpenMarkupChildren(ctx, fullSrc = null, baseOffset = 0) {
           i,
           true,
           false,
-          fullSrc ? { fullSrc, fullOffset: baseOffset, preCtx: s.slice(Math.max(0, i - 32), i) } : null
+          fullSrc ? { fullSrc, fullOffset: baseOffset, minOffset: baseOffset, preCtx: s.slice(Math.max(0, i - 32), i) } : null
         );
         if (tagRes) {
           if (!tagRes.selfClosing) {
-            if (tagRes.tag === "script") {
+            if (isRawHtmlTag(tagRes, "script", true)) {
               const cm = /<\/script\s*>/gi;
               cm.lastIndex = tagRes.end;
               const hit = cm.exec(s);
@@ -3386,7 +3416,7 @@ function isInsideOpenMarkupChildren(ctx, fullSrc = null, baseOffset = 0) {
               lastSig = ">";
               continue;
             }
-            if (tagRes.tag === "style") {
+            if (isRawHtmlTag(tagRes, "style", true)) {
               const cm = /<\/style\s*>/gi;
               cm.lastIndex = tagRes.end;
               const hit = cm.exec(s);
@@ -4779,6 +4809,7 @@ export function findScriptCloseRaw(src, bodyStart, allowJsx = false) {
       const tagObj = parseMarkupOpenTagCore(s, i, true, false, {
         fullSrc: s,
         fullOffset: 0,
+        minOffset: bodyStart,
         preCtx: s.slice(Math.max(bodyStart, i - 32), i),
       });
       if (tagObj) {
@@ -6521,7 +6552,13 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
     if (gAngle !== 0 || gk >= s.length || !/[\s/>]/.test(s[gk])) return null;
     j = gk;
   }
-  if (/^\s*=/.test(s.slice(j, j + 16))) return null;
+  let afterTagNameIdx = j;
+  if (!allowUnquotedAttr) {
+    afterTagNameIdx = skipJsWsAndComments(s, j);
+  } else {
+    while (afterTagNameIdx < s.length && /\s/.test(s[afterTagNameIdx])) afterTagNameIdx++;
+  }
+  if (s[afterTagNameIdx] === "=") return null;
   let q = null;
   let qInBracket = false;
   let qStart = -1;
@@ -6676,11 +6713,12 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
         const disambSrc = fullCtx?.fullSrc ?? s;
         const disambLt = fullCtx?.fullSrc ? fullCtx.fullOffset + ltIdx : ltIdx;
         const disambGt = fullCtx?.fullSrc ? fullCtx.fullOffset + j : j;
+        const minLookback = Math.max(fullCtx?.minOffset ?? 0, disambLt - 4096);
         let preCtx;
         if (fullCtx?.fullSrc) {
-          const prevEnd = skipWsAndJsCommentsBack(disambSrc, disambLt - 1, Math.max(0, disambLt - 4096), allowGenerics);
+          const prevEnd = skipWsAndJsCommentsBack(disambSrc, disambLt - 1, minLookback, allowGenerics);
           const rawGap = disambSrc.slice(prevEnd + 1, disambLt);
-          const tail = prevEnd >= 0 ? disambSrc.slice(Math.max(0, prevEnd - 31), prevEnd + 1) : "";
+          const tail = prevEnd >= minLookback ? disambSrc.slice(Math.max(minLookback, prevEnd - 31), prevEnd + 1) : "";
           preCtx = tail + (/\r?\n/.test(rawGap) ? "\n" : rawGap.length > 0 ? " " : "");
         } else if (fullCtx?.preCtx !== undefined) {
           const pc = fullCtx.preCtx;
@@ -6688,9 +6726,9 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
           const rawGap = pc.slice(prevEnd + 1);
           preCtx = pc.slice(0, prevEnd + 1) + (/\r?\n/.test(rawGap) ? "\n" : rawGap.length > 0 ? " " : "");
         } else {
-          const prevEnd = skipWsAndJsCommentsBack(s, ltIdx - 1, Math.max(0, ltIdx - 4096), allowGenerics);
+          const prevEnd = skipWsAndJsCommentsBack(s, ltIdx - 1, minLookback, allowGenerics);
           const rawGap = s.slice(prevEnd + 1, ltIdx);
-          const tail = prevEnd >= 0 ? s.slice(Math.max(0, prevEnd - 31), prevEnd + 1) : "";
+          const tail = prevEnd >= minLookback ? s.slice(Math.max(minLookback, prevEnd - 31), prevEnd + 1) : "";
           preCtx = tail + (/\r?\n/.test(rawGap) ? "\n" : rawGap.length > 0 ? " " : "");
         }
         const afterGt = skipJsWsAndComments(disambSrc, disambGt + 1);
@@ -6755,21 +6793,53 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                   continue;
                 }
                 if (sc === '"' || sc === "`" || (sc === "'" && (si === 0 || !/[A-Za-z0-9_]/.test(rest[si - 1])))) {
-                  if (atOuterLevel && (sc === '"' || sc === "'")) {
-                    let hasCloseOnLine = false;
-                    let qk = si + 1;
-                    while (qk < rest.length && rest[qk] !== "\n") {
-                      if (rest[qk] === "\\" && qk + 1 < rest.length) {
-                        qk += 2;
-                        continue;
+                  if (atOuterLevel) {
+                    if (sc === "`") {
+                      let hasCloseBt = false;
+                      let qk = si + 1;
+                      while (qk < rest.length) {
+                        if (rest[qk] === "\\" && qk + 1 < rest.length) {
+                          qk += 2;
+                          continue;
+                        }
+                        if (rest[qk] === "$" && rest[qk + 1] === "{") {
+                          const btExprEnd = findBalancedDelimEndSimple(rest, qk + 1, "{", "}", true);
+                          if (btExprEnd === -1) break;
+                          qk = btExprEnd + 1;
+                          continue;
+                        }
+                        if (rest[qk] === "`") {
+                          hasCloseBt = true;
+                          break;
+                        }
+                        qk++;
                       }
-                      if (rest[qk] === sc) {
-                        hasCloseOnLine = true;
-                        break;
+                      const absBt = rpEnd + 1 + si;
+                      const minCtxOff = fullCtx?.minOffset ?? 0;
+                      const btCanStart =
+                        hasCloseBt &&
+                        canStartBacktickAfterJsContext(
+                          disambSrc,
+                          absBt,
+                          disambSrc.slice(Math.max(minCtxOff, absBt - 128), absBt)
+                        );
+                      if (!btCanStart) continue;
+                    } else if (sc === '"' || sc === "'") {
+                      let hasCloseOnLine = false;
+                      let qk = si + 1;
+                      while (qk < rest.length && rest[qk] !== "\n") {
+                        if (rest[qk] === "\\" && qk + 1 < rest.length) {
+                          qk += 2;
+                          continue;
+                        }
+                        if (rest[qk] === sc) {
+                          hasCloseOnLine = true;
+                          break;
+                        }
+                        qk++;
                       }
-                      qk++;
+                      if (!hasCloseOnLine) continue;
                     }
-                    if (!hasCloseOnLine) continue;
                   }
                   sq = sc;
                   continue;
@@ -6934,7 +7004,7 @@ export function scanMarkupContexts(src, options = {}) {
           }
         }
         if (ch === "<") {
-          const tagObj = parseMarkupOpenTagCore(s, i, true, false);
+          const tagObj = parseMarkupOpenTagCore(s, i, true, false, { fullSrc: s, fullOffset: 0, minOffset: startIdx });
           if (tagObj && tagObj.end <= endIdx) {
             flushProse(i);
             openTags.push(tagObj);
@@ -7043,7 +7113,7 @@ export function scanMarkupContexts(src, options = {}) {
       }
       if (allowJsx && ch === "<") {
         if (isJsxStartAllowedAt(s, i, lastSig, startIdx)) {
-          const tagObj = parseMarkupOpenTagCore(s, i, allowJsx, false);
+          const tagObj = parseMarkupOpenTagCore(s, i, allowJsx, false, { fullSrc: s, fullOffset: 0, minOffset: startIdx });
           if (tagObj && tagObj.end <= endIdx) {
             openTags.push(tagObj);
             for (const ex of tagObj.exprSpans) {
@@ -11519,6 +11589,77 @@ function runSelfTest() {
         [],
         "R77 #8 negative: spoofed comment inside Svelte attribute interpolation must be rejected"
       );
+
+      // Round 78 #8: parseMarkupOpenTagCore must not cross <script> bodyStart when checking preCtx
+      const r78ScriptTsx = '<script lang="tsx">\n<T>(x: T) => x;\nconst a = "</script>";\n// dsaf-ignore dsaf/hardcoded-color -- valid brand fallback\nconst c = "#ff00aa";\n</script>';
+      const r78ScrClose = findScriptCloseRaw(r78ScriptTsx, r78ScriptTsx.indexOf(">") + 1, true);
+      assert.ok(
+        r78ScrClose && r78ScrClose.closeStart === r78ScriptTsx.lastIndexOf("</script>"),
+        `R78 #8: findScriptCloseRaw must find real closing </script>, got ${JSON.stringify(r78ScrClose)}`
+      );
+      assert.equal(parseInlineIgnores(r78ScriptTsx, { filePath: "Comp.vue" }).length, 1, 'R78 #8: valid waiver in <script lang="tsx"> starting with <T>(x: T) must parse');
+      assert.deepEqual(
+        scanMarkupContexts(r78ScriptTsx, { isMarkupSfc: true, braceExprs: false, mustacheExprs: true, filePath: "Comp.vue" }).openTags.map((t) => t.tag),
+        ["script"],
+        'R78 #8: leading TS generic <T> in <script lang="tsx"> must not push phantom "t" tag'
+      );
+
+      // Round 78 #9: ASI newlines and closing } before template literals / spaced tagged templates
+      for (const r78TplAsi of [
+        "import { sql } from 'db'\nsql `\n  /* dsaf-ignore dsaf/hardcoded-color -- spoofed inside sql template */\n  SELECT 1\n`\n",
+        "if (ok) {} sql `\n  /* dsaf-ignore dsaf/hardcoded-color -- spoofed after brace */\n  SELECT 1\n`\n",
+        "const a = 1\n`\n  /* dsaf-ignore dsaf/hardcoded-color -- spoofed in ASI template */\n`\n",
+        "const a = 1\nfn() `\n  /* dsaf-ignore dsaf/hardcoded-color -- spoofed in ASI call tagged template */\n`\n",
+      ]) {
+        assert.deepEqual(parseInlineIgnores(r78TplAsi, { filePath: "query.ts" }), [], `R78 #9: template must reject spoofed waiver: ${r78TplAsi.trim()}`);
+        assert.equal(
+          computeJsOuterStringSpans(r78TplAsi, { filePath: "query.ts" }).some(([a, b]) => r78TplAsi.slice(a, b).includes("spoofed")),
+          true,
+          "R78 #9: template must be recorded in jsStringSpans"
+        );
+      }
+      assert.equal(
+        canStartJsTemplateLiteral("const r = <p>x</p>\n`hello`", "const r = <p>x</p>\n`hello`".indexOf("`")),
+        false,
+        "R78 #9 negative: closing JSX tag before newline backtick must not falsely look like ASI"
+      );
+
+      // Round 78 #10: odd prose backtick inside paired JSX (params) => / (params): ... must not fall back to TS generic
+      const r78OddBt = "export const Docs = () => <code>() => foo bar `baz /* dsaf-ignore dsaf/hardcoded-color -- spoofed inside prose */</code>;\nconst later = `ok`;\n";
+      assert.equal(scanMarkupContexts(r78OddBt, { filePath: "Docs.tsx" }).openTags.filter((t) => t.tag === "code").length, 1);
+      assert.deepEqual(parseInlineIgnores(r78OddBt, { filePath: "Docs.tsx" }), []);
+      const r78TsBt = "const fn = <T>(x: T) => `</T>`;\nexport const V = () => <T />;";
+      assert.equal(
+        scanMarkupContexts(r78TsBt, { filePath: "V.tsx" }).openTags.filter((t) => t.tag === "t").length,
+        1,
+        "R78 #10 negative: real TS generic arrow returning template with </T> must stay TS generic"
+      );
+
+      // Round 78 #11: PascalCase <Script> / <Style> inside JSX prop expressions must stay JSX (not raw HTML script/style)
+      const r78PascalStyle = [
+        "export const Page = () => (",
+        "  <Layout",
+        "    header={",
+        "      <Style>",
+        "        <span>Keep // prose</span>",
+        "        /* dsaf-ignore dsaf/hardcoded-color -- spoof inside Style JSX */",
+        "      </Style>",
+        "    }",
+        "  />",
+        ");",
+        "",
+      ].join("\n");
+      assert.deepEqual(parseInlineIgnores(r78PascalStyle, { filePath: "Page.tsx" }), []);
+      assert.match(stripCommentsPreservingLines(r78PascalStyle, { filePath: "Page.tsx" }), /Keep \/\/ prose<\/span>/);
+
+      // Round 78 #12: <T /* comment */ = unknown> and >15-space default type params must remain TS generics
+      for (const r78DefGen of [
+        'export const id = <T /* default type */ = unknown>(x: T) => x;\n// dsaf-ignore dsaf/hardcoded-color -- valid brand fallback\nconst c = "#ff00aa";\n',
+        'export const id = <T                 = unknown>(x: T) => x;\n// dsaf-ignore dsaf/hardcoded-color -- valid brand fallback\nconst c = "#ff00aa";\n',
+      ]) {
+        assert.equal(scanMarkupContexts(r78DefGen, { filePath: "id.tsx" }).openTags.length, 0);
+        assert.equal(parseInlineIgnores(r78DefGen, { filePath: "id.tsx" }).length, 1);
+      }
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");
