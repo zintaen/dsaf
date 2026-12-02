@@ -1146,10 +1146,37 @@ function hasUntokenizedColorFnExpr(norm) {
   return false;
 }
 
+function extractTwArbitraryBracket(tok) {
+  const s = String(tok || "");
+  let b = 0;
+  let p = 0;
+  let lastColon = -1;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "(") p++;
+    else if (ch === ")" && p > 0) p--;
+    else if (ch === "[") b++;
+    else if (ch === "]" && b > 0) b--;
+    else if (ch === ":" && b === 0 && p === 0) lastColon = i;
+  }
+  const base = lastColon === -1 ? s : s.slice(lastColon + 1);
+  const openIdx = base.indexOf("[");
+  if (openIdx === -1) return null;
+  let depth = 0;
+  for (let i = openIdx; i < base.length; i++) {
+    if (base[i] === "[") depth++;
+    else if (base[i] === "]") {
+      depth--;
+      if (depth === 0) return base.slice(openIdx + 1, i);
+    }
+  }
+  return null;
+}
+
 function isHardcodedTwArbitraryColor(tok) {
-  const bm = /\\[([^\\]]+)\\]/.exec(String(tok || ""));
-  if (!bm) return false;
-  const rawInner = bm[1]
+  const innerBracket = extractTwArbitraryBracket(tok);
+  if (!innerBracket) return false;
+  const rawInner = innerBracket
     .replace(
       /^(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color|shadow|image|length):/i,
       ""
@@ -1171,9 +1198,9 @@ function isTwArbitraryViolation(tok) {
 }
 
 function isTokenizedTwArbitraryColor(tok) {
-  const bm = /\\[([^\\]]+)\\]/.exec(String(tok || ""));
-  if (!bm) return false;
-  const inner = bm[1]
+  const innerBracket = extractTwArbitraryBracket(tok);
+  if (!innerBracket) return false;
+  const inner = innerBracket
     .replace(/^(?:color|background-color|background|border-color|outline-color|fill|stroke|accent-color|caret-color):/i, "")
     .trim();
   if (!inner || inner.startsWith("#")) return false;
@@ -4948,7 +4975,7 @@ function stripCommentsInSvgStyleTags(svgSeg, isSvelte, isMarkupSfc, ext) {
   const lowerExt = String(ext || "").toLowerCase();
   const isHtmlOnly = lowerExt === ".html" || lowerExt === ".htm";
   const allowBraces = isSvelte || lowerExt === ".astro" || !isMarkupSfc;
-  const isJsxStyle = !isMarkupSfc || lowerExt === ".astro";
+  const isJsxStyle = !isMarkupSfc;
   const openStyleRe = isHtmlOnly ? /<style(?=[\\s>/])/gi : /<style(?=[\\s>/])/g;
   const out = [];
   let lastOut = 0;
@@ -11793,6 +11820,35 @@ export const Logo = () => (
         'export const A = () => <div className="[padding:_13px] [margin:_10px] [gap:_8px] [width:_50px] [border-radius:_4px]" />;\n'
       );
       assert.match(runGate(reactChecker, r73UnderscorePx).stdout, /twArbitrary=5/, "R73 A2 #4: underscore-spaced arbitrary px properties must match TW_ARB_SPACE_RE");
+
+      // Round 74 (A2 #1 .astro <svg><style> url(https://...) masking, A4 #8 variant-prefixed TW arbitrary colors):
+      const r74AstroSvg = join(r72Dir, "r74-astro-svg-style.astro");
+      writeFileSync(
+        r74AstroSvg,
+        '<svg viewBox="0 0 100 100">\n  <style>.a { background: url(https://example.com); } #deadbe { fill: currentColor; }</style>\n  <text>}</text>\n</svg>\n'
+      );
+      const r74AstroRes = runGate(checker, r74AstroSvg, { DSAF_MAX_SVG_COLORS: "0" });
+      assert.equal(r74AstroRes.status, 0, `R74 A2 #1: .astro <svg><style> non-color ID selector after url(https://...) must pass: ${r74AstroRes.stdout}`);
+      assert.match(r74AstroRes.stdout, /svgColors=0\b/);
+
+      const r74TwVarTok = join(r72Dir, "r74-tw-variant-tok.tsx");
+      writeFileSync(
+        r74TwVarTok,
+        'export const Ok = () => <div className="[&>svg]:bg-[hsl(var(--primary))] data-[state=open]:[color:hsl(var(--primary))]" />;\n'
+      );
+      assert.equal(runGate(reactChecker, r74TwVarTok).status, 0, "R74 A4 #8 parity: variant-prefixed tokenized TW colors must pass");
+
+      const r74TwVarBad1 = join(r72Dir, "r74-tw-variant-bad1.tsx");
+      writeFileSync(r74TwVarBad1, 'export const Bad1 = () => <div className="[&>svg]:bg-[#ff00aa]" />;\n');
+      const r74TwVarBad1Res = runGate(reactChecker, r74TwVarBad1);
+      assert.equal(r74TwVarBad1Res.status, 1);
+      assert.match(r74TwVarBad1Res.stdout, /twArbitrary=1\b/);
+
+      const r74TwVarBad2 = join(r72Dir, "r74-tw-variant-bad2.tsx");
+      writeFileSync(r74TwVarBad2, 'export const Bad2 = () => <div className="data-[state=open]:bg-[rgb(255,0,0)]" />;\n');
+      const r74TwVarBad2Res = runGate(reactChecker, r74TwVarBad2);
+      assert.equal(r74TwVarBad2Res.status, 1);
+      assert.match(r74TwVarBad2Res.stdout, /twArbitrary=1\b/);
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

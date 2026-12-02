@@ -4173,11 +4173,41 @@ function countOffGridSpacing(text, isStyleFile) {
   return hits;
 }
 
+function countColorHitsInSegment(seg, maskSvgRefs = false) {
+  let scan = String(seg || "");
+  if (maskSvgRefs) {
+    scan = maskCssUrlsPreservingLines(scan);
+    const chars = scan.split("");
+    for (const m of scan.matchAll(/(?:=|:)\s*(?:\{\s*)?(["'`])((?:\\.|(?!\1)[^\\\n])*)\1/g)) {
+      const valStart = m.index + m[0].indexOf(m[1]) + 1;
+      const maskedVal = maskCssUrlsPreservingLines(m[2]);
+      for (let k = 0; k < maskedVal.length; k++) chars[valStart + k] = maskedVal[k];
+    }
+    for (const m of scan.matchAll(/\b(?:href|to|src|action|xlink:href)\s*=\s*(?:\{\s*)?(["'`])[^"'`]*#[^"'`]*\1(?:\s*\})?/gi)) {
+      maskRangePreservingLines(chars, m.index, m.index + m[0].length);
+    }
+    for (const m of scan.matchAll(/\b(?:href|xlink:href)\s*=\s*#[^\s>]+/gi)) {
+      maskRangePreservingLines(chars, m.index, m.index + m[0].length);
+    }
+    scan = chars.join("");
+  }
+  const hexSpans = [];
+  for (const m of scan.matchAll(HEX_COLOR_RE)) {
+    hexSpans.push([m.index, m.index + m[0].length]);
+  }
+  let fnCount = 0;
+  for (const m of findHardcodedColorFunctions(scan)) {
+    if (isTokenizedColorFn(m.text)) continue;
+    if (hexSpans.some(([hs, he]) => hs >= m.index && he <= m.index + m.text.length)) continue;
+    fnCount++;
+  }
+  return hexSpans.length + fnCount;
+}
+
 function stripSvgColorBlocksPreservingLines(src, markupOpts = null, markupCtx = null) {
   let hits = 0;
   const blank = (seg) => {
-    hits += (seg.match(HEX_COLOR_RE) || []).length;
-    hits += findHardcodedColorFunctions(seg).filter((m) => !isTokenizedColorFn(m.text)).length;
+    hits += countColorHitsInSegment(seg, true);
     return seg.replace(/[^\n]/g, " ");
   };
   const opts = markupOpts || {};
@@ -4262,8 +4292,7 @@ function stripSwatchTablesPreservingLines(src) {
       idx++;
     }
     const seg = src.slice(m.index, idx);
-    hits += (seg.match(HEX_COLOR_RE) || []).length;
-    hits += findHardcodedColorFunctions(seg).filter((f) => !isTokenizedColorFn(f.text)).length;
+    hits += countColorHitsInSegment(seg, false);
     maskRangePreservingLines(chars, m.index, idx);
   }
   return { masked: chars.join(""), hits };
@@ -4990,7 +5019,7 @@ export function scanTarget(targetPath, options = {}) {
         }
       }
       linePreservingNonVar = blankJsCustomPropEntriesPreservingLines(
-        blankStyledTemplateCustomPropsPreservingLines(nvChars.join("")),
+        blankStyledTemplateCustomPropsPreservingLines(nvChars.join(""), null, markupOpts),
         markupOpts
       );
     }
@@ -5061,7 +5090,7 @@ export function scanTarget(targetPath, options = {}) {
     const twArbColorRe =
       /(?<=^|[\s"'`:!])((?:bg|text|border(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block|[trblxyse]))?|divide(?:-[xy])?|fill|stroke|(?:inset-)?ring(?:-offset)?|from|to|via|accent|outline|decoration|(?:drop-|inset-|text-)?shadow|caret|placeholder)-\[[^\]\s]+\]!?|\[(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color):[^\]\s]+\]!?)/gi;
     const twArbSpaceRe =
-      /(?<=^|[\s"'`:!])(-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\[-?\d+(?:\.\d+)?px\]!?|\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:\s*-?\d+(?:\.\d+)?px\]!?)/gi;
+      /(?<=^|[\s"'`:!])(-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\[-?\d+(?:\.\d+)?px\]!?|\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:[\s_]*-?\d+(?:\.\d+)?px\]!?)/gi;
     const twPrimColorRe =
       /(?<=^|[\s"'`:!])(?:bg|text|border|ring)-(?:slate|gray|zinc|neutral|stone|red|orange|amber|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose)-(?:50|[1-9]00|950)!?(?![a-zA-Z0-9_-])/g;
 
@@ -9091,6 +9120,40 @@ function runSelfTest() {
         true,
         "R73 A3 #3 negative: true same-branch light-dark() cycle must still emit circular_reference"
       );
+
+      // Round 74 (A3 #2 SVG url(#...)/href="#...", A3 #3 enclosing color-mix deduplication, [padding:_13px] parity):
+      const r74Dir = join(scratch, "r74-svg-swatch-tw");
+      mkdirSync(r74Dir, { recursive: true });
+      const r74SvgRefFile = join(r74Dir, "Icon.tsx");
+      writeFileSync(
+        r74SvgRefFile,
+        'export function Icon() {\n  return (\n    <svg viewBox="0 0 24 24">\n      <use href="#abc" fill="url(#dead)" />\n    </svg>\n  );\n}\n'
+      );
+      const r74SvgRefScan = scanTarget(r74SvgRefFile);
+      assert.equal(r74SvgRefScan.drift.svgPaletteHits, 0, "R74 A3 #2: href=#abc and url(#dead) inside <svg> must not hit svgPaletteHits");
+      assert.equal(r74SvgRefScan.drift.hardcodedColorHits, 0);
+
+      const r74DedupFile = join(r74Dir, "Palette.tsx");
+      writeFileSync(
+        r74DedupFile,
+        [
+          'const PALETTE = { tint: "color-mix(in srgb, #123456 50%, white)" };',
+          "export const Svg = () => (",
+          '  <svg viewBox="0 0 10 10">',
+          '    <rect fill="color-mix(in srgb, #123456 50%, white)" />',
+          "  </svg>",
+          ");",
+          "",
+        ].join("\n")
+      );
+      const r74DedupScan = scanTarget(r74DedupFile);
+      assert.equal(r74DedupScan.drift.swatchPaletteHits, 1, "R74 A3 #3: color-mix(#123456) in swatch table must count as 1 hit");
+      assert.equal(r74DedupScan.drift.svgPaletteHits, 1, "R74 A3 #3: color-mix(#123456) in <svg> must count as 1 hit");
+
+      const r74TwFile = join(r74Dir, "TwSpace.tsx");
+      writeFileSync(r74TwFile, 'export const A = () => <div className="[padding:_13px]" />;\n');
+      const r74TwScan = scanTarget(r74TwFile);
+      assert.equal(r74TwScan.drift.tailwind.arbitrarySpacing, 1, "R74 parity: [padding:_13px] must count as arbitrarySpacing=1");
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

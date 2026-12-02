@@ -10957,7 +10957,7 @@ export function scanUiContent(raw, filePath, options = {}) {
           }
         }
       }
-      const nvBase = blankStyledTemplateCustomPropsPreservingLines(nvChars.join(""));
+      const nvBase = blankStyledTemplateCustomPropsPreservingLines(nvChars.join(""), null, markupOpts);
       const nvOutChars = nvBase.split("");
       const nvOuterStrSpans = computeMarkupJsOuterStringSpans(nvBase, markupOpts, markupOpts ? scanMarkupContexts(nvBase, markupOpts) : null);
       const isInsideNvStr = (idx) => nvOuterStrSpans.some(([s0, e0]) => idx > s0 && idx < e0);

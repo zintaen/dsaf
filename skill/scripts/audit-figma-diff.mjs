@@ -3815,6 +3815,73 @@ function detectDominantPrefix(definedMap, figmaMap) {
   return topSeg;
 }
 
+function collectNamespaceModePrefixes(tokenMap, nonDefaultModes, extraPrefixes = []) {
+  const prefixes = new Set(extraPrefixes.map((p) => canonKey(String(p || ""))).filter(Boolean));
+  const lightRests = new Map();
+  const nonDefaultRests = new Map();
+  for (const k of tokenMap.keys()) {
+    const ck = canonKey(String(k || ""));
+    const segs = ck.split(".").filter(Boolean);
+    if (segs.length < 3) continue;
+    const ns = segs[0];
+    const modeSeg = segs[1];
+    if (ns === "light" || ns === "default" || nonDefaultModes.has(ns)) continue;
+    const rest = segs.slice(2).join(".");
+    if (!rest) continue;
+    if (modeSeg === "light") {
+      let s = lightRests.get(ns);
+      if (!s) lightRests.set(ns, (s = new Set()));
+      s.add(rest);
+    } else if (nonDefaultModes.has(modeSeg)) {
+      let s = nonDefaultRests.get(ns);
+      if (!s) nonDefaultRests.set(ns, (s = new Set()));
+      s.add(rest);
+    }
+  }
+  for (const [ns, lSet] of lightRests.entries()) {
+    const ndSet = nonDefaultRests.get(ns);
+    if (!ndSet) continue;
+    for (const r of lSet) {
+      if (ndSet.has(r)) {
+        prefixes.add(ns);
+        break;
+      }
+    }
+  }
+  return [...prefixes].sort((a, b) => b.length - a.length);
+}
+
+function stripModeFromKey(k, modeName, modePrefixes = []) {
+  const s = String(k || "");
+  const mEsc = modeName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const leadRe = new RegExp(`^${mEsc}\\.`, "i");
+  if (leadRe.test(s)) return s.replace(leadRe, "");
+  const ck = canonKey(s);
+  for (const p of modePrefixes) {
+    const marker = `${p}.${modeName.toLowerCase()}.`;
+    if (ck.startsWith(marker)) {
+      const pEsc = p.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const dotRe = new RegExp(`^(${pEsc})[.-]${mEsc}[.-]`, "i");
+      if (dotRe.test(s)) return s.replace(dotRe, "$1.");
+      return `${p}.${ck.slice(marker.length)}`;
+    }
+  }
+  return s;
+}
+
+function hasModeInKey(k, modeList, modePrefixes = []) {
+  const ck2 = canonKey(String(k || ""));
+  for (const m of modeList) {
+    const ml = String(m || "").toLowerCase();
+    if (!ml) continue;
+    if (ck2.startsWith(`${ml}.`)) return true;
+    for (const p of modePrefixes) {
+      if (ck2.startsWith(`${p}.${ml}.`)) return true;
+    }
+  }
+  return false;
+}
+
 export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, runtimePath = null, prefix = null }) {
   const absFigma = resolve(figmaPath);
   const figma = loadFigmaVariables(absFigma);
@@ -4119,16 +4186,16 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
         if (cm && cm !== "light" && cm !== "default") nonDefaultModes.add(cm);
       }
     }
-    const isNonDefaultModeKey = (k) => {
-      const ck2 = canonKey(String(k || ""));
-      const bareCk2 = figmaPrefix && ck2.startsWith(`${figmaPrefix}.`) ? ck2.slice(figmaPrefix.length + 1) : ck2;
-      for (const m of nonDefaultModes) {
-        if (ck2.startsWith(`${m}.`) || bareCk2.startsWith(`${m}.`)) return true;
-      }
-      return false;
-    };
-    const isDarkModeKey = (k) => /^dark\./i.test(String(k || ""));
-    const stripLightModePrefix = (k) => String(k || "").replace(/^light\./i, "");
+    const modePrefixes = collectNamespaceModePrefixes(defined, nonDefaultModes, [
+      figmaPrefix,
+      definedPrefix,
+      definedVsShippedPrefix,
+      shippedPrefix,
+    ]);
+    const isNonDefaultModeKey = (k) => hasModeInKey(k, nonDefaultModes, modePrefixes);
+    const isDarkModeKey = (k) => hasModeInKey(k, ["dark"], modePrefixes);
+    const isLightModeKey = (k) => hasModeInKey(k, ["light"], modePrefixes);
+    const stripLightModePrefix = (k) => stripModeFromKey(k, "light", modePrefixes);
     const noLightDefinedPrefix =
       definedVsShippedPrefix ||
       detectDominantPrefix(
@@ -4141,16 +4208,27 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
     );
     for (const pair of shippedPairs) {
       const ck = canonKey(pair.definedKey);
-      if (pair.fromDarkCss || (isNonDefaultModeKey(ck) && !shippedNorm.has(ck))) continue;
+      const nonDefaultShippedHit =
+        shippedNorm.has(ck) ||
+        Boolean(definedPrefix && ck.startsWith(`${definedPrefix}.`) && shippedNorm.has(ck.slice(definedPrefix.length + 1))) ||
+        Boolean(
+          definedVsShippedPrefix &&
+            ck.startsWith(`${definedVsShippedPrefix}.`) &&
+            shippedNorm.has(ck.slice(definedVsShippedPrefix.length + 1))
+        );
+      if (pair.fromDarkCss || (isNonDefaultModeKey(ck) && !nonDefaultShippedHit)) continue;
       if (seenDefined.has(ck)) continue;
       seenDefined.add(ck);
       const noLightKey = stripLightModePrefix(pair.definedKey);
       const noLightCk = stripLightModePrefix(ck);
       const bareCk = definedVsShippedPrefix && ck.startsWith(`${definedVsShippedPrefix}.`) ? ck.slice(definedVsShippedPrefix.length + 1) : null;
+      const bareDefinedCk = definedPrefix && ck.startsWith(`${definedPrefix}.`) ? ck.slice(definedPrefix.length + 1) : null;
       const bareNoLightCk =
         noLightDefinedPrefix && noLightCk.startsWith(`${noLightDefinedPrefix}.`)
           ? noLightCk.slice(noLightDefinedPrefix.length + 1)
           : null;
+      const bareDefinedNoLightCk =
+        definedPrefix && noLightCk.startsWith(`${definedPrefix}.`) ? noLightCk.slice(definedPrefix.length + 1) : null;
       const bareShippedCk = shippedPrefix && ck.startsWith(`${shippedPrefix}.`) ? ck.slice(shippedPrefix.length + 1) : null;
       const bareShippedNoLightCk =
         shippedPrefix && noLightCk.startsWith(`${shippedPrefix}.`) ? noLightCk.slice(shippedPrefix.length + 1) : null;
@@ -4163,7 +4241,9 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
         ...(noLightKey !== pair.definedKey ? [noLightKey, stripPrimitivesSegment(noLightKey), canonKey(stripPrimitivesSegment(noLightKey))] : []),
         ...(noLightCk !== ck ? [noLightCk, stripPrimitivesSegment(noLightCk)] : []),
         ...(bareCk ? [bareCk] : []),
+        ...(bareDefinedCk ? [bareDefinedCk] : []),
         ...(bareNoLightCk ? [bareNoLightCk] : []),
+        ...(bareDefinedNoLightCk ? [bareDefinedNoLightCk] : []),
         ...(bareShippedCk ? [bareShippedCk] : []),
         ...(bareShippedNoLightCk ? [bareShippedNoLightCk] : []),
       ];
@@ -4177,7 +4257,7 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
       if (!hit) {
         shippedSummary.definedNotShipped.push({ key: pair.figmaKey, definedValue: pair.value });
       } else {
-        const cmpShippedMode = isDarkModeKey(ck) ? "dark" : /^light\./i.test(ck) ? "light" : null;
+        const cmpShippedMode = isDarkModeKey(ck) ? "dark" : isLightModeKey(ck) ? "light" : null;
         const allowUnitlessLength = isNumericLengthKey(figma.variables, pair.figmaKey) || isNumericLengthKey(defined, pair.definedKey);
         if (valuesMatch(pair.value, hit.value, cmpShippedMode, { allowUnitlessLength })) {
           shippedSummary.shippedMatchedCount++;
@@ -4311,17 +4391,35 @@ export function compareDefinedToShipped({ tokensArg, runtimePath, codeConnectDir
     if (ck && !shippedUnique.has(ck)) shippedUnique.set(ck, { cssVar, value: normVal });
   }
 
-  const isDarkModeKey = (k) => /^dark\./i.test(String(k || ""));
-  const stripLightModePrefix = (k) => String(k || "").replace(/^light\./i, "");
+  const nonDefaultModes = new Set(["dark"]);
+  if (defined.__modes instanceof Set) {
+    for (const m of defined.__modes) {
+      const cm = canonKey(m);
+      if (cm && cm !== "light" && cm !== "default") nonDefaultModes.add(cm);
+    }
+  }
+  const nsModePrefixes = collectNamespaceModePrefixes(defined, nonDefaultModes, prefix ? [prefix] : []);
+  const stripLightModePrefix = (k, prefixes = nsModePrefixes) => stripModeFromKey(k, "light", prefixes);
+  const stripAnyModePrefix = (k, prefixes = nsModePrefixes) => {
+    let cur = stripModeFromKey(k, "light", prefixes);
+    for (const m of nonDefaultModes) {
+      const next = stripModeFromKey(cur, m, prefixes);
+      if (next !== cur) {
+        cur = next;
+        break;
+      }
+    }
+    return cur;
+  };
   const noLightDefined = new Map([...defined.entries()].map(([dk, dv]) => [stripLightModePrefix(dk), dv]));
-  const noModeDefined = new Map([...defined.entries()].map(([dk, dv]) => [String(dk || "").replace(/^(?:light|dark)\./i, ""), dv]));
+  const noModeDefined = new Map([...defined.entries()].map(([dk, dv]) => [stripAnyModePrefix(dk), dv]));
   const hasDtcgMix = defined.__dtcgKeys instanceof Set && defined.__dtcgKeys.size > 0 && defined.__dtcgKeys.size < defined.size;
   const dtcgOnlyDefined = hasDtcgMix ? new Map([...defined.entries()].filter(([dk]) => defined.__dtcgKeys.has(dk))) : null;
   const cssOnlyDefined = hasDtcgMix ? new Map([...defined.entries()].filter(([dk]) => !defined.__dtcgKeys.has(dk))) : null;
   const noLightDtcg = dtcgOnlyDefined ? new Map([...dtcgOnlyDefined.entries()].map(([dk, dv]) => [stripLightModePrefix(dk), dv])) : null;
-  const noModeDtcg = dtcgOnlyDefined ? new Map([...dtcgOnlyDefined.entries()].map(([dk, dv]) => [String(dk || "").replace(/^(?:light|dark)\./i, ""), dv])) : null;
+  const noModeDtcg = dtcgOnlyDefined ? new Map([...dtcgOnlyDefined.entries()].map(([dk, dv]) => [stripAnyModePrefix(dk), dv])) : null;
   const noLightCss = cssOnlyDefined ? new Map([...cssOnlyDefined.entries()].map(([dk, dv]) => [stripLightModePrefix(dk), dv])) : null;
-  const noModeCss = cssOnlyDefined ? new Map([...cssOnlyDefined.entries()].map(([dk, dv]) => [String(dk || "").replace(/^(?:light|dark)\./i, ""), dv])) : null;
+  const noModeCss = cssOnlyDefined ? new Map([...cssOnlyDefined.entries()].map(([dk, dv]) => [stripAnyModePrefix(dk), dv])) : null;
   const activePrefix = prefix
     ? canonKey(normalizeKey(prefix)).replace(/^\.+|\.+$/g, "")
     : detectDominantPrefix(defined, shippedUnique) ||
@@ -4348,28 +4446,21 @@ export function compareDefinedToShipped({ tokensArg, runtimePath, codeConnectDir
     }
   }
 
-  const nonDefaultModes = new Set(["dark"]);
-  if (defined.__modes instanceof Set) {
-    for (const m of defined.__modes) {
-      const cm = canonKey(m);
-      if (cm && cm !== "light" && cm !== "default") nonDefaultModes.add(cm);
-    }
-  }
-  const isNonDefaultModeKey = (k) => {
-    const ck2 = canonKey(String(k || ""));
-    for (const m of nonDefaultModes) {
-      if (ck2.startsWith(`${m}.`)) return true;
-    }
-    return false;
-  };
+  const allModePrefixes = [...new Set([...nsModePrefixes, ...(activePrefix ? [activePrefix] : [])])];
+  const isDarkModeKey = (k) => hasModeInKey(k, ["dark"], allModePrefixes);
+  const isLightModeKey = (k) => hasModeInKey(k, ["light"], allModePrefixes);
+  const isNonDefaultModeKey = (k) => hasModeInKey(k, nonDefaultModes, allModePrefixes);
   const uniqueDefined = new Map();
   const isDtcgEntryKey = (k) => defined.__dtcgKeys instanceof Set && defined.__dtcgKeys.has(k);
   const baseNoModeDefined = new Set();
   for (const [dKey, dVal] of [...defined.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
     const fullCk = canonKey(dKey);
-    baseNoModeDefined.add(stripLightModePrefix(fullCk).replace(/^dark\./i, ""));
-    if (isNonDefaultModeKey(fullCk) && !shippedNorm.has(fullCk)) continue;
-    const noLightCk = stripLightModePrefix(fullCk);
+    baseNoModeDefined.add(stripAnyModePrefix(fullCk, allModePrefixes));
+    const nonDefaultHit =
+      shippedNorm.has(fullCk) ||
+      Boolean(activePrefix && fullCk.startsWith(`${activePrefix}.`) && shippedNorm.has(fullCk.slice(activePrefix.length + 1)));
+    if (isNonDefaultModeKey(fullCk) && !nonDefaultHit) continue;
+    const noLightCk = stripLightModePrefix(fullCk, allModePrefixes);
     const bareKey = activePrefix && noLightCk.startsWith(`${activePrefix}.`) ? noLightCk.slice(activePrefix.length + 1) : noLightCk;
     const prev = uniqueDefined.get(bareKey);
     const prefer =
@@ -4416,8 +4507,8 @@ export function compareDefinedToShipped({ tokensArg, runtimePath, codeConnectDir
   const matchedShippedCanons = new Set();
 
   for (const entry of uniqueDefined.values()) {
-    const noLightKey = stripLightModePrefix(entry.key);
-    const noLightCk = entry.noLightCanon || stripLightModePrefix(entry.canon);
+    const noLightKey = stripLightModePrefix(entry.key, allModePrefixes);
+    const noLightCk = entry.noLightCanon || stripLightModePrefix(entry.canon, allModePrefixes);
     const barePrefix = activePrefix && entry.canon.startsWith(`${activePrefix}.`) ? entry.canon.slice(activePrefix.length + 1) : null;
     const bareNoLightPrefix = activePrefix && noLightCk.startsWith(`${activePrefix}.`) ? noLightCk.slice(activePrefix.length + 1) : null;
     const cands = [
@@ -4443,7 +4534,7 @@ export function compareDefinedToShipped({ tokensArg, runtimePath, codeConnectDir
       definedNotShipped.push({ key: entry.canon, definedValue: entry.value });
     } else {
       matchedShippedCanons.add(hit.canon);
-      const cmpShippedMode = isDarkModeKey(entry.canon) ? "dark" : /^light\./i.test(entry.canon) ? "light" : null;
+      const cmpShippedMode = isDarkModeKey(entry.canon) ? "dark" : isLightModeKey(entry.canon) ? "light" : null;
       const allowUnitlessLength = Boolean(
         defined &&
           ((defined.__numericKeys instanceof Set && defined.__numericKeys.has(entry.key)) ||
@@ -7277,6 +7368,100 @@ function runSelfTest() {
       );
       const r73LdCycleMap = loadFigmaVariables(r73LdCycleFig);
       assert.ok(r73LdCycleMap.variables instanceof Map, "R73 A3 #5 negative: genuine same-branch light-dark() cycle must terminate without hanging");
+
+      // Round 74 (A3 #1: namespace-prefixed {prefix}.{light|dark}.* in Vertex 3 & compareDefinedToShipped):
+      const r74NsDir = join(scratch, "r74-ns-modes");
+      const r74NsTokDir = join(r74NsDir, "tokens");
+      mkdirSync(r74NsTokDir, { recursive: true });
+      const r74NsFig = join(r74NsDir, "figma.json");
+      const r74NsRtPref = join(r74NsDir, "rt-prefixed.json");
+      const r74NsRtBare = join(r74NsDir, "rt-bare.json");
+      const r74NsRtLd = join(r74NsDir, "rt-ld.json");
+      writeFileSync(
+        r74NsFig,
+        JSON.stringify({
+          light: { color: { bg: { $type: "color", $value: "#ffffff" }, fg: { $type: "color", $value: "#111111" } } },
+          dark: { color: { bg: { $type: "color", $value: "#0f172a" }, fg: { $type: "color", $value: "#f8fafc" } } },
+        })
+      );
+      writeFileSync(
+        join(r74NsTokDir, "tokens.json"),
+        JSON.stringify({
+          acme: {
+            light: { color: { bg: { $type: "color", $value: "#ffffff" }, fg: { $type: "color", $value: "#111111" } } },
+            dark: { color: { bg: { $type: "color", $value: "#0f172a" }, fg: { $type: "color", $value: "#f8fafc" } } },
+          },
+        })
+      );
+      writeFileSync(
+        r74NsRtPref,
+        JSON.stringify({
+          schema: "dsaf-runtime/2",
+          allPassed: true,
+          files: [{ computedVars: { "--acme-color-bg": "#ffffff", "--acme-color-fg": "#111111" }, checks: [] }],
+        })
+      );
+      writeFileSync(
+        r74NsRtBare,
+        JSON.stringify({
+          schema: "dsaf-runtime/2",
+          allPassed: true,
+          files: [{ computedVars: { "--color-bg": "#ffffff", "--color-fg": "#111111" }, checks: [] }],
+        })
+      );
+      writeFileSync(
+        r74NsRtLd,
+        JSON.stringify({
+          schema: "dsaf-runtime/2",
+          allPassed: true,
+          files: [
+            {
+              computedVars: {
+                "--acme-color-bg": "light-dark(#ffffff, #0f172a)",
+                "--acme-color-fg": "light-dark(#111111, #f8fafc)",
+              },
+              checks: [],
+            },
+          ],
+        })
+      );
+      const r74PrefVert = compareVertices({ figmaPath: r74NsFig, tokensArg: r74NsTokDir, runtimePath: r74NsRtPref });
+      assert.equal(r74PrefVert.summary.matchedCount, 4, "R74 A3 #1: Vertex 2 matches all 4 tokens");
+      assert.equal(r74PrefVert.shippedSummary.shippedMatchedCount, 2, "R74 A3 #1: Vertex 3 matches acme.light.* against --acme-*");
+      assert.equal(r74PrefVert.shippedSummary.shippedDriftCount, 0);
+      assert.equal(r74PrefVert.shippedSummary.definedNotShippedCount, 0);
+      const r74PrefDef = compareDefinedToShipped({ tokensArg: r74NsTokDir, runtimePath: r74NsRtPref });
+      assert.equal(r74PrefDef.summary.matchedCount, 2, "R74 A3 #1: compareDefinedToShipped matches acme.light.* against --acme-*");
+      assert.equal(r74PrefDef.summary.valueDriftCount, 0);
+      assert.equal(r74PrefDef.summary.definedNotShippedCount, 0);
+
+      const r74BareVert = compareVertices({ figmaPath: r74NsFig, tokensArg: r74NsTokDir, runtimePath: r74NsRtBare });
+      assert.equal(r74BareVert.shippedSummary.shippedMatchedCount, 2, "R74 A3 #1: Vertex 3 matches acme.light.* against unprefixed --color-*");
+      assert.equal(r74BareVert.shippedSummary.shippedDriftCount, 0);
+      assert.equal(r74BareVert.shippedSummary.definedNotShippedCount, 0);
+      const r74BareDef = compareDefinedToShipped({ tokensArg: r74NsTokDir, runtimePath: r74NsRtBare });
+      assert.equal(r74BareDef.summary.matchedCount, 2);
+      assert.equal(r74BareDef.summary.valueDriftCount, 0);
+      assert.equal(r74BareDef.summary.definedNotShippedCount, 0);
+
+      const r74LdVert = compareVertices({ figmaPath: r74NsFig, tokensArg: r74NsTokDir, runtimePath: r74NsRtLd });
+      assert.equal(r74LdVert.shippedSummary.shippedDriftCount, 0, "R74 A3 #1: acme.{light|dark}.* vs light-dark() has 0 drift");
+      assert.equal(r74LdVert.shippedSummary.definedNotShippedCount, 0);
+
+      const r74UnpairedTokDir = join(r74NsDir, "unpaired-tokens");
+      mkdirSync(r74UnpairedTokDir, { recursive: true });
+      const r74UnpairedRt = join(r74NsDir, "rt-unpaired.json");
+      writeFileSync(
+        join(r74UnpairedTokDir, "tokens.json"),
+        JSON.stringify({ color: { light: { "500": { $type: "color", $value: "#999999" } } } })
+      );
+      writeFileSync(
+        r74UnpairedRt,
+        JSON.stringify({ schema: "dsaf-runtime/2", allPassed: true, files: [{ computedVars: { "--color-500": "#999999" }, checks: [] }] })
+      );
+      const r74UnpairedDef = compareDefinedToShipped({ tokensArg: r74UnpairedTokDir, runtimePath: r74UnpairedRt });
+      assert.equal(r74UnpairedDef.summary.matchedCount, 0, "R74 A3 #1 negative: unpaired color.light.500 must not strip .light. without paired dark");
+      assert.equal(r74UnpairedDef.summary.definedNotShippedCount, 1);
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");
