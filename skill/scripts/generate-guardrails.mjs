@@ -6060,6 +6060,220 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         continue;
       }
     }
+    const extractAttrsStyleValueSpans = (src, argsStart, argsEnd) => {
+      const spans = [];
+      const trimSpan = (s0, e0) => {
+        let l = s0;
+        let r = e0;
+        while (true) {
+          while (l < r && /\\s/.test(src[l])) l++;
+          while (r > l && /\\s/.test(src[r - 1])) r--;
+          if (l < r && src[l] === "(" && findBalancedDelimEnd(src, l, "(", ")") === r - 1) {
+            l++;
+            r--;
+            continue;
+          }
+          break;
+        }
+        return [l, r];
+      };
+      const splitTop = (s0, e0, sepChar) => {
+        const parts = [];
+        let curS = s0;
+        let p = 0, b = 0, br = 0, q = null, ls = "";
+        for (let k = s0; k < e0; k++) {
+          const kc = src[k];
+          if (q) {
+            if (kc === "\\\\" && k + 1 < e0) { k++; continue; }
+            if (q === BT && kc === "$" && k + 1 < e0 && src[k + 1] === "{") {
+              const se = findBalancedDelimEnd(src, k + 1, "{", "}");
+              if (se !== -1 && se < e0) { ls = "}"; k = se; continue; }
+            }
+            if (kc === q || (q !== BT && kc === "\\n")) { q = null; ls = kc; }
+            continue;
+          }
+          const reEnd = skipJsRegexLiteral(src, k, ls, s0);
+          if (reEnd !== -1 && reEnd <= e0) { ls = "/"; k = reEnd - 1; continue; }
+          if (kc === '"' || kc === "'" || kc === BT) q = kc;
+          else if (kc === "(") { p++; ls = kc; }
+          else if (kc === ")") { p = Math.max(0, p - 1); ls = kc; }
+          else if (kc === "[") { b++; ls = kc; }
+          else if (kc === "]") { b = Math.max(0, b - 1); ls = kc; }
+          else if (kc === "{") { br++; ls = kc; }
+          else if (kc === "}") { br = Math.max(0, br - 1); ls = kc; }
+          else if (kc === sepChar && p === 0 && b === 0 && br === 0) {
+            parts.push([curS, k]);
+            curS = k + 1;
+            ls = kc;
+          } else if (!/\\s/.test(kc)) {
+            ls = kc;
+          }
+        }
+        parts.push([curS, e0]);
+        return parts;
+      };
+      const findArrow = (s0, e0) => {
+        let p = 0, b = 0, br = 0, q = null, ls = "";
+        for (let k = s0; k < e0 - 1; k++) {
+          const kc = src[k];
+          if (q) {
+            if (kc === "\\\\" && k + 1 < e0) { k++; continue; }
+            if (q === BT && kc === "$" && k + 1 < e0 && src[k + 1] === "{") {
+              const se = findBalancedDelimEnd(src, k + 1, "{", "}");
+              if (se !== -1 && se < e0) { ls = "}"; k = se; continue; }
+            }
+            if (kc === q || (q !== BT && kc === "\\n")) { q = null; ls = kc; }
+            continue;
+          }
+          const reEnd = skipJsRegexLiteral(src, k, ls, s0);
+          if (reEnd !== -1 && reEnd <= e0) { ls = "/"; k = reEnd - 1; continue; }
+          if (kc === '"' || kc === "'" || kc === BT) q = kc;
+          else if (kc === "(") { p++; ls = kc; }
+          else if (kc === ")") { p = Math.max(0, p - 1); ls = kc; }
+          else if (kc === "[") { b++; ls = kc; }
+          else if (kc === "]") { b = Math.max(0, b - 1); ls = kc; }
+          else if (kc === "{") { br++; ls = kc; }
+          else if (kc === "}") { br = Math.max(0, br - 1); ls = kc; }
+          else if (kc === "=" && src[k + 1] === ">" && p === 0 && b === 0 && br === 0) return k;
+          else if (!/\\s/.test(kc)) ls = kc;
+        }
+        return -1;
+      };
+      const collectBlockReturns = (bs0, be0) => {
+        const ret = [];
+        let p = 0, b = 0, br = 0, q = null, ls = "";
+        for (let k = bs0; k < be0; k++) {
+          const kc = src[k];
+          if (q) {
+            if (kc === "\\\\" && k + 1 < be0) { k++; continue; }
+            if (q === BT && kc === "$" && k + 1 < be0 && src[k + 1] === "{") {
+              const se = findBalancedDelimEnd(src, k + 1, "{", "}");
+              if (se !== -1 && se < be0) { ls = "}"; k = se; continue; }
+            }
+            if (kc === q || (q !== BT && kc === "\\n")) { q = null; ls = kc; }
+            continue;
+          }
+          const reEnd = skipJsRegexLiteral(src, k, ls, bs0);
+          if (reEnd !== -1 && reEnd <= be0) { ls = "/"; k = reEnd - 1; continue; }
+          if (kc === '"' || kc === "'" || kc === BT) q = kc;
+          else if (kc === "(") { p++; ls = kc; }
+          else if (kc === ")") { p = Math.max(0, p - 1); ls = kc; }
+          else if (kc === "[") { b++; ls = kc; }
+          else if (kc === "]") { b = Math.max(0, b - 1); ls = kc; }
+          else if (kc === "{") { br++; ls = kc; }
+          else if (kc === "}") { br = Math.max(0, br - 1); ls = kc; }
+          else if (
+            p === 0 && b === 0 && br === 0 &&
+            kc === "r" &&
+            (k === bs0 || !/[A-Za-z0-9_$]/.test(src[k - 1])) &&
+            /^return(?![A-Za-z0-9_$])/.test(src.slice(k, Math.min(be0, k + 8)))
+          ) {
+            let rs = k + 6;
+            let rp = 0, rb = 0, rbr = 0, rq = null, rls = "return";
+            let ek = rs;
+            while (ek < be0) {
+              const rc = src[ek];
+              if (rq) {
+                if (rc === "\\\\" && ek + 1 < be0) { ek += 2; continue; }
+                if (rq === BT && rc === "$" && ek + 1 < be0 && src[ek + 1] === "{") {
+                  const se = findBalancedDelimEnd(src, ek + 1, "{", "}");
+                  if (se !== -1 && se < be0) { rls = "}"; ek = se + 1; continue; }
+                }
+                if (rc === rq || (rq !== BT && rc === "\\n")) { rq = null; rls = rc; }
+                ek++;
+                continue;
+              }
+              const rre = skipJsRegexLiteral(src, ek, rls, rs);
+              if (rre !== -1 && rre <= be0) { rls = "/"; ek = rre; continue; }
+              if (rc === '"' || rc === "'" || rc === BT) rq = rc;
+              else if (rc === "(") { rp++; rls = rc; }
+              else if (rc === ")") { if (rp === 0 && rb === 0 && rbr === 0) break; rp--; rls = rc; }
+              else if (rc === "[") { rb++; rls = rc; }
+              else if (rc === "]") { if (rb === 0 && rp === 0 && rbr === 0) break; rb--; rls = rc; }
+              else if (rc === "{") { rbr++; rls = rc; }
+              else if (rc === "}") { if (rbr === 0 && rp === 0 && rb === 0) break; rbr--; rls = rc; }
+              else if (rc === ";" && rp === 0 && rb === 0 && rbr === 0) break;
+              else if (!/\\s/.test(rc)) rls = rc;
+              ek++;
+            }
+            ret.push([rs, ek]);
+            k = ek;
+            ls = ";";
+            continue;
+          } else if (!/\\s/.test(kc)) {
+            ls = kc;
+          }
+        }
+        return ret;
+      };
+      const visit = (s0, e0) => {
+        const [l, r] = trimSpan(s0, e0);
+        if (l >= r) return;
+        const arr = findArrow(l, r);
+        if (arr !== -1) {
+          const [bl, br] = trimSpan(arr + 2, r);
+          if (bl < br && src[bl] === "{" && findBalancedDelimEnd(src, bl, "{", "}") === br - 1) {
+            for (const [rs, re] of collectBlockReturns(bl + 1, br - 1)) visit(rs, re);
+          } else {
+            visit(arr + 2, r);
+          }
+          return;
+        }
+        if (src[l] === "{" && findBalancedDelimEnd(src, l, "{", "}") === r - 1) {
+          for (const [ps, pe] of splitTop(l + 1, r - 1, ",")) {
+            const colParts = splitTop(ps, pe, ":");
+            if (colParts.length < 2) continue;
+            let rawK = src.slice(colParts[0][0], colParts[0][1]).trim();
+            if (rawK.startsWith("[") && rawK.endsWith("]")) rawK = rawK.slice(1, -1).trim();
+            if ((rawK.startsWith('"') && rawK.endsWith('"')) || (rawK.startsWith("'") && rawK.endsWith("'")) || (rawK.startsWith(BT) && rawK.endsWith(BT))) {
+              rawK = rawK.slice(1, -1).trim();
+            }
+            if (/^(?:style|sx|css)$/i.test(rawK)) {
+              spans.push([colParts[0][1] + 1, pe]);
+            }
+          }
+          return;
+        }
+        let p = 0, b = 0, br = 0, q = null, ls = "", qPos = -1, cPos = -1, qd = 0;
+        const splits = [];
+        for (let k = l; k < r; k++) {
+          const kc = src[k];
+          if (q) {
+            if (kc === "\\\\" && k + 1 < r) { k++; continue; }
+            if (q === BT && kc === "$" && k + 1 < r && src[k + 1] === "{") {
+              const se = findBalancedDelimEnd(src, k + 1, "{", "}");
+              if (se !== -1 && se < r) { ls = "}"; k = se; continue; }
+            }
+            if (kc === q || (q !== BT && kc === "\\n")) { q = null; ls = kc; }
+            continue;
+          }
+          const reEnd = skipJsRegexLiteral(src, k, ls, l);
+          if (reEnd !== -1 && reEnd <= r) { ls = "/"; k = reEnd - 1; continue; }
+          if (kc === '"' || kc === "'" || kc === BT) q = kc;
+          else if (kc === "(") { p++; ls = kc; }
+          else if (kc === ")") { p = Math.max(0, p - 1); ls = kc; }
+          else if (kc === "[") { b++; ls = kc; }
+          else if (kc === "]") { b = Math.max(0, b - 1); ls = kc; }
+          else if (kc === "{") { br++; ls = kc; }
+          else if (kc === "}") { br = Math.max(0, br - 1); ls = kc; }
+          else if (p === 0 && b === 0 && br === 0) {
+            if (kc === "?" && src[k + 1] === "?" && k + 1 < r) { splits.push(k); k++; ls = "?"; }
+            else if (kc === "?" && src[k + 1] !== "?" && src[k + 1] !== ".") { if (qPos === -1) qPos = k; qd++; ls = "?"; }
+            else if (kc === ":" && qd > 0) { qd--; if (qd === 0) { cPos = k; break; } ls = ":"; }
+            else if (((kc === "&" && src[k + 1] === "&") || (kc === "|" && src[k + 1] === "|")) && k + 1 < r) { splits.push(k); k++; ls = kc; }
+            else if (!/\\s/.test(kc)) ls = kc;
+          } else if (!/\\s/.test(kc)) ls = kc;
+        }
+        if (qPos !== -1 && cPos !== -1) { visit(qPos + 1, cPos); visit(cPos + 1, r); }
+        else if (splits.length > 0) {
+          let cs = l;
+          for (const op of splits) { visit(cs, op); cs = op + 2; }
+          visit(cs, r);
+        }
+      };
+      for (const [as0, ae0] of splitTop(argsStart, argsEnd, ",")) visit(as0, ae0);
+      return spans;
+    };
     const chainCallSpans = [];
     while (true) {
       const saved = pos;
@@ -6075,6 +6289,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         pos = saved;
         break;
       }
+      const isAttrsChain = /^\\.attrs\\b/.test(cm[0]);
       pos += cm[0].length;
       const afterCGen = skipOptionalTsGeneric(afterStyleTags, pos);
       if (afterCGen === -1) {
@@ -6091,7 +6306,11 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         pos = saved;
         break;
       }
-      chainCallSpans.push([pos + 1, cpEnd]);
+      if (isAttrsChain) {
+        for (const [vs, ve] of extractAttrsStyleValueSpans(afterStyleTags, pos + 1, cpEnd)) {
+          chainCallSpans.push([vs, ve]);
+        }
+      }
       pos = cpEnd + 1;
     }
     const afterGen = skipOptionalTsGeneric(afterStyleTags, pos);
@@ -7593,7 +7812,7 @@ const lineAtOff = (str, off) => {
   }
   return ln;
 };
-function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, isAstroSfc = false) {
+function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, isAstroSfc = false, skipBlankLines = false) {
   const waivedByRule = new Map();
   if (!commentsList || commentsList.length === 0) return waivedByRule;
   const cleanChars = rawSrc.split("");
@@ -7856,7 +8075,10 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
         d.targetLine = d.multiContainer.targetIdx + 1;
       } else {
         let nextIdx = d.endLine;
-        while (nextIdx < finalCleanLines.length && (standaloneLines.has(nextIdx) || commentOnlyLines.has(nextIdx))) {
+        while (
+          nextIdx < finalCleanLines.length &&
+          (standaloneLines.has(nextIdx) || commentOnlyLines.has(nextIdx) || (skipBlankLines && finalCleanLines[nextIdx].trim() === ""))
+        ) {
           nextIdx++;
         }
         d.targetLine = nextIdx + 1;
@@ -8046,7 +8268,7 @@ if (isStyle) {
       preSvgRanges
     );
     for (const dw of deferredCssWaivers || []) {
-      const localWaived = collectWaivedReflexLines(dw.src, dw.comments);
+      const localWaived = collectWaivedReflexLines(dw.src, dw.comments, false, false, true);
       const maxLocalLine = dw.src.split("\\n").length;
       for (const [rid, lns] of localWaived) {
         let tgt = waivedByRule.get(rid);
@@ -8084,7 +8306,7 @@ if (isStyle) {
       ? extractTailwindClassAnalysis(remainder, styleChunks, isMarkupSfc, fileExt)
       : { twSurface: "", twChunks: [], deferredTwWaivers: [], maskTwInRemainder: () => remainder };
     for (const dw of twAnalysis.deferredTwWaivers || []) {
-      const localWaived = collectWaivedReflexLines(dw.src, dw.comments);
+      const localWaived = collectWaivedReflexLines(dw.src, dw.comments, false, false, true);
       const maxLocalLine = dw.src.split("\\n").length;
       for (const [rid, lns] of localWaived) {
         let tgt = waivedByRule.get(rid);
@@ -12313,6 +12535,44 @@ export const Logo = () => (
       assert.equal(r83TsGenRes.status, 0, `R83 #3 TS generic chain: ${r83TsGenRes.stdout}`);
       assert.match(r83TsGenRes.stdout, /styleColors=3\b/);
       assert.match(r83TsGenRes.stdout, /important=2\b/);
+
+      // Round 84 #5: Reflex/Guardrails must ignore .withConfig metadata and non-style keys in .attrs(...)
+      const r84AttrsNonStyle = join(r72Dir, "r84-attrs-nonstyle.tsx");
+      writeFileSync(
+        r84AttrsNonStyle,
+        [
+          'const Link = styled.a.attrs({ href: "#bad", title: "Urgent !important" })`color: inherit;`;',
+          'const Card = styled.div.withConfig({ displayName: "Card #bad", componentId: "sc-#123456" })`display: block;`;',
+          'const Box = styled.div.attrs({ className: "bg-[#112233] p-[12px]" })`display: block;`;',
+          "",
+        ].join("\n")
+      );
+      const r84NonStyleRes = runGate(checker, r84AttrsNonStyle, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_IMPORTANT: "0", DSAF_MAX_TW_ARBITRARY: "0" });
+      assert.equal(r84NonStyleRes.status, 0, `R84 #5: expected 0 findings on non-style attrs/withConfig, got ${r84NonStyleRes.stdout}`);
+
+      // Round 84 #6: deferred CSS-in-JS / HTML style waivers must skip blank lines before target
+      for (const [label, fname, src] of [
+        [
+          "styled blank line waiver",
+          "r84-waive-styled.tsx",
+          'const X = styled.div`\n  /* dsaf-ignore dsaf/hardcoded-color -- brand hero backdrop tint */\n\n  color: #123456;\n`;\n',
+        ],
+        [
+          "css apply blank line waiver",
+          "r84-waive-apply.tsx",
+          'const s = css`\n  /* dsaf-ignore dsaf/tailwind-arbitrary -- custom hero padding */\n\n  @apply p-[13px];\n`;\n',
+        ],
+        [
+          "html style blank line waiver",
+          "r84-waive-style.html",
+          '<div style="\n  /* dsaf-ignore dsaf/hardcoded-color -- brand swatch token */\n\n  color: #123456;\n"></div>\n',
+        ],
+      ]) {
+        const wf = join(r72Dir, fname);
+        writeFileSync(wf, src);
+        const wRes = runGate(checker, wf, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_TW_ARBITRARY: "0" });
+        assert.equal(wRes.status, 0, `R84 #6 (${label}): expected pass, got ${wRes.stdout}`);
+      }
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)

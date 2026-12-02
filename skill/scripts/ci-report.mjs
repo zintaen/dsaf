@@ -1898,7 +1898,7 @@ function isNonJsxTypeScriptPath(filePath) {
   return /\.(?:[cm]?ts)$/i.test(String(filePath || "").trim());
 }
 
-function isNonJsxPath(filePath) {
+export function isNonJsxPath(filePath) {
   return /\.(?:[cm]?ts|css|scss|sass|less)$/i.test(String(filePath || "").trim());
 }
 
@@ -2363,7 +2363,12 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
           const inc = inspectIncompleteOpenTagPrefix(win, 0, effBraceExprs, effIsMarkupSfc);
           if (inc) {
             partialOpenExprStart = inc.exprStart === -1 ? -1 : i + inc.exprStart;
-            return { inOpenTag: true, isAttrTag: true, exprStart: partialOpenExprStart };
+            return {
+              inOpenTag: true,
+              isAttrTag: true,
+              exprStart: partialOpenExprStart,
+              isMarkupSfcNonExpr: Boolean(effIsMarkupSfc && !effBraceExprs),
+            };
           }
         }
         lastSig = "<";
@@ -2399,6 +2404,10 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
     const lineStart = rawSrc.lastIndexOf("\n", Math.max(0, pos - 1)) + 1;
     const assignLine = chars.slice(lineStart, pos).join("").trim();
     return !/^(?:export\s+)?(?:const|let|var|return)\s+[A-Za-z_$][\w$]*\s*=$/.test(assignLine);
+  };
+  isInOpenMarkup.inMarkupSfcAttrTag = (pos) => {
+    const partial = getPartialAt(pos);
+    return Boolean(partial && partial.isAttrTag && partial.exprStart === -1 && partial.isMarkupSfcNonExpr);
   };
   isInOpenMarkup.inCodeContext = (pos) => {
     getPartialAt(pos);
@@ -2797,10 +2806,12 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
       const isSchemeUrl = Boolean(schemeMatch) && inSchemeUrlCtx && i + 2 < s.length && /[A-Za-z0-9/[._~-]/.test(s[i + 2]);
       const isProtoUrlAfterEq =
         prev === "=" &&
-        /^\/\/[A-Za-z0-9._-]+\//.test(s.slice(i, i + 64)) &&
+        /^\/\/(?:[A-Za-z0-9._-]+\/|(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)+|localhost)(?::\d+)?(?=[/?#\s>]|$))/i.test(
+          s.slice(i, i + 96)
+        ) &&
         (isInOpenMarkupAt.inOpenTagAttr(i) || isHtmlAttrAssign(chars, i));
       if (!isSchemeUrl && !isProtoUrlAfterEq) {
-        if (isInOpenMarkupAt(i)) {
+        if (isInOpenMarkupAt(i) || isInOpenMarkupAt.inMarkupSfcAttrTag(i)) {
           lastSig = "/";
           i += 2;
           continue;
@@ -3262,7 +3273,7 @@ export function blankStyledTemplateCustomPropsPreservingLines(src, markupCtx = n
           continue;
         }
         if (ch === "$" && s[k + 1] === "{") {
-          const endE = findBalancedDelimEndSimple(s, k + 1, "{", "}");
+          const endE = findBalancedDelimEndSimple(sForCtx, k + 1, "{", "}", allowJsx);
           if (endE === -1 || endE >= tEnd) break;
           k = endE + 1;
           continue;
@@ -3276,7 +3287,7 @@ export function blankStyledTemplateCustomPropsPreservingLines(src, markupCtx = n
         continue;
       }
       if (ch === "$" && s[k + 1] === "{") {
-        const endE = findBalancedDelimEndSimple(s, k + 1, "{", "}");
+        const endE = findBalancedDelimEndSimple(sForCtx, k + 1, "{", "}", allowJsx);
         if (endE === -1 || endE >= tEnd) break;
         k = endE + 1;
         continue;
@@ -3305,7 +3316,7 @@ export function blankStyledTemplateCustomPropsPreservingLines(src, markupCtx = n
                   continue;
                 }
                 if (dc === "$" && s[j + 1] === "{") {
-                  const endE = findBalancedDelimEndSimple(s, j + 1, "{", "}");
+                  const endE = findBalancedDelimEndSimple(sForCtx, j + 1, "{", "}", allowJsx);
                   if (endE !== -1 && endE < tEnd) { j = endE + 1; continue; }
                 }
                 if (dc === declQuote || dc === "\n") declQuote = null;
@@ -3317,7 +3328,7 @@ export function blankStyledTemplateCustomPropsPreservingLines(src, markupCtx = n
                 continue;
               }
               if (dc === "$" && s[j + 1] === "{") {
-                const endE = findBalancedDelimEndSimple(s, j + 1, "{", "}");
+                const endE = findBalancedDelimEndSimple(sForCtx, j + 1, "{", "}", allowJsx);
                 if (endE !== -1 && endE < tEnd) { j = endE + 1; continue; }
               }
               if (dc === "/" && s[j + 1] === "*") {
@@ -4418,6 +4429,73 @@ export function findBalancedDelimEndSimple(s, openIdx, openCh, closeCh, allowJsx
   return -1;
 }
 
+export function skipJsxElementIfAllowed(s, ltIdx, endLimit = s.length, lastSig = "", minStart = 0) {
+  if (s[ltIdx] !== "<" || !isJsxStartAllowedAt(s, ltIdx, lastSig, minStart)) return -1;
+  const jsxStack = [];
+  let i = ltIdx;
+  if (s.startsWith("<>", ltIdx)) {
+    jsxStack.push("");
+    i = ltIdx + 2;
+  } else {
+    const firstTag = parseMarkupOpenTagCore(s, ltIdx, true);
+    if (!firstTag || firstTag.end > endLimit) return -1;
+    const tagLower = String(firstTag.tag || "").toLowerCase();
+    const isVoidHtml = /^[a-z]/.test(s[ltIdx + 1] || "") && VOID_HTML_TAGS.has(tagLower);
+    if (firstTag.selfClosing || isVoidHtml) return firstTag.end;
+    jsxStack.push(tagLower);
+    i = firstTag.end;
+  }
+  while (i < endLimit && jsxStack.length > 0) {
+    const ch = s[i];
+    if (ch === "{") {
+      const sub = findBalancedDelimEndSimple(s, i, "{", "}", true);
+      if (sub === -1 || sub >= endLimit) return -1;
+      i = sub + 1;
+      continue;
+    }
+    if (ch === "<" && s[i + 1] === "/") {
+      const closeM = /^<\/([A-Za-z][A-Za-z0-9_.:-]*)?\s*>/.exec(s.slice(i, Math.min(endLimit, i + 80)));
+      if (closeM) {
+        const cTag = (closeM[1] || "").toLowerCase();
+        if (!cTag) jsxStack.pop();
+        else {
+          for (let k = jsxStack.length - 1; k >= 0; k--) {
+            if (jsxStack[k] === cTag) {
+              jsxStack.length = k;
+              break;
+            }
+          }
+        }
+        i += closeM[0].length;
+        continue;
+      }
+    }
+    if (ch === "<" && s.startsWith("<!--", i)) {
+      const ce = s.indexOf("-->", i + 4);
+      if (ce === -1 || ce + 3 > endLimit) return -1;
+      i = ce + 3;
+      continue;
+    }
+    if (ch === "<") {
+      if (s.startsWith("<>", i)) {
+        jsxStack.push("");
+        i += 2;
+        continue;
+      }
+      const tagObj = parseMarkupOpenTagCore(s, i, true);
+      if (tagObj && tagObj.end <= endLimit) {
+        const tagLower = String(tagObj.tag || "").toLowerCase();
+        const isVoidHtml = /^[a-z]/.test(s[i + 1] || "") && VOID_HTML_TAGS.has(tagLower);
+        if (!tagObj.selfClosing && !isVoidHtml) jsxStack.push(tagLower);
+        i = tagObj.end;
+        continue;
+      }
+    }
+    i++;
+  }
+  return jsxStack.length === 0 ? i : -1;
+}
+
 function isCssTaggedTemplateAt(s, btIdx, minStart) {
   let gk = btIdx - 1;
   while (gk >= minStart && /\s/.test(s[gk])) gk--;
@@ -4581,6 +4659,14 @@ function copyStringLiteralsPreservingLines(s, start, end, copySpan, opts = {}) {
       lastSig = "/";
       continue;
     }
+    if (allowJsx) {
+      const jsxEnd = skipJsxElementIfAllowed(s, i, end, lastSig, start);
+      if (jsxEnd !== -1) {
+        i = jsxEnd;
+        lastSig = ">";
+        continue;
+      }
+    }
     if (ch === "`" && isCssTaggedTemplateAt(s, i, start)) {
       let tk = i + 1;
       while (tk < end) {
@@ -4589,7 +4675,7 @@ function copyStringLiteralsPreservingLines(s, start, end, copySpan, opts = {}) {
           continue;
         }
         if (s[tk] === "$" && s[tk + 1] === "{") {
-          const be = findBalancedDelimEndSimple(s, tk + 1, "{", "}");
+          const be = findBalancedDelimEndSimple(s, tk + 1, "{", "}", allowJsx);
           if (be === -1 || be >= end) {
             tk = end;
             break;
@@ -5480,7 +5566,7 @@ export function extractRealStyleBlocks(src, markupCtx = null, scanOptions = {}) 
   return blocks;
 }
 
-function walkStyleJsxJsRange(str, rangeStart, rangeEnd, onTemplate, onString, inCssQuote = false) {
+function walkStyleJsxJsRange(str, rangeStart, rangeEnd, onTemplate, onString, inCssQuote = false, allowJsx = true) {
   let i = rangeStart;
   let lastSig = "{";
   const parenStack = [];
@@ -5496,11 +5582,19 @@ function walkStyleJsxJsRange(str, rangeStart, rangeEnd, onTemplate, onString, in
       i = ce === -1 || ce + 2 > rangeEnd ? rangeEnd : ce + 2;
       continue;
     }
-    const reEnd = skipJsRegexInExpr(str, i, lastSig, rangeStart);
+    const reEnd = skipJsRegexInExpr(str, i, lastSig, rangeStart, false, allowJsx);
     if (reEnd !== -1 && reEnd <= rangeEnd) {
       lastSig = "/";
       i = reEnd;
       continue;
+    }
+    if (allowJsx) {
+      const jsxEnd = skipJsxElementIfAllowed(str, i, rangeEnd, lastSig, rangeStart);
+      if (jsxEnd !== -1) {
+        lastSig = ">";
+        i = jsxEnd;
+        continue;
+      }
     }
     if (ch === '"' || ch === "'") {
       const innerStart = i + 1;
@@ -5535,10 +5629,10 @@ function walkStyleJsxJsRange(str, rangeStart, rangeEnd, onTemplate, onString, in
             continue;
           }
           if (tc === "$" && str[k + 1] === "{") {
-            const endE = findBalancedDelimEndSimple(str, k + 1, "{", "}");
+            const endE = findBalancedDelimEndSimple(str, k + 1, "{", "}", allowJsx);
             if (endE !== -1 && endE < rangeEnd) {
               if (k > segStart) chunks.push([segStart, k]);
-              walkStyleJsxJsRange(str, k + 2, endE, onTemplate, onString, true);
+              walkStyleJsxJsRange(str, k + 2, endE, onTemplate, onString, true, allowJsx);
               k = endE + 1;
               segStart = k;
               continue;
@@ -5553,10 +5647,10 @@ function walkStyleJsxJsRange(str, rangeStart, rangeEnd, onTemplate, onString, in
           continue;
         }
         if (tc === "$" && str[k + 1] === "{") {
-          const endE = findBalancedDelimEndSimple(str, k + 1, "{", "}");
+          const endE = findBalancedDelimEndSimple(str, k + 1, "{", "}", allowJsx);
           if (endE !== -1 && endE < rangeEnd) {
             if (k > segStart) chunks.push([segStart, k]);
-            walkStyleJsxJsRange(str, k + 2, endE, onTemplate, onString, inCssQuote);
+            walkStyleJsxJsRange(str, k + 2, endE, onTemplate, onString, inCssQuote, allowJsx);
             k = endE + 1;
             segStart = k;
             continue;
@@ -5569,7 +5663,7 @@ function walkStyleJsxJsRange(str, rangeStart, rangeEnd, onTemplate, onString, in
           break;
         }
         if (tc === "/" && str[k + 1] === "*") {
-          const endC = findTemplateBlockCommentEnd(str, k, rangeEnd, true);
+          const endC = findTemplateBlockCommentEnd(str, k, rangeEnd, true, allowJsx);
           k = endC === -1 ? rangeEnd : endC;
           continue;
         }
@@ -5595,6 +5689,10 @@ function walkStyleJsxJsRange(str, rangeStart, rangeEnd, onTemplate, onString, in
 export function findStyleJsxTemplateRanges(src, markupCtx = null, scanOptions = {}) {
   const s = String(src || "");
   const out = [];
+  const allowJsx =
+    scanOptions?.allowJsx !== undefined
+      ? Boolean(scanOptions.allowJsx)
+      : !scanOptions?.isMarkupSfc && !isNonJsxPath(scanOptions?.filePath);
   for (const blk of extractRealStyleBlocks(s, markupCtx, scanOptions)) {
     if (!blk.isJsxStyle) continue;
     walkStyleJsxJsRange(
@@ -5604,7 +5702,33 @@ export function findStyleJsxTemplateRanges(src, markupCtx = null, scanOptions = 
       (btStart, btEnd) => {
         out.push({ start: btStart, end: btEnd, contentStart: btStart + 1, contentEnd: btEnd - 1 });
       },
-      () => {}
+      () => {},
+      false,
+      allowJsx
+    );
+  }
+  return out;
+}
+
+export function findStyleJsxCssStringSpans(src, markupCtx = null, scanOptions = {}) {
+  const s = String(src || "");
+  const out = [];
+  const allowJsx =
+    scanOptions?.allowJsx !== undefined
+      ? Boolean(scanOptions.allowJsx)
+      : !scanOptions?.isMarkupSfc && !isNonJsxPath(scanOptions?.filePath);
+  for (const blk of extractRealStyleBlocks(s, markupCtx, scanOptions)) {
+    if (!blk.isJsxStyle) continue;
+    walkStyleJsxJsRange(
+      s,
+      blk.bodyStart,
+      blk.bodyEnd,
+      () => {},
+      (innerStart, innerEnd, inCssQuote) => {
+        if (!inCssQuote) out.push({ start: innerStart, end: innerEnd });
+      },
+      false,
+      allowJsx
     );
   }
   return out;
@@ -5799,6 +5923,256 @@ export function isNonCallHelperDecl(src, matchIndex, openParen, closeParen, find
   return false;
 }
 
+export function extractStyledAttrsStyleValueSpans(src, argsStart, argsEnd, allowJsx = true) {
+  const s = String(src || "");
+  const spans = [];
+  const trimSpan = (s0, e0) => {
+    let l = s0;
+    let r = e0;
+    while (true) {
+      while (l < r && /\s/.test(s[l])) l++;
+      while (r > l && /\s/.test(s[r - 1])) r--;
+      const nextR = typeof stripTrailingTsCastEnd === "function" ? stripTrailingTsCastEnd(s, l, r) : r;
+      if (nextR !== r) {
+        r = nextR;
+        continue;
+      }
+      if (l < r && s[l] === "(" && findBalancedDelimEndSimple(s, l, "(", ")", allowJsx) === r - 1) {
+        l++;
+        r--;
+        continue;
+      }
+      break;
+    }
+    return [l, r];
+  };
+  const splitTop = (s0, e0, sepChar) => {
+    const parts = [];
+    let curS = s0;
+    let p = 0;
+    let b = 0;
+    let br = 0;
+    let q = null;
+    let ls = "";
+    const pStack = [];
+    for (let k = s0; k < e0; k++) {
+      const kc = s[k];
+      if (q) {
+        if (kc === "\\" && k + 1 < e0) { k++; continue; }
+        if (q === "`" && kc === "$" && k + 1 < e0 && s[k + 1] === "{") {
+          const se = findBalancedDelimEndSimple(s, k + 1, "{", "}", allowJsx);
+          if (se !== -1 && se < e0) { ls = "}"; k = se; continue; }
+        }
+        if (kc === q || (q !== "`" && kc === "\n")) { q = null; ls = kc; }
+        continue;
+      }
+      const reEnd = skipJsRegexInExpr(s, k, ls, s0, false, allowJsx);
+      if (reEnd !== -1 && reEnd <= e0) { ls = "/"; k = reEnd - 1; continue; }
+      if (kc === '"' || kc === "'" || kc === "`") q = kc;
+      else if (kc === "(") {
+        pStack.push(isCtrlParenBefore(s.slice(Math.max(s0, k - 32), k)));
+        p++;
+        ls = "(";
+      } else if (kc === ")") {
+        p = Math.max(0, p - 1);
+        ls = pStack.length > 0 && pStack.pop() ? "control)" : ")";
+      } else if (kc === "[") { b++; ls = "["; }
+      else if (kc === "]") { b = Math.max(0, b - 1); ls = "]"; }
+      else if (kc === "{") { br++; ls = "{"; }
+      else if (kc === "}") { br = Math.max(0, br - 1); ls = "}"; }
+      else if (kc === sepChar && p === 0 && b === 0 && br === 0) {
+        parts.push([curS, k]);
+        curS = k + 1;
+        ls = kc;
+      } else if (!/\s/.test(kc)) {
+        ls = kc;
+      }
+    }
+    parts.push([curS, e0]);
+    return parts;
+  };
+  const findArrow = (s0, e0) => {
+    let p = 0;
+    let b = 0;
+    let br = 0;
+    let q = null;
+    let ls = "";
+    for (let k = s0; k < e0 - 1; k++) {
+      const kc = s[k];
+      if (q) {
+        if (kc === "\\" && k + 1 < e0) { k++; continue; }
+        if (q === "`" && kc === "$" && k + 1 < e0 && s[k + 1] === "{") {
+          const se = findBalancedDelimEndSimple(s, k + 1, "{", "}", allowJsx);
+          if (se !== -1 && se < e0) { ls = "}"; k = se; continue; }
+        }
+        if (kc === q || (q !== "`" && kc === "\n")) { q = null; ls = kc; }
+        continue;
+      }
+      const reEnd = skipJsRegexInExpr(s, k, ls, s0, false, allowJsx);
+      if (reEnd !== -1 && reEnd <= e0) { ls = "/"; k = reEnd - 1; continue; }
+      if (kc === '"' || kc === "'" || kc === "`") q = kc;
+      else if (kc === "(") { p++; ls = "("; }
+      else if (kc === ")") { p = Math.max(0, p - 1); ls = ")"; }
+      else if (kc === "[") { b++; ls = "["; }
+      else if (kc === "]") { b = Math.max(0, b - 1); ls = "]"; }
+      else if (kc === "{") { br++; ls = "{"; }
+      else if (kc === "}") { br = Math.max(0, br - 1); ls = "}"; }
+      else if (kc === "=" && s[k + 1] === ">" && p === 0 && b === 0 && br === 0) return k;
+      else if (!/\s/.test(kc)) ls = kc;
+    }
+    return -1;
+  };
+  const collectBlockReturns = (bs0, be0) => {
+    const ret = [];
+    let p = 0;
+    let b = 0;
+    let br = 0;
+    let q = null;
+    let ls = "";
+    for (let k = bs0; k < be0; k++) {
+      const kc = s[k];
+      if (q) {
+        if (kc === "\\" && k + 1 < be0) { k++; continue; }
+        if (q === "`" && kc === "$" && k + 1 < be0 && s[k + 1] === "{") {
+          const se = findBalancedDelimEndSimple(s, k + 1, "{", "}", allowJsx);
+          if (se !== -1 && se < be0) { ls = "}"; k = se; continue; }
+        }
+        if (kc === q || (q !== "`" && kc === "\n")) { q = null; ls = kc; }
+        continue;
+      }
+      const reEnd = skipJsRegexInExpr(s, k, ls, bs0, false, allowJsx);
+      if (reEnd !== -1 && reEnd <= be0) { ls = "/"; k = reEnd - 1; continue; }
+      if (kc === '"' || kc === "'" || kc === "`") q = kc;
+      else if (kc === "(") { p++; ls = "("; }
+      else if (kc === ")") { p = Math.max(0, p - 1); ls = ")"; }
+      else if (kc === "[") { b++; ls = "["; }
+      else if (kc === "]") { b = Math.max(0, b - 1); ls = "]"; }
+      else if (kc === "{") { br++; ls = "{"; }
+      else if (kc === "}") { br = Math.max(0, br - 1); ls = "}"; }
+      else if (
+        p === 0 && b === 0 && br === 0 &&
+        kc === "r" &&
+        (k === bs0 || !/[A-Za-z0-9_$]/.test(s[k - 1])) &&
+        /^return(?![A-Za-z0-9_$])/.test(s.slice(k, Math.min(be0, k + 8)))
+      ) {
+        const rs = k + 6;
+        let rp = 0;
+        let rb = 0;
+        let rbr = 0;
+        let rq = null;
+        let rls = "return";
+        let ek = rs;
+        while (ek < be0) {
+          const rc = s[ek];
+          if (rq) {
+            if (rc === "\\" && ek + 1 < be0) { ek += 2; continue; }
+            if (rq === "`" && rc === "$" && ek + 1 < be0 && s[ek + 1] === "{") {
+              const se = findBalancedDelimEndSimple(s, ek + 1, "{", "}", allowJsx);
+              if (se !== -1 && se < be0) { rls = "}"; ek = se + 1; continue; }
+            }
+            if (rc === rq || (rq !== "`" && rc === "\n")) { rq = null; rls = rc; }
+            ek++;
+            continue;
+          }
+          const rre = skipJsRegexInExpr(s, ek, rls, rs, false, allowJsx);
+          if (rre !== -1 && rre <= be0) { rls = "/"; ek = rre; continue; }
+          if (rc === '"' || rc === "'" || rc === "`") rq = rc;
+          else if (rc === "(") { rp++; rls = "("; }
+          else if (rc === ")") { if (rp === 0 && rb === 0 && rbr === 0) break; rp--; rls = ")"; }
+          else if (rc === "[") { rb++; rls = "["; }
+          else if (rc === "]") { if (rb === 0 && rp === 0 && rbr === 0) break; rb--; rls = "]"; }
+          else if (rc === "{") { rbr++; rls = "{"; }
+          else if (rc === "}") { if (rbr === 0 && rp === 0 && rb === 0) break; rbr--; rls = "}"; }
+          else if (rc === ";" && rp === 0 && rb === 0 && rbr === 0) break;
+          else if (!/\s/.test(rc)) rls = rc;
+          ek++;
+        }
+        ret.push([rs, ek]);
+        k = ek;
+        ls = ";";
+        continue;
+      } else if (!/\s/.test(kc)) {
+        ls = kc;
+      }
+    }
+    return ret;
+  };
+  const visit = (s0, e0) => {
+    const [l, r] = trimSpan(s0, e0);
+    if (l >= r) return;
+    const arr = findArrow(l, r);
+    if (arr !== -1) {
+      const [bl, br] = trimSpan(arr + 2, r);
+      if (bl < br && s[bl] === "{" && findBalancedDelimEndSimple(s, bl, "{", "}", allowJsx) === br - 1) {
+        for (const [rs, re] of collectBlockReturns(bl + 1, br - 1)) visit(rs, re);
+      } else {
+        visit(arr + 2, r);
+      }
+      return;
+    }
+    if (s[l] === "{" && findBalancedDelimEndSimple(s, l, "{", "}", allowJsx) === r - 1) {
+      for (const [ps, pe] of splitTop(l + 1, r - 1, ",")) {
+        const colParts = splitTop(ps, pe, ":");
+        if (colParts.length < 2) continue;
+        let rawK = s.slice(colParts[0][0], colParts[0][1]).trim();
+        if (rawK.startsWith("[") && rawK.endsWith("]")) rawK = rawK.slice(1, -1).trim();
+        if ((rawK.startsWith('"') && rawK.endsWith('"')) || (rawK.startsWith("'") && rawK.endsWith("'")) || (rawK.startsWith("`") && rawK.endsWith("`"))) {
+          rawK = rawK.slice(1, -1).trim();
+        }
+        if (/^(?:style|sx|css)$/i.test(rawK)) {
+          spans.push([colParts[0][1] + 1, pe]);
+        }
+      }
+      return;
+    }
+    let p = 0;
+    let b = 0;
+    let br = 0;
+    let q = null;
+    let ls = "";
+    let qPos = -1;
+    let cPos = -1;
+    let qd = 0;
+    const splits = [];
+    for (let k = l; k < r; k++) {
+      const kc = s[k];
+      if (q) {
+        if (kc === "\\" && k + 1 < r) { k++; continue; }
+        if (q === "`" && kc === "$" && k + 1 < r && s[k + 1] === "{") {
+          const se = findBalancedDelimEndSimple(s, k + 1, "{", "}", allowJsx);
+          if (se !== -1 && se < r) { ls = "}"; k = se; continue; }
+        }
+        if (kc === q || (q !== "`" && kc === "\n")) { q = null; ls = kc; }
+        continue;
+      }
+      const reEnd = skipJsRegexInExpr(s, k, ls, l, false, allowJsx);
+      if (reEnd !== -1 && reEnd <= r) { ls = "/"; k = reEnd - 1; continue; }
+      if (kc === '"' || kc === "'" || kc === "`") q = kc;
+      else if (kc === "(") { p++; ls = "("; }
+      else if (kc === ")") { p = Math.max(0, p - 1); ls = ")"; }
+      else if (kc === "[") { b++; ls = "["; }
+      else if (kc === "]") { b = Math.max(0, b - 1); ls = "]"; }
+      else if (kc === "{") { br++; ls = "{"; }
+      else if (kc === "}") { br = Math.max(0, br - 1); ls = "}"; }
+      else if (p === 0 && b === 0 && br === 0) {
+        if (kc === "?" && s[k + 1] === "?" && k + 1 < r) { splits.push(k); k++; ls = "?"; }
+        else if (kc === "?" && s[k + 1] !== "?" && s[k + 1] !== ".") { if (qPos === -1) qPos = k; qd++; ls = "?"; }
+        else if (kc === ":" && qd > 0) { qd--; if (qd === 0) { cPos = k; break; } ls = ":"; }
+        else if (((kc === "&" && s[k + 1] === "&") || (kc === "|" && s[k + 1] === "|")) && k + 1 < r) { splits.push(k); k++; ls = kc; }
+        else if (!/\s/.test(kc)) ls = kc;
+      } else if (!/\s/.test(kc)) ls = kc;
+    }
+    if (qPos !== -1 && cPos !== -1) { visit(qPos + 1, cPos); visit(cPos + 1, r); }
+    else if (splits.length > 0) {
+      let cs = l;
+      for (const op of splits) { visit(cs, op); cs = op + 2; }
+      visit(cs, r);
+    }
+  };
+  for (const [as0, ae0] of splitTop(argsStart, argsEnd, ",")) visit(as0, ae0);
+  return spans;
+}
+
 export function extractImportantStyleSurfacePreservingLines(surface, isStyle, options = {}) {
   const s = String(surface || "");
   if (isStyle) {
@@ -5921,15 +6295,20 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
     const innerEnd = innerStart + val.length;
     copyCssSpanMasked(innerStart, innerEnd);
   }
+  const allowJsxInSurface =
+    options?.allowJsx !== undefined
+      ? Boolean(options.allowJsx)
+      : !options?.isMarkupSfc && !isNonJsxPath(options?.filePath);
+  const tplCopyOpts = { statefulCssQuotes: true, allowJsx: allowJsxInSurface };
   for (const m of sForCtx.matchAll(/(?<![a-zA-Z0-9_-])(?:style(?::(?:--[a-zA-Z0-9_-]+|[a-z][a-z0-9-]*)(?<imp>\|important)?)?|sx|css)\s*=\s*\{/gi)) {
     const propHead = m[0].slice(0, m[0].search(/[\s=:]/));
     if (/^(?:sx|css)$/i.test(propHead) && propHead !== propHead.toLowerCase()) continue;
     if (!inRealTagAttrNamePos(m.index)) continue;
     copyDirectiveImportant(m);
     const openOuter = sForCtx.indexOf("{", m.index);
-    const closeOuter = findBalancedDelimEndSimple(sForCtx, openOuter, "{", "}");
+    const closeOuter = findBalancedDelimEndSimple(sForCtx, openOuter, "{", "}", allowJsxInSurface);
     if (closeOuter !== -1) {
-      copyStringLiteralsPreservingLines(sForCtx, openOuter + 1, closeOuter, copyCssSpanMasked, { statefulCssQuotes: true });
+      copyStringLiteralsPreservingLines(sForCtx, openOuter + 1, closeOuter, copyCssSpanMasked, tplCopyOpts);
     }
   }
   for (const m of sForCtx.matchAll(/(?<![a-zA-Z0-9_-])style:(?:--[a-zA-Z0-9_-]+|[a-z][a-z0-9-]*)(?<imp>\|important)(?=\s*(?:[\s/>]|$))/gi)) {
@@ -5939,11 +6318,6 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
   const skipTsGenericArgs = (startCur) => {
     return skipTsGenericArgsInSrc(sForCtx, startCur);
   };
-  const allowJsxInSurface =
-    options?.allowJsx !== undefined
-      ? Boolean(options.allowJsx)
-      : !options?.isMarkupSfc && !isNonJsxPath(options?.filePath);
-  const tplCopyOpts = { statefulCssQuotes: true, allowJsx: allowJsxInSurface };
   for (const m of sForCtx.matchAll(/(?<![a-zA-Z0-9_$.])(?:styled\b|\bcss\b|\bcreateGlobalStyle\b|\bkeyframes\b)\s*/g)) {
     if (
       inSpans(m.index, ctx.proseSpans) ||
@@ -5969,7 +6343,7 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
         if (!brkM) continue;
         cur += brkM[0].length;
       } else if (sForCtx[cur] === "(") {
-        const endStyledArg = findBalancedDelimEndSimple(sForCtx, cur, "(", ")");
+        const endStyledArg = findBalancedDelimEndSimple(sForCtx, cur, "(", ")", allowJsxInSurface);
         if (endStyledArg === -1) continue;
         cur = endStyledArg + 1;
         while (cur < sForCtx.length && /\s/.test(sForCtx[cur])) cur++;
@@ -5983,6 +6357,7 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
       cur = gInter.cur;
       const chainM = /^\s*\.(?:attrs|withConfig)\b\s*/.exec(sForCtx.slice(cur, cur + 64));
       if (!chainM) break;
+      const isAttrsChain = /^\s*\.attrs\b/.test(chainM[0]);
       cur += chainM[0].length;
       const gRes = skipTsGenericArgs(cur);
       if (!gRes.ok) {
@@ -5991,12 +6366,16 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
       }
       cur = gRes.cur;
       if (sForCtx[cur] === "(") {
-        const endChainParen = findBalancedDelimEndSimple(sForCtx, cur, "(", ")");
+        const endChainParen = findBalancedDelimEndSimple(sForCtx, cur, "(", ")", allowJsxInSurface);
         if (endChainParen === -1) {
           cur = -1;
           break;
         }
-        copyStringLiteralsPreservingLines(sForCtx, cur + 1, endChainParen, copyCssSpanMasked, tplCopyOpts);
+        if (isAttrsChain) {
+          for (const [vs, ve] of extractStyledAttrsStyleValueSpans(sForCtx, cur + 1, endChainParen, allowJsxInSurface)) {
+            copyStringLiteralsPreservingLines(sForCtx, vs, ve, copyCssSpanMasked, tplCopyOpts);
+          }
+        }
         cur = endChainParen + 1;
         while (cur < sForCtx.length && /\s/.test(sForCtx[cur])) cur++;
       }
@@ -6006,7 +6385,7 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
     if (!gRes.ok) continue;
     cur = gRes.cur;
     if (sForCtx[cur] === "(") {
-      const endObjCall = findBalancedDelimEndSimple(sForCtx, cur, "(", ")");
+      const endObjCall = findBalancedDelimEndSimple(sForCtx, cur, "(", ")", allowJsxInSurface);
       if (endObjCall !== -1 && !(isBareHelper && isNonCallHelperDecl(sForCtx, m.index, cur, endObjCall))) {
         copyStringLiteralsPreservingLines(sForCtx, cur + 1, endObjCall, copyCssSpanMasked, tplCopyOpts);
       }
@@ -6031,7 +6410,7 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
         continue;
       }
       if (ch === "$" && sForCtx[i + 1] === "{") {
-        const endExpr = findBalancedDelimEndSimple(sForCtx, i + 1, "{", "}");
+        const endExpr = findBalancedDelimEndSimple(sForCtx, i + 1, "{", "}", allowJsxInSurface);
         if (endExpr === -1) break;
         if (!cssQuote) {
           copyStringLiteralsPreservingLines(sForCtx, i + 2, endExpr, copyCssSpanMasked, tplCopyOpts);
@@ -6043,7 +6422,7 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
       if (cssQuote) {
         if (ch === cssQuote || ch === "\n") cssQuote = null;
       } else if (ch === "/" && sForCtx[i + 1] === "*") {
-        const endC = findTemplateBlockCommentEnd(sForCtx, i, sForCtx.length, true);
+        const endC = findTemplateBlockCommentEnd(sForCtx, i, sForCtx.length, true, allowJsxInSurface);
         i = endC === -1 ? sForCtx.length : endC;
         continue;
       } else if (ch === '"' || ch === "'") {
@@ -6068,7 +6447,7 @@ function advanceTemplateEscapeOutsideQuote(s, idx, end) {
   return idx + (bs % 2 === 1 && idx + bs < end ? bs + 1 : bs);
 }
 
-function findTemplateBlockCommentEnd(s, startIdx, endLimit = s.length, stopAtBacktick = false) {
+function findTemplateBlockCommentEnd(s, startIdx, endLimit = s.length, stopAtBacktick = false, allowJsx = true) {
   let ci = startIdx + 2;
   while (ci < endLimit) {
     if (s[ci] === "\\") {
@@ -6083,7 +6462,7 @@ function findTemplateBlockCommentEnd(s, startIdx, endLimit = s.length, stopAtBac
       continue;
     }
     if (s[ci] === "$" && s[ci + 1] === "{") {
-      const endE = findBalancedDelimEndSimple(s, ci + 1, "{", "}");
+      const endE = findBalancedDelimEndSimple(s, ci + 1, "{", "}", allowJsx);
       if (endE === -1 || endE >= endLimit) return -1;
       ci = endE + 1;
       continue;
@@ -6098,7 +6477,7 @@ function findTemplateBlockCommentEnd(s, startIdx, endLimit = s.length, stopAtBac
   return -1;
 }
 
-export function stripCssCommentsInTemplatePreservingLines(tplText) {
+export function stripCssCommentsInTemplatePreservingLines(tplText, allowJsx = true) {
   const s = String(tplText || "");
   const chars = s.split("");
   let cssQ = null;
@@ -6111,7 +6490,7 @@ export function stripCssCommentsInTemplatePreservingLines(tplText) {
         continue;
       }
       if (ch === "$" && s[i + 1] === "{") {
-        const endE = findBalancedDelimEndSimple(s, i + 1, "{", "}");
+        const endE = findBalancedDelimEndSimple(s, i + 1, "{", "}", allowJsx);
         if (endE !== -1) {
           i = endE;
           continue;
@@ -6125,7 +6504,7 @@ export function stripCssCommentsInTemplatePreservingLines(tplText) {
       continue;
     }
     if (ch === "$" && s[i + 1] === "{") {
-      const endE = findBalancedDelimEndSimple(s, i + 1, "{", "}");
+      const endE = findBalancedDelimEndSimple(s, i + 1, "{", "}", allowJsx);
       if (endE !== -1) {
         i = endE;
         continue;
@@ -6136,7 +6515,7 @@ export function stripCssCommentsInTemplatePreservingLines(tplText) {
       continue;
     }
     if (ch === "/" && s[i + 1] === "*") {
-      const endC = findTemplateBlockCommentEnd(s, i, s.length, false);
+      const endC = findTemplateBlockCommentEnd(s, i, s.length, false, allowJsx);
       const stopC = endC === -1 ? s.length : endC;
       maskRangePreservingLines(chars, i, stopC);
       i = stopC - 1;
@@ -6145,7 +6524,7 @@ export function stripCssCommentsInTemplatePreservingLines(tplText) {
   return chars.join("");
 }
 
-export function maskCssQuotedStringsInTemplatePreservingLines(tplText, fillChar = " ") {
+export function maskCssQuotedStringsInTemplatePreservingLines(tplText, fillChar = " ", allowJsx = true) {
   const s = String(tplText || "");
   const chars = s.split("");
   const fill = String(fillChar || " ")[0] || " ";
@@ -6162,7 +6541,7 @@ export function maskCssQuotedStringsInTemplatePreservingLines(tplText, fillChar 
         continue;
       }
       if (ch === "$" && s[i + 1] === "{") {
-        const endE = findBalancedDelimEndSimple(s, i + 1, "{", "}");
+        const endE = findBalancedDelimEndSimple(s, i + 1, "{", "}", allowJsx);
         if (endE !== -1) {
           i = endE;
           continue;
@@ -6181,7 +6560,7 @@ export function maskCssQuotedStringsInTemplatePreservingLines(tplText, fillChar 
       continue;
     }
     if (ch === "$" && s[i + 1] === "{") {
-      const endE = findBalancedDelimEndSimple(s, i + 1, "{", "}");
+      const endE = findBalancedDelimEndSimple(s, i + 1, "{", "}", allowJsx);
       if (endE !== -1) {
         i = endE;
         continue;
@@ -6196,8 +6575,13 @@ export function maskCssQuotedStringsInTemplatePreservingLines(tplText, fillChar 
 }
 
 export function findCssInJsTemplateRanges(src, markupCtx = null, scanOptions = {}) {
-  const s = String(src || "");
+  const rawS = String(src || "");
+  const s = markupCtx ? rawS : stripCommentsPreservingLines(rawS, scanOptions || {});
   const ctx = markupCtx || scanMarkupContexts(s, scanOptions);
+  const allowJsx =
+    scanOptions?.allowJsx !== undefined
+      ? Boolean(scanOptions.allowJsx)
+      : !scanOptions?.isMarkupSfc && !isNonJsxPath(scanOptions?.filePath);
   const inSpans = (idx, spans) => Array.isArray(spans) && spans.some(([a, b]) => idx >= a && idx < b);
   const inAttrVal = (idx) =>
     ctx.openTags.some((tag) => idx > tag.start && idx < tag.end && tag.attrValueSpans.some(([as, ae]) => idx >= as && idx < ae));
@@ -6227,7 +6611,7 @@ export function findCssInJsTemplateRanges(src, markupCtx = null, scanOptions = {
         if (!brkM) continue;
         cur += brkM[0].length;
       } else if (s[cur] === "(") {
-        const endP = findBalancedDelimEndSimple(s, cur, "(", ")");
+        const endP = findBalancedDelimEndSimple(s, cur, "(", ")", allowJsx);
         if (endP === -1) continue;
         cur = endP + 1;
         while (cur < s.length && /\s/.test(s[cur])) cur++;
@@ -6246,7 +6630,7 @@ export function findCssInJsTemplateRanges(src, markupCtx = null, scanOptions = {
       if (!gC.ok) { cur = -1; break; }
       cur = gC.cur;
       if (s[cur] === "(") {
-        const endC = findBalancedDelimEndSimple(s, cur, "(", ")");
+        const endC = findBalancedDelimEndSimple(s, cur, "(", ")", allowJsx);
         if (endC === -1) { cur = -1; break; }
         cur = endC + 1;
         while (cur < s.length && /\s/.test(s[cur])) cur++;
@@ -6263,7 +6647,7 @@ export function findCssInJsTemplateRanges(src, markupCtx = null, scanOptions = {
       const ch = s[ti];
       if (ch === "\\" && ti + 1 < s.length) { ti += 2; continue; }
       if (ch === "$" && s[ti + 1] === "{") {
-        const endE = findBalancedDelimEndSimple(s, ti + 1, "{", "}");
+        const endE = findBalancedDelimEndSimple(s, ti + 1, "{", "}", allowJsx);
         if (endE === -1) break;
         ti = endE + 1;
         continue;
@@ -7807,6 +8191,11 @@ export function parseInlineIgnores(raw, options = {}) {
     seenStrStarts.add(start);
     cssStrRanges.push({ start, end, isSvelte, isJsString });
   };
+  if (!isCssOnlyFile) {
+    for (const sr of findStyleJsxCssStringSpans(cleaned, parsedMarkupCtx, sfcScanOpts)) {
+      addStrRange(sr.start, sr.end, { isSvelte: false, isJsString: true });
+    }
+  }
   const collectCssStyleRangesInJsExpr = (exprSrc, exprStart, exprEnd, baseOffset = 0, allowJsxSub = allowJsxBraces) => {
     const scanSpan = (s0, e0) => {
       let k = s0;
@@ -7823,6 +8212,14 @@ export function parseInlineIgnores(raw, options = {}) {
           k = reEnd;
           lastSig = "/";
           continue;
+        }
+        if (allowJsxSub) {
+          const jsxEnd = skipJsxElementIfAllowed(exprSrc, k, e0, lastSig, s0);
+          if (jsxEnd !== -1) {
+            k = jsxEnd;
+            lastSig = ">";
+            continue;
+          }
         }
         if (ch === '"' || ch === "'") {
           let ek = k + 1;
@@ -7929,7 +8326,7 @@ export function parseInlineIgnores(raw, options = {}) {
           if (!brkM) continue;
           cur += brkM[0].length;
         } else if (cleaned[cur] === "(") {
-          const endP = findBalancedDelimEndSimple(cleaned, cur, "(", ")");
+          const endP = findBalancedDelimEndSimple(cleaned, cur, "(", ")", allowJsxBraces);
           if (endP === -1) continue;
           cur = endP + 1;
           while (cur < cleaned.length && /\s/.test(cleaned[cur])) cur++;
@@ -7943,14 +8340,19 @@ export function parseInlineIgnores(raw, options = {}) {
         cur = gInter.cur;
         const chainM = /^\s*\.(?:attrs|withConfig)\b\s*/.exec(cleaned.slice(cur, cur + 64));
         if (!chainM) break;
+        const isAttrsChain = /^\s*\.attrs\b/.test(chainM[0]);
         cur += chainM[0].length;
         const gC = skipTsGenericArgsInSrc(cleaned, cur);
         if (!gC.ok) { cur = -1; break; }
         cur = gC.cur;
         if (cleaned[cur] === "(") {
-          const endC = findBalancedDelimEndSimple(cleaned, cur, "(", ")");
+          const endC = findBalancedDelimEndSimple(cleaned, cur, "(", ")", allowJsxBraces);
           if (endC === -1) { cur = -1; break; }
-          collectCssStyleRangesInJsExpr(cleaned, cur + 1, endC, 0);
+          if (isAttrsChain) {
+            for (const [vs, ve] of extractStyledAttrsStyleValueSpans(cleaned, cur + 1, endC, allowJsxBraces)) {
+              collectCssStyleRangesInJsExpr(cleaned, vs, ve, 0);
+            }
+          }
           cur = endC + 1;
           while (cur < cleaned.length && /\s/.test(cleaned[cur])) cur++;
         }
@@ -7960,7 +8362,7 @@ export function parseInlineIgnores(raw, options = {}) {
       if (!gT.ok) continue;
       cur = gT.cur;
       if (cleaned[cur] === "(") {
-        const endObjCall = findBalancedDelimEndSimple(cleaned, cur, "(", ")");
+        const endObjCall = findBalancedDelimEndSimple(cleaned, cur, "(", ")", allowJsxBraces);
         if (endObjCall !== -1 && !(isBareHelper && isNonCallHelperDecl(cleaned, m.index, cur, endObjCall))) {
           collectCssStyleRangesInJsExpr(cleaned, cur + 1, endObjCall, 0);
         }
@@ -8053,7 +8455,7 @@ export function parseInlineIgnores(raw, options = {}) {
           continue;
         }
         if (ch === "$" && cleaned[p + 1] === "{") {
-          const endE = findBalancedDelimEndSimple(cleaned, p + 1, "{", "}");
+          const endE = findBalancedDelimEndSimple(cleaned, p + 1, "{", "}", allowJsxBraces);
           if (endE !== -1 && endE < tr.contentEnd) {
             p = endE + 1;
             continue;
@@ -8068,7 +8470,7 @@ export function parseInlineIgnores(raw, options = {}) {
         continue;
       }
       if (ch === "$" && cleaned[p + 1] === "{") {
-        const endE = findBalancedDelimEndSimple(cleaned, p + 1, "{", "}");
+        const endE = findBalancedDelimEndSimple(cleaned, p + 1, "{", "}", allowJsxBraces);
         if (endE !== -1 && endE < tr.contentEnd) {
           p = endE + 1;
           continue;
@@ -8080,7 +8482,7 @@ export function parseInlineIgnores(raw, options = {}) {
         continue;
       }
       if (ch === "/" && cleaned[p + 1] === "*") {
-        const cStop = findTemplateBlockCommentEnd(cleaned, p, tr.contentEnd, false);
+        const cStop = findTemplateBlockCommentEnd(cleaned, p, tr.contentEnd, false, allowJsxBraces);
         if (cStop !== -1) {
           if (!seenStarts.has(p)) {
             seenStarts.add(p);
@@ -12205,6 +12607,52 @@ function runSelfTest() {
       const r83Waivers = parseInlineIgnores(r83ChainSrc, { filePath: "r83.tsx" });
       assert.equal(r83Waivers.length, 1, "R83 #3: inline waiver inside styled.div<T>.attrs(...) template must be parsed");
       assert.equal(r83Waivers[0].targetLine, 6);
+
+      // Round 84: HIGH-1 (allowJsx inside styled/sx/style-jsx), MEDIUM-1 (<style jsx>{"..."} & dangerouslySetInnerHTML), MEDIUM-2 (href=//host), LOW-1 (findCssInJsTemplateRanges comments), #5 (.attrs/.withConfig)
+      const r84Btn = [
+        "const Btn = styled((p) => <button {...p}>Don't click</button>)`",
+        "  /* dsaf-ignore dsaf/important-override -- legacy specificity override */",
+        "  color: #ff00aa !important;",
+        "`;",
+        "",
+      ].join("\n");
+      assert.equal(findCssInJsTemplateRanges(r84Btn, null, { filePath: "Btn.tsx" }).length, 1);
+      assert.match(extractImportantStyleSurfacePreservingLines(r84Btn, false, { filePath: "Btn.tsx" }), /#ff00aa !important/);
+      assert.equal(parseInlineIgnores(r84Btn, { filePath: "Btn.tsx" }).length, 1);
+
+      const r84CmtTpl = "/* const Ghost = styled.div`color: #111 !important;`; */\nconst Real = styled.div`color: #222;`;\n";
+      assert.equal(findCssInJsTemplateRanges(r84CmtTpl, null, { filePath: "Real.tsx" }).length, 1);
+
+      const r84StrWaivers = [
+        'export const Sx = () => <style jsx>{"/* dsaf-ignore dsaf/important-override -- third-party CSS injection */\\n.a { color: #ff00aa !important; }"}</style>;',
+        'export const Dg = () => <style dangerouslySetInnerHTML={{ __html: "/* dsaf-ignore dsaf/hardcoded-color -- brand hero token exception */\\n.b { color: #112233; }" }} />;',
+        "",
+      ].join("\n");
+      const r84StrRes = parseInlineIgnores(r84StrWaivers, { filePath: "R84Str.tsx" });
+      assert.equal(r84StrRes.length, 2, `R84 M1: expected 2 inline waivers, got ${JSON.stringify(r84StrRes)}`);
+
+      const r84ProtoUrl = '<link rel=dns-prefetch href=//cdn.example.com><!-- dsaf-ignore dsaf/important-override -- legacy override -->\n<div style="color: #ff00aa !important;">hi</div>\n';
+      for (const fp of ["r84.html", "r84.vue"]) {
+        const w = parseInlineIgnores(r84ProtoUrl, { filePath: fp });
+        assert.equal(w.length, 1, `R84 M2 (${fp}): unquoted //host must not strip following comment`);
+      }
+      const r84ProtoStripped = stripCommentsPreservingLines('<link rel=dns-prefetch href=//cdn.example.com><button style="outline: none">X</button>\n', { isMarkupSfc: true, braceExprs: false, filePath: "r84.html" });
+      assert.ok(r84ProtoStripped.includes('<button style="outline: none">X</button>'));
+
+      const r84SxImp = extractImportantStyleSurfacePreservingLines('<div sx={{ icon: <span>Don\'t !important</span>, color: "#ff00aa !important" }} />\n', false, { filePath: "X.tsx" });
+      assert.equal((r84SxImp.match(/!\s*important/g) || []).length, 1);
+      assert.ok(!r84SxImp.includes("</span>"));
+
+      const r84JsxFragClean = cleanStyleBlockTextPreservingLines("{`\n  ${() => <><span>Don't</span><span>It's ok</span></>}\n  .real { outline: none; }\n`}", true);
+      assert.ok(!r84JsxFragClean.includes("</span>") && r84JsxFragClean.includes(".real { outline: none; }"));
+
+      const r84NonStyleAttrs = [
+        'const L = styled.a.attrs({ href: "/* dsaf-ignore dsaf/important-override -- fake waiver */", title: "#112233 !important" })`color: inherit;`;',
+        'const W = styled.div.withConfig({ displayName: "#112233 !important" })`color: inherit;`;',
+        "",
+      ].join("\n");
+      assert.equal(parseInlineIgnores(r84NonStyleAttrs, { filePath: "r84-attrs.tsx" }).length, 0);
+      assert.doesNotMatch(extractImportantStyleSurfacePreservingLines(r84NonStyleAttrs, false, { filePath: "r84-attrs.tsx" }), /!important/);
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

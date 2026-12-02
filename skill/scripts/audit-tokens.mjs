@@ -28,12 +28,14 @@ import {
   computeMarkupJsOuterStringSpans,
   extractImportantStyleSurfacePreservingLines,
   extractRealStyleBlocks,
+  findBalancedDelimEndSimple,
   findHardcodedColorFunctions,
   findSvelteStyleDirectives,
   findSvgBlockRanges,
   formatGithubAnnotations,
   formatSarif,
   isDirectCliEntry,
+  isNonJsxPath,
   isRealOpenTagAttrPos,
   isTokenizedColorFn,
   isTokenizedTwArbitraryColor,
@@ -48,6 +50,7 @@ import {
   offsetToLine,
   scanMarkupContexts,
   skipJsRegexInExpr,
+  skipJsxElementIfAllowed,
   stripCommentsPreservingLines,
   stripCssCommentsInTemplatePreservingLines,
   stripRawCssCommentsPreservingLines,
@@ -748,6 +751,35 @@ function collectRefsInValue(val, byPath) {
   return collectRefsWithModeHints(val, byPath, null).map((e) => e.target);
 }
 
+const splitCamelDtcg = (str) =>
+  String(str || "")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1-$2")
+    .replace(/([a-z0-9])([A-Z])/g, "$1-$2")
+    .toLowerCase();
+const DTCG_ON_ROLE_RE =
+  /(?:^|[._-])on[-_]([a-z0-9-]+?)(?:\.|$)|(?:^|[._-])on(primary|secondary|accent|brand|danger|error|warning|success|info|surface|background|bg|card|panel|inverse|dark|light)(?:\.|$)/;
+const DTCG_LEAF_MODE_PARENT_RE =
+  /(?:^|[._-])(?:bg|background|surface|canvas|card|panel|text|fg|foreground|ink|border|stroke|outline|ring|divider|shadow|icon|theme|mode)(?:\d+)?(?:$|[._-])/;
+
+function findThemeModeSegIndex(tok, byPath) {
+  if (!tok || !tok.path) return -1;
+  const parts = String(tok.path).split(".");
+  const lowerPaths = getLowerTokenPathSet(byPath);
+  return parts.findIndex((seg, sIdx) => {
+    const low = seg.toLowerCase();
+    if (low !== "light" && low !== "dark") return false;
+    if (sIdx < parts.length - 1) return true;
+    const tokType = String(tok.type || "").toLowerCase();
+    if (NON_THEME_DTCG_LEAF_TYPES.has(tokType)) return false;
+    const parentPath = splitCamelDtcg(parts.slice(0, sIdx).join("."));
+    if (parentPath && !DTCG_LEAF_MODE_PARENT_RE.test(parentPath) && !DTCG_ON_ROLE_RE.test(parentPath)) {
+      return false;
+    }
+    const opp = low === "light" ? "dark" : "light";
+    return lowerPaths.has([...parts.slice(0, sIdx), opp].join(".").toLowerCase());
+  });
+}
+
 export function validateDtcgTokens(source) {
   const tokens = Array.isArray(source) ? source : flattenTokens(source);
   const byPath = new Map(tokens.map((t) => [t.path, t]));
@@ -758,8 +790,12 @@ export function validateDtcgTokens(source) {
   let hasLightModeTokens = false;
   let hasDarkModeTokens = false;
   for (const t of tokens) {
-    if (/(?:^|\.)light(?:\.|$)/i.test(t.path)) hasLightModeTokens = true;
-    if (/(?:^|\.)dark(?:\.|$)/i.test(t.path)) hasDarkModeTokens = true;
+    const tModeIdx = findThemeModeSegIndex(t, byPath);
+    if (tModeIdx !== -1) {
+      const mSegLow = t.path.split(".")[tModeIdx].toLowerCase();
+      if (mSegLow === "light") hasLightModeTokens = true;
+      else if (mSegLow === "dark") hasDarkModeTokens = true;
+    }
     const valRefs = collectRefsWithModeHints(t.value, byPath, null);
     const refT = t.ref ? pointerTarget(t.ref, byPath) : null;
     const rawTRef = typeof t.ref === "string" && t.ref.trim().startsWith("#/") ? t.ref.trim() : null;
@@ -788,9 +824,9 @@ export function validateDtcgTokens(source) {
   const circularSeen = new Set();
 
   const actualModePrefixes = new Set(["light", "dark"]);
-  for (const k of byPath.keys()) {
-    const mm = /(?:^|\.)(light|dark)(?:\.|$)/i.exec(k);
-    if (mm) actualModePrefixes.add(mm[1]);
+  for (const [k, tObj] of byPath.entries()) {
+    const kModeIdx = findThemeModeSegIndex(tObj, byPath);
+    if (kModeIdx !== -1) actualModePrefixes.add(k.split(".")[kModeIdx]);
   }
   const collectScopedModeHits = (target, modePrefix) => {
     const hits = [];
@@ -818,13 +854,23 @@ export function validateDtcgTokens(source) {
     }
     return out;
   };
+  const getCallerMode = (callerPath = "") => {
+    const pStr = String(callerPath || "");
+    const callerTok = byPath.get(pStr);
+    if (callerTok && NON_THEME_DTCG_LEAF_TYPES.has(String(callerTok.type || "").toLowerCase())) {
+      const parts = pStr.split(".");
+      const preIdx = parts.slice(0, -1).findIndex((seg) => /^(?:light|dark)$/i.test(seg));
+      return preIdx !== -1 ? parts[preIdx] : null;
+    }
+    const m = /(?:^|\.)(light|dark)(?:\.|$)/i.exec(pStr);
+    return m ? m[1] : null;
+  };
   const resolveRefTargets = (target, callerPath = "", explicitMode = null, requireFullModeParity = false) => {
     if (!target) return [];
     if (/(?:^|\.)(?:light|dark)\./i.test(target)) {
       return byPath.has(target) ? [target] : [];
     }
-    const callerModeM = /(?:^|\.)(light|dark)(?:\.|$)/i.exec(String(callerPath || ""));
-    const callerMode = explicitMode || (callerModeM ? callerModeM[1] : null);
+    const callerMode = explicitMode || getCallerMode(callerPath);
     if (callerMode) {
       const exactScoped = collectScopedModeHits(target, callerMode);
       const fallbackScoped = collectMatchingModes(target, callerMode.toLowerCase());
@@ -852,7 +898,28 @@ export function validateDtcgTokens(source) {
       .split("/")
       .filter(Boolean)
       .map((p) => p.replaceAll("~1", "/").replaceAll("~0", "~"));
-    const callerHasExplicitMode = /(?:^|\.)(light|dark)(?:\.|$)/i.test(String(callerPath || ""));
+    const callerOwnMode = getCallerMode(callerPath);
+    const callerHasExplicitMode = Boolean(callerOwnMode);
+    const effMode = explicitMode || (callerOwnMode ? callerOwnMode.toLowerCase() : null);
+    const tokHasSubForMode = (tok, sub, modeName = null) => {
+      if (!tok) return false;
+      if (modeName) {
+        const extModes = getTokenExtModes(tok);
+        const mk = getModeKey(extModes, modeName);
+        if (mk !== null) {
+          const mv = unwrapModeEntry(extModes[mk]);
+          if (mv !== undefined && traversePointerSubPath(mv, sub).found) return true;
+        }
+        return traversePointerSubPath(tok.value, sub).found;
+      }
+      if (traversePointerSubPath(tok.value, sub).found) return true;
+      const extModes = getTokenExtModes(tok);
+      if (!extModes) return false;
+      return Object.keys(extModes).some((mk) => {
+        const mv = unwrapModeEntry(extModes[mk]);
+        return mv !== undefined && traversePointerSubPath(mv, sub).found;
+      });
+    };
     for (let i = segs.length; i > 0; i--) {
       const candidate = segs.slice(0, i).filter((seg) => seg !== "$root").join(".");
       if (!candidate) continue;
@@ -863,15 +930,31 @@ export function validateDtcgTokens(source) {
       if (rest[0] === "$value" || rest[0] === "value") {
         const sub = rest.slice(1);
         if (sub.length === 0) return candTargets;
-        const matching = candTargets.filter((cp) => traversePointerSubPath(byPath.get(cp)?.value, sub).found);
+        const matching = candTargets.filter((cp) => tokHasSubForMode(byPath.get(cp), sub, effMode));
         if (requireFullModeParity) {
           const allMatch = matching.length === candTargets.length;
+          const unscopedBaseOk =
+            Boolean(effMode) ||
+            matching.every((cp) => {
+              const tObj = byPath.get(cp);
+              if (traversePointerSubPath(tObj?.value, sub).found) return true;
+              const extModes = getTokenExtModes(tObj);
+              if (!extModes) return false;
+              const hasThemeExt = Boolean(getModeKey(extModes, "light") || getModeKey(extModes, "dark"));
+              if (hasThemeExt) {
+                return (
+                  (!hasLightModeTokens || tokHasSubForMode(tObj, sub, "light")) &&
+                  (!hasDarkModeTokens || tokHasSubForMode(tObj, sub, "dark"))
+                );
+              }
+              return Object.keys(extModes).length > 0;
+            });
           const hasNeededModes =
             callerHasExplicitMode ||
             Boolean(explicitMode) ||
-            ((!hasLightModeTokens || candTargets.some((cp) => /(?:^|\.)light(?:\.|$)/i.test(cp))) &&
-              (!hasDarkModeTokens || candTargets.some((cp) => /(?:^|\.)dark(?:\.|$)/i.test(cp))));
-          if (allMatch && (hasNeededModes || byPath.has(candidate))) return matching;
+            ((!hasLightModeTokens || candTargets.some((cp) => getCallerMode(cp)?.toLowerCase() === "light")) &&
+              (!hasDarkModeTokens || candTargets.some((cp) => getCallerMode(cp)?.toLowerCase() === "dark")));
+          if (allMatch && (hasNeededModes || (byPath.has(candidate) && unscopedBaseOk))) return matching;
           continue;
         }
         if (matching.length > 0) return matching;
@@ -2509,8 +2592,6 @@ export function analyzeDtcgModesAndContrast(source) {
     const roleSlice = stripCompSlug(splitCamel(p));
     return fgBaseRe.test(roleSlice) || onRoleRe.test(roleSlice);
   };
-  const leafModeParentRe =
-    /(?:^|[._-])(?:bg|background|surface|canvas|card|panel|text|fg|foreground|ink|border|stroke|outline|ring|divider|shadow|icon|theme|mode)(?:\d+)?(?:$|[._-])/;
 
   const lightColorKeys = new Set();
   const darkColorKeys = new Set();
@@ -2525,17 +2606,6 @@ export function analyzeDtcgModesAndContrast(source) {
     }
   }
   const customExplicitResolved = new Map();
-  const tokenHasScopedLightDarkPath = (pStr) => {
-    const parts = String(pStr || "").split(".");
-    const lowerPaths = getLowerTokenPathSet(byPath);
-    return parts.some((seg, sIdx) => {
-      const low = seg.toLowerCase();
-      if (low !== "light" && low !== "dark") return false;
-      if (sIdx < parts.length - 1) return true;
-      const opp = low === "light" ? "dark" : "light";
-      return lowerPaths.has([...parts.slice(0, sIdx), opp].join(".").toLowerCase());
-    });
-  };
   for (const tok of tokens) {
     const extModes = getTokenExtModes(tok);
     const lightExtKey = getModeKey(extModes, "light");
@@ -2594,20 +2664,7 @@ export function analyzeDtcgModesAndContrast(source) {
     }
 
     const parts = tok.path.split(".");
-    const lowerPaths = getLowerTokenPathSet(byPath);
-    const modeIdx = parts.findIndex((seg, sIdx) => {
-      const low = seg.toLowerCase();
-      if (low !== "light" && low !== "dark") return false;
-      if (sIdx < parts.length - 1) return true;
-      const tokType = String(tok.type || "").toLowerCase();
-      if (NON_THEME_DTCG_LEAF_TYPES.has(tokType)) return false;
-      const parentPath = splitCamel(parts.slice(0, sIdx).join("."));
-      if (parentPath && !leafModeParentRe.test(parentPath) && !onRoleRe.test(parentPath)) {
-        return false;
-      }
-      const opp = low === "light" ? "dark" : "light";
-      return lowerPaths.has([...parts.slice(0, sIdx), opp].join(".").toLowerCase());
-    });
+    const modeIdx = findThemeModeSegIndex(tok, byPath);
     let mode = "default";
     let modeKeyPath = tok.path;
     if (modeIdx !== -1) {
@@ -2700,7 +2757,7 @@ export function analyzeDtcgModesAndContrast(source) {
     const explicitSet = customExplicitResolved.get(cm) || new Set();
     const cmKeySet = customColorModeKeys.get(cm);
     for (const tok of tokens) {
-      if (explicitSet.has(tok.path) || tokenHasScopedLightDarkPath(tok.path)) continue;
+      if (explicitSet.has(tok.path) || findThemeModeSegIndex(tok, byPath) !== -1) continue;
       const baseVal = tok.value ?? (tok.ref ? { $ref: tok.ref } : null);
       if (baseVal == null) continue;
       const cmHit = { modeHit: false };
@@ -3008,7 +3065,11 @@ function findBalancedCssParenEnd(str, openIdx) {
 
 const HEX_COLOR_RE = /(?<=^|[:,\s("'=/_])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
 
-function findBalIdx(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.length) {
+function findBalIdx(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.length, allowJsx = false) {
+  if (allowJsx) {
+    const hay = maxLimit < srcStr.length ? srcStr.slice(0, maxLimit) : srcStr;
+    return findBalancedDelimEndSimple(hay, openIdx, openCh, closeCh, true);
+  }
   let depth = 1;
   let q = null;
   let lastSig = openCh;
@@ -3131,7 +3192,7 @@ function maskCssSelectorHeadersInRange(chars, src, start, end) {
  * Mask CSS selector headers (outside `{...}` / declarations), SVG/CSS `url(#id)`, and link `#fragment` URLs
  * so `#feed {` ID selectors, `url(#fade)`, and `href="#facade"` are never misread as hex colors.
  */
-function maskCssTemplateStringsPreservingLines(src) {
+function maskCssTemplateStringsPreservingLines(src, allowJsx = true) {
   const s = String(src || "");
   const chars = s.split("");
   let quote = null;
@@ -3146,7 +3207,7 @@ function maskCssTemplateStringsPreservingLines(src) {
         continue;
       }
       if (ch === "$" && s[i + 1] === "{") {
-        const endE = findBalIdx(s, i + 1, "{", "}");
+        const endE = findBalIdx(s, i + 1, "{", "}", s.length, allowJsx);
         if (endE !== -1) {
           maskRangePreservingLines(chars, i, endE + 1);
           i = endE + 1;
@@ -3164,7 +3225,7 @@ function maskCssTemplateStringsPreservingLines(src) {
       continue;
     }
     if (ch === "$" && s[i + 1] === "{") {
-      const endE = findBalIdx(s, i + 1, "{", "}");
+      const endE = findBalIdx(s, i + 1, "{", "}", s.length, allowJsx);
       if (endE !== -1) {
         i = endE + 1;
         continue;
@@ -3203,8 +3264,9 @@ function maskNonColorHashContextsPreservingLines(src, isStyle, styleRanges = [],
         for (let k = 0; k < maskedCss.length && r.start + k < r.end; k++) chars[r.start + k] = maskedCss[k];
       }
     }
+    const allowJsxHash = !markupOpts?.isMarkupSfc && !isNonJsxPath(markupOpts?.filePath);
     for (const r of cssInJsRanges) {
-      const maskedCss = maskCssTemplateStringsPreservingLines(chars.slice(r.start, r.end).join(""));
+      const maskedCss = maskCssTemplateStringsPreservingLines(chars.slice(r.start, r.end).join(""), allowJsxHash);
       for (let k = 0; k < maskedCss.length && r.start + k < r.end; k++) chars[r.start + k] = maskedCss[k];
     }
     for (const r of styleRanges) {
@@ -3862,7 +3924,7 @@ function blankJsCustomPropEntriesPreservingLines(src, scanOptions = null, markup
   return chars.join("");
 }
 
-function extractCssInJsTemplateRanges(src, markupCtx = null) {
+function extractCssInJsTemplateRanges(src, markupCtx = null, allowJsx = true) {
   const s = String(src || "");
   const ranges = [];
   const inSpans = (idx, spans) => Array.isArray(spans) && spans.some(([a, b]) => idx >= a && idx < b);
@@ -3909,7 +3971,7 @@ function extractCssInJsTemplateRanges(src, markupCtx = null) {
         if (!brkM) continue;
         cur += brkM[0].length;
       } else if (s[cur] === "(") {
-        const endP = findBalIdx(s, cur, "(", ")");
+        const endP = findBalIdx(s, cur, "(", ")", s.length, allowJsx);
         if (endP === -1) continue;
         cur = endP + 1;
         while (cur < s.length && /\s/.test(s[cur])) cur++;
@@ -3923,7 +3985,7 @@ function extractCssInJsTemplateRanges(src, markupCtx = null) {
       if (!cm) break;
       cur = skipGen(cur + cm[0].length);
       if (s[cur] === "(") {
-        const endC = findBalIdx(s, cur, "(", ")");
+        const endC = findBalIdx(s, cur, "(", ")", s.length, allowJsx);
         if (endC === -1) { cur = -1; break; }
         cur = endC + 1;
         while (cur < s.length && /\s/.test(s[cur])) cur++;
@@ -3939,7 +4001,7 @@ function extractCssInJsTemplateRanges(src, markupCtx = null) {
       if (qEsc) { qEsc = false; k++; continue; }
       if (c === "\\") { qEsc = true; k++; continue; }
       if (c === "$" && s[k + 1] === "{") {
-        const endE = findBalIdx(s, k + 1, "{", "}");
+        const endE = findBalIdx(s, k + 1, "{", "}", s.length, allowJsx);
         if (endE === -1) break;
         k = endE + 1;
         continue;
@@ -3954,17 +4016,25 @@ function extractCssInJsTemplateRanges(src, markupCtx = null) {
   return ranges;
 }
 
-function collectTopLevelJsCssStringSpans(srcStr, lStart, lEnd) {
+function collectTopLevelJsCssStringSpans(srcStr, lStart, lEnd, allowJsx = true) {
   const out = [];
   let k = lStart;
   let lastSig = "";
   while (k < lEnd) {
     const c = srcStr[k];
-    const reEnd = skipJsRegexInExpr(srcStr, k, lastSig, lStart);
+    const reEnd = skipJsRegexInExpr(srcStr, k, lastSig, lStart, true, allowJsx);
     if (reEnd !== -1 && reEnd <= lEnd) {
       k = reEnd;
       lastSig = "/";
       continue;
+    }
+    if (allowJsx) {
+      const jsxEnd = skipJsxElementIfAllowed(srcStr, k, lEnd, lastSig, lStart);
+      if (jsxEnd !== -1) {
+        k = jsxEnd;
+        lastSig = ">";
+        continue;
+      }
     }
     if (c === '"' || c === "'") {
       const q = c;
@@ -3995,7 +4065,7 @@ function collectTopLevelJsCssStringSpans(srcStr, lStart, lEnd) {
         const tc = srcStr[ti];
         if (tc === "\\" && ti + 1 < lEnd) { ti += 2; continue; }
         if (tc === "$" && ti + 1 < lEnd && srcStr[ti + 1] === "{") {
-          const eEnd = findBalIdx(srcStr, ti + 1, "{", "}");
+          const eEnd = findBalIdx(srcStr, ti + 1, "{", "}", lEnd, allowJsx);
           if (eEnd === -1 || eEnd >= lEnd) break;
           exprSpans.push([ti, eEnd + 1]);
           ti = eEnd + 1;
@@ -4016,7 +4086,7 @@ function collectTopLevelJsCssStringSpans(srcStr, lStart, lEnd) {
         continue;
       }
     } else if (c === "{") {
-      const endB = findBalIdx(srcStr, k, "{", "}");
+      const endB = findBalIdx(srcStr, k, "{", "}", lEnd, allowJsx);
       if (endB !== -1 && endB < lEnd) {
         k = endB + 1;
         lastSig = "}";
@@ -4030,7 +4100,7 @@ function collectTopLevelJsCssStringSpans(srcStr, lStart, lEnd) {
   return out;
 }
 
-function extractJsStyleSpacingEntries(src, baseOffset = 0) {
+function extractJsStyleSpacingEntries(src, baseOffset = 0, allowJsx = true) {
   const sStr = String(src || "");
   const innerStrSpans = [];
   {
@@ -4042,8 +4112,12 @@ function extractJsStyleSpacingEntries(src, baseOffset = 0) {
       let ls = lastSigS;
       while (k < endIdx) {
         const ch = sStr[k];
-        const reEnd = skipJsRegexInExpr(sStr, k, ls, startIdx);
+        const reEnd = skipJsRegexInExpr(sStr, k, ls, startIdx, true, allowJsx);
         if (reEnd !== -1 && reEnd <= endIdx) { k = reEnd; ls = "/"; continue; }
+        if (allowJsx) {
+          const jsxEnd = skipJsxElementIfAllowed(sStr, k, endIdx, ls, startIdx);
+          if (jsxEnd !== -1) { k = jsxEnd; ls = ">"; continue; }
+        }
         if (ch === '"' || ch === "'" || (ch === "`")) {
           if (ch === "`") {
             let tk = k + 1;
@@ -4052,7 +4126,7 @@ function extractJsStyleSpacingEntries(src, baseOffset = 0) {
               if (sStr[tk] === "\\" && tk + 1 < endIdx) { tk += 2; continue; }
               if (sStr[tk] === "$" && tk + 1 < endIdx && sStr[tk + 1] === "{") {
                 if (tk > segS) innerStrSpans.push([segS - 1, tk]);
-                const endE = findBalIdx(sStr, tk + 1, "{", "}");
+                const endE = findBalIdx(sStr, tk + 1, "{", "}", endIdx, allowJsx);
                 if (endE === -1 || endE >= endIdx) { segS = endIdx; tk = endIdx; break; }
                 scanStrRanges(tk + 2, endE);
                 tk = endE + 1;
@@ -4122,7 +4196,7 @@ function extractJsStyleSpacingEntries(src, baseOffset = 0) {
           continue;
         }
         if (quote === "`" && ch === "$" && i + 1 < src.length && src[i + 1] === "{") {
-          const se = findBalIdx(src, i + 1, "{", "}");
+          const se = findBalIdx(src, i + 1, "{", "}", src.length, allowJsx);
           if (se !== -1) {
             i = se + 1;
             lastSig = "}";
@@ -4136,11 +4210,19 @@ function extractJsStyleSpacingEntries(src, baseOffset = 0) {
         i++;
         continue;
       }
-      const reEnd = skipJsRegexInExpr(src, i, lastSig, valStart);
+      const reEnd = skipJsRegexInExpr(src, i, lastSig, valStart, true, allowJsx);
       if (reEnd !== -1) {
         i = reEnd;
         lastSig = "/";
         continue;
+      }
+      if (allowJsx) {
+        const jsxEnd = skipJsxElementIfAllowed(src, i, src.length, lastSig, valStart);
+        if (jsxEnd !== -1) {
+          i = jsxEnd;
+          lastSig = ">";
+          continue;
+        }
       }
       if (ch === '"' || ch === "'" || ch === "`") {
         let p = i - 1;
@@ -4944,6 +5026,7 @@ export function scanTarget(targetPath, options = {}) {
           mustacheExprs: /\.vue$/i.test(lowerCf),
           isAstro: /\.astro$/i.test(lowerCf),
         };
+    const allowJsxFile = !isStyle && !markupOpts?.isMarkupSfc && !isNonJsxPath(rel);
     const commentFreeRaw = stripCommentsPreservingLines(raw, isStyle ? { filePath: rel, allowJsx: false } : markupOpts || {});
 
     const rawStyleRanges = [];
@@ -4962,10 +5045,10 @@ export function scanTarget(targetPath, options = {}) {
       }
     } else {
       rawMarkupCtx = scanMarkupContexts(commentFreeRaw, markupOpts);
-      rawCssInJsRanges = extractCssInJsTemplateRanges(commentFreeRaw, rawMarkupCtx);
+      rawCssInJsRanges = extractCssInJsTemplateRanges(commentFreeRaw, rawMarkupCtx, allowJsxFile);
       for (const tr of rawCssInJsRanges) {
-        const cleanTplCss = stripCssCommentsInTemplatePreservingLines(commentFreeRaw.slice(tr.start, tr.end));
-        const maskedQuotesTpl = maskCssQuotedStringsInTemplatePreservingLines(cleanTplCss);
+        const cleanTplCss = stripCssCommentsInTemplatePreservingLines(commentFreeRaw.slice(tr.start, tr.end), allowJsxFile);
+        const maskedQuotesTpl = maskCssQuotedStringsInTemplatePreservingLines(cleanTplCss, " ", allowJsxFile);
         const tplChars = maskedQuotesTpl.split("");
         for (let ti = 0; ti < maskedQuotesTpl.length; ti++) {
           if (maskedQuotesTpl[ti] === "\\" && ti + 1 < maskedQuotesTpl.length) {
@@ -4973,7 +5056,7 @@ export function scanTarget(targetPath, options = {}) {
             continue;
           }
           if (maskedQuotesTpl[ti] === "$" && maskedQuotesTpl[ti + 1] === "{") {
-            const endE = findBalIdx(maskedQuotesTpl, ti + 1, "{", "}");
+            const endE = findBalIdx(maskedQuotesTpl, ti + 1, "{", "}", maskedQuotesTpl.length, allowJsxFile);
             if (endE !== -1) {
               maskRangePreservingLines(tplChars, ti, endE + 1);
               ti = endE;
@@ -5016,14 +5099,14 @@ export function scanTarget(targetPath, options = {}) {
       }
       const rawCssInJsSpans = rawCssInJsRanges.map((tr) => [tr.start, tr.end]);
       const collectRawCssPropDefsFromExpr = (spanS, spanE) => {
-        for (const sp of collectTopLevelJsCssStringSpans(commentFreeRaw, spanS, spanE)) {
+        for (const sp of collectTopLevelJsCssStringSpans(commentFreeRaw, spanS, spanE, allowJsxFile)) {
           if (sp.end <= sp.start) continue;
           if (rawCssInJsSpans.some(([ts, te]) => sp.start >= ts && sp.end <= te)) continue;
           const afterTok = commentFreeRaw.slice(sp.fullEnd, Math.min(commentFreeRaw.length, sp.fullEnd + 8));
           if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(commentFreeRaw, sp.fullStart)) continue;
           const rawSlice = commentFreeRaw.slice(sp.start, sp.end);
           let work = sp.isTemplate
-            ? normalizeJsCssQuoteEscapesPreservingOffsets(stripCssCommentsInTemplatePreservingLines(rawSlice))
+            ? normalizeJsCssQuoteEscapesPreservingOffsets(stripCssCommentsInTemplatePreservingLines(rawSlice, allowJsxFile))
             : stripRawCssCommentsPreservingLines(normalizeJsCssQuoteEscapesPreservingOffsets(rawSlice));
           if (sp.isTemplate && sp.exprSpans.length > 0) {
             const wChars = work.split("");
@@ -5045,7 +5128,7 @@ export function scanTarget(targetPath, options = {}) {
       for (const sm of commentFreeRaw.matchAll(/(?<![a-zA-Z0-9_:-])(?:style|css|sx)\s*=\s*\{/g)) {
         if (!isRealOpenTagAttrPos(rawMarkupCtx, sm.index)) continue;
         const openB = commentFreeRaw.indexOf("{", sm.index);
-        const closeB = findBalIdx(commentFreeRaw, openB, "{", "}");
+        const closeB = findBalIdx(commentFreeRaw, openB, "{", "}", commentFreeRaw.length, allowJsxFile);
         if (closeB !== -1) collectRawCssPropDefsFromExpr(openB + 1, closeB);
       }
       for (const vm of commentFreeRaw.matchAll(/(?:^|\s)((?::|v-bind:)style)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
@@ -5095,7 +5178,9 @@ export function scanTarget(targetPath, options = {}) {
       }
       for (const r of rawCssInJsRanges) {
         const rep = maskCssQuotedStringsInTemplatePreservingLines(
-          stripCssCommentsInTemplatePreservingLines(commentFreeRaw.slice(r.start, r.end))
+          stripCssCommentsInTemplatePreservingLines(commentFreeRaw.slice(r.start, r.end), allowJsxFile),
+          " ",
+          allowJsxFile
         );
         for (let k = 0; k < rep.length && r.start + k < r.end; k++) usageChars[r.start + k] = rep[k];
       }
@@ -5150,11 +5235,13 @@ export function scanTarget(targetPath, options = {}) {
       swatchPaletteHits += swatchRes.hits;
       linePreservingSurface = swatchRes.masked;
     }
-    const cssInJsRanges = isStyle ? [] : extractCssInJsTemplateRanges(linePreservingSurface, markupOpts ? scanMarkupContexts(linePreservingSurface, markupOpts) : null);
+    const cssInJsRanges = isStyle
+      ? []
+      : extractCssInJsTemplateRanges(linePreservingSurface, markupOpts ? scanMarkupContexts(linePreservingSurface, markupOpts) : null, allowJsxFile);
     if (!isStyle && cssInJsRanges.length > 0) {
       const cssCmtChars = linePreservingSurface.split("");
       for (const r of cssInJsRanges) {
-        const rep = stripCssCommentsInTemplatePreservingLines(linePreservingSurface.slice(r.start, r.end));
+        const rep = stripCssCommentsInTemplatePreservingLines(linePreservingSurface.slice(r.start, r.end), allowJsxFile);
         for (let k = 0; k < rep.length && r.start + k < r.end; k++) {
           cssCmtChars[r.start + k] = rep[k];
         }
@@ -5186,14 +5273,14 @@ export function scanTarget(targetPath, options = {}) {
       }
       const nvCssInJsSpans = cssInJsRanges.map((tr) => [tr.start, tr.end]);
       const blankRawCssPropDeclsFromExpr = (spanS, spanE) => {
-        for (const sp of collectTopLevelJsCssStringSpans(linePreservingSurface, spanS, spanE)) {
+        for (const sp of collectTopLevelJsCssStringSpans(linePreservingSurface, spanS, spanE, allowJsxFile)) {
           if (sp.end <= sp.start) continue;
           if (nvCssInJsSpans.some(([ts, te]) => sp.start >= ts && sp.end <= te)) continue;
           const afterTok = linePreservingSurface.slice(sp.fullEnd, Math.min(linePreservingSurface.length, sp.fullEnd + 8));
           if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(linePreservingSurface, sp.fullStart)) continue;
           const rawSlice = linePreservingSurface.slice(sp.start, sp.end);
           const noCmt = sp.isTemplate
-            ? normalizeJsCssQuoteEscapesPreservingOffsets(stripCssCommentsInTemplatePreservingLines(rawSlice))
+            ? normalizeJsCssQuoteEscapesPreservingOffsets(stripCssCommentsInTemplatePreservingLines(rawSlice, allowJsxFile))
             : stripRawCssCommentsPreservingLines(normalizeJsCssQuoteEscapesPreservingOffsets(rawSlice));
           const afterCust = blankCssCustomPropDeclsPreservingLines(noCmt, sp.isTemplate ? { allowTemplateExpr: true } : {});
           for (let k = 0; k < rawSlice.length && sp.start + k < nvChars.length; k++) {
@@ -5206,7 +5293,7 @@ export function scanTarget(targetPath, options = {}) {
       for (const sm of linePreservingSurface.matchAll(/(?<![a-zA-Z0-9_:-])(?:style|css|sx)\s*=\s*\{/g)) {
         if (!isRealOpenTagAttrPos(nvMarkupCtx, sm.index)) continue;
         const openB = linePreservingSurface.indexOf("{", sm.index);
-        const closeB = findBalIdx(linePreservingSurface, openB, "{", "}");
+        const closeB = findBalIdx(linePreservingSurface, openB, "{", "}", linePreservingSurface.length, allowJsxFile);
         if (closeB !== -1) blankRawCssPropDeclsFromExpr(openB + 1, closeB);
       }
       for (const vm of linePreservingSurface.matchAll(/(?:^|\s)((?::|v-bind:)style)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
@@ -5243,7 +5330,7 @@ export function scanTarget(targetPath, options = {}) {
         for (let k = 0; k < rep.length && r.start + k < r.end; k++) refChars[r.start + k] = rep[k];
       }
       for (const r of cssInJsRanges) {
-        const rep = maskCssQuotedStringsInTemplatePreservingLines(linePreservingNonVar.slice(r.start, r.end));
+        const rep = maskCssQuotedStringsInTemplatePreservingLines(linePreservingNonVar.slice(r.start, r.end), " ", allowJsxFile);
         for (let k = 0; k < rep.length && r.start + k < r.end; k++) refChars[r.start + k] = rep[k];
       }
       varRefSurface = refChars.join("");
@@ -5427,7 +5514,7 @@ export function scanTarget(targetPath, options = {}) {
       }
       const scanCssTemplateSpacingSlice = (rawTplText, baseOffset) => {
         const cleanTpl = maskAtApplyDeclsPreservingLines(
-          normalizeJsCssQuoteEscapesPreservingOffsets(stripCssCommentsInTemplatePreservingLines(rawTplText))
+          normalizeJsCssQuoteEscapesPreservingOffsets(stripCssCommentsInTemplatePreservingLines(rawTplText, allowJsxFile))
         );
         const tplChars = cleanTpl.split("");
         const placeholders = [];
@@ -5437,7 +5524,7 @@ export function scanTarget(targetPath, options = {}) {
             continue;
           }
           if (cleanTpl[k] === "$" && cleanTpl[k + 1] === "{") {
-            const endB = findBalIdx(cleanTpl, k + 1, "{", "}");
+            const endB = findBalIdx(cleanTpl, k + 1, "{", "}", cleanTpl.length, allowJsxFile);
             if (endB === -1) break;
             const expr = cleanTpl.slice(k + 2, endB);
             const resolved = stripCssVarNames(extractSpacingValueBranches(expr));
@@ -5493,7 +5580,7 @@ export function scanTarget(targetPath, options = {}) {
         let matchEnd = dirMatch.index + dirMatch[0].length;
         if (valText === null) {
           const openB = dirMatch.index + dirMatch[0].length - 1;
-          const endB = findBalIdx(linePreservingNonVar, openB, "{", "}");
+          const endB = findBalIdx(linePreservingNonVar, openB, "{", "}", linePreservingNonVar.length, allowJsxFile);
           const k = endB === -1 ? linePreservingNonVar.length : endB + 1;
           valText = linePreservingNonVar.slice(openB + 1, Math.max(openB + 1, k - 1));
           matchEnd = k;
@@ -5536,7 +5623,7 @@ export function scanTarget(targetPath, options = {}) {
       for (const sm of jsSpacingSurface.matchAll(/(?<![a-zA-Z0-9_-])(?:style|sx|css)\s*=\s*\{/g)) {
         if (!isRealOpenTagAttrPos(spacingMarkupCtx, sm.index)) continue;
         const openB = jsSpacingSurface.indexOf("{", sm.index);
-        const closeB = findBalIdx(jsSpacingSurface, openB, "{", "}");
+        const closeB = findBalIdx(jsSpacingSurface, openB, "{", "}", jsSpacingSurface.length, allowJsxFile);
         if (closeB !== -1) styleSpans.push([openB + 1, closeB]);
       }
       for (const vm of jsSpacingSurface.matchAll(/(?:^|\s)((?::|v-bind:)style)\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
@@ -5590,7 +5677,7 @@ export function scanTarget(targetPath, options = {}) {
             if (!brkM) continue;
             cur += brkM[0].length;
           } else if (jsSpacingSurface[cur] === "(") {
-            const ep = findBalIdx(jsSpacingSurface, cur, "(", ")");
+            const ep = findBalIdx(jsSpacingSurface, cur, "(", ")", jsSpacingSurface.length, allowJsxFile);
             if (ep === -1) continue;
             cur = ep + 1;
             while (cur < jsSpacingSurface.length && /\s/.test(jsSpacingSurface[cur])) cur++;
@@ -5604,7 +5691,7 @@ export function scanTarget(targetPath, options = {}) {
           if (!chainM) break;
           cur = skipTsGenLocal(jsSpacingSurface, cur + chainM[0].length);
           if (jsSpacingSurface[cur] === "(") {
-            const epC = findBalIdx(jsSpacingSurface, cur, "(", ")");
+            const epC = findBalIdx(jsSpacingSurface, cur, "(", ")", jsSpacingSurface.length, allowJsxFile);
             if (epC === -1) { cur = -1; break; }
             cur = epC + 1;
             while (cur < jsSpacingSurface.length && /\s/.test(jsSpacingSurface[cur])) cur++;
@@ -5613,13 +5700,13 @@ export function scanTarget(targetPath, options = {}) {
         if (cur === -1) continue;
         cur = skipTsGenLocal(jsSpacingSurface, cur);
         if (jsSpacingSurface[cur] === "(") {
-          const ep = findBalIdx(jsSpacingSurface, cur, "(", ")");
+          const ep = findBalIdx(jsSpacingSurface, cur, "(", ")", jsSpacingSurface.length, allowJsxFile);
           if (ep !== -1) styleSpans.push([cur + 1, ep]);
         }
       }
       const seenEntryKeys = new Set();
       for (const [spStart, spEnd] of styleSpans) {
-        for (const e of extractJsStyleSpacingEntries(jsSpacingSurface.slice(spStart, spEnd), spStart)) {
+        for (const e of extractJsStyleSpacingEntries(jsSpacingSurface.slice(spStart, spEnd), spStart, allowJsxFile)) {
           if (seenEntryKeys.has(e.index)) continue;
           seenEntryKeys.add(e.index);
           for (const pxm of e.val.matchAll(PX_VALUE_RE)) {
@@ -5637,7 +5724,7 @@ export function scanTarget(targetPath, options = {}) {
             }
           }
         }
-        for (const sp of collectTopLevelJsCssStringSpans(jsSpacingSurface, spStart, spEnd)) {
+        for (const sp of collectTopLevelJsCssStringSpans(jsSpacingSurface, spStart, spEnd, allowJsxFile)) {
           if (sp.end <= sp.start) continue;
           const afterTok = jsSpacingSurface.slice(sp.fullEnd, Math.min(jsSpacingSurface.length, sp.fullEnd + 8));
           if (/^\s*:/.test(afterTok) && isValidJsObjKeyPos(jsSpacingSurface, sp.fullStart)) continue;
@@ -9680,6 +9767,121 @@ function runSelfTest() {
       assert.equal(r83StyledGenScan.drift.offGridSpacingHits, 1);
       assert.equal(r83StyledGenScan.drift.hardcodedColorHits, 1);
       assert.equal(r83StyledGenScan.drift.importantOverrides, 1);
+
+      // Round 84 #8: resolvePointerRefTargets must resolve mode-only $extensions.mode / com.figma.mode subpaths
+      const r84ExtPtrPos = {
+        border: {
+          subtle: {
+            $type: "border",
+            $extensions: {
+              mode: {
+                light: { color: "#dddddd", width: "1px", style: "solid" },
+                dark: { color: "#333333", width: "1px", style: "solid" },
+              },
+            },
+          },
+          figma: {
+            $type: "border",
+            $extensions: {
+              "com.figma.mode": {
+                light: { color: "#cccccc", width: "1px", style: "solid" },
+                dark: { color: "#444444", width: "1px", style: "solid" },
+              },
+            },
+          },
+        },
+        card: {
+          unscoped: { $type: "color", $value: { $ref: "#/border/subtle/$value/color" } },
+          figma: { $type: "color", $value: { $ref: "#/border/figma/$value/color" } },
+          lightOnly: { $type: "color", $extensions: { mode: { light: { $ref: "#/border/subtle/$value/color" } } } },
+        },
+      };
+      assert.deepEqual(validateDtcgTokens(r84ExtPtrPos).blockingIssues, []);
+
+      const r84ExtPtrNeg = {
+        theme: {
+          bg: {
+            light: { $type: "color", $value: "#ffffff" },
+            dark: { $type: "color", $value: "#111111" },
+          },
+        },
+        border: {
+          onlyLight: {
+            $type: "border",
+            $extensions: { mode: { light: { color: "#dddddd", width: "1px", style: "solid" } } },
+          },
+        },
+        card: {
+          broken: { $type: "color", $value: { $ref: "#/border/onlyLight/$value/color" } },
+          badSub: { $type: "color", $value: { $ref: "#/border/onlyLight/$value/missing" } },
+        },
+      };
+      assert.equal(
+        validateDtcgTokens(r84ExtPtrNeg).blockingIssues.filter((i) => i.type === "unresolved_reference").length,
+        2
+      );
+
+      // Round 84 #9: fontWeight.dark / shadow.dark must not misclassify single-theme tokens as light/dark modes
+      const r84SingleNonTheme = {
+        color: {
+          base: { $type: "color", $value: "#112233" },
+          alias: { $type: "color", $value: "{color.base}" },
+        },
+        fontWeight: {
+          regular: { $type: "fontWeight", $value: 400 },
+          dark: { $type: "fontWeight", $value: 800 },
+        },
+        shadow: {
+          dark: { $type: "shadow", $value: { color: "#00000040", offsetX: "0px", offsetY: "2px", blur: "4px" } },
+        },
+      };
+      assert.deepEqual(validateDtcgTokens(r84SingleNonTheme).blockingIssues, []);
+      assert.equal(analyzeDtcgModesAndContrast(r84SingleNonTheme).parity.darkCount, 0);
+
+      const r84DualWithFw = {
+        fontWeight: {
+          light: { $type: "fontWeight", $value: 300 },
+          dark: { $type: "fontWeight", $value: 800 },
+        },
+        surface: {
+          bg: { light: { $type: "color", $value: "#ffffff" }, dark: { $type: "color", $value: "#111111" } },
+          fg: { light: { $type: "color", $value: "#111111" }, dark: { $type: "color", $value: "#ffffff" } },
+        },
+      };
+      assert.deepEqual(validateDtcgTokens(r84DualWithFw).blockingIssues, []);
+      const r84DualModes = analyzeDtcgModesAndContrast(r84DualWithFw);
+      assert.equal(r84DualModes.parity.lightCount, 2);
+      assert.equal(r84DualModes.parity.darkCount, 2);
+
+      // Round 84 #1 sibling & #2 integration
+      const r84BoxFile = join(r83CodeDir, "Box.tsx");
+      writeFileSync(
+        r84BoxFile,
+        "import styled from 'styled-components';\nexport const Box = styled.div`${() => <span>Don't</span>}\n  --priv: #123456;\n  padding: 13px;\n  color: #ff00aa;\n`;\n"
+      );
+      const r84BoxScan = scanTarget(r84BoxFile);
+      assert.equal(r84BoxScan.drift.hardcodedColorHits, 1);
+      assert.equal(r84BoxScan.drift.offGridSpacingHits, 1);
+      assert.equal(r84BoxScan.drift.orphanCssVariableCount, 1);
+
+      const r84SxFile = join(r83CodeDir, "Sx.tsx");
+      writeFileSync(r84SxFile, 'export const Sx = () => <div sx={{ icon: <span>Don\'t</span>, padding: "13px" }} />;\n');
+      const r84SxScan = scanTarget(r84SxFile);
+      assert.equal(r84SxScan.drift.offGridSpacingHits, 1);
+      assert.equal(r84SxScan.drift.hardcodedColorHits, 0);
+
+      const r84WaiveFile = join(r83CodeDir, "R84Waive.tsx");
+      writeFileSync(
+        r84WaiveFile,
+        [
+          'export const A = () => <style jsx>{"/* dsaf-ignore dsaf/hardcoded-color -- brand hero exception */\\n.a { color: #ff00aa; }"}</style>;',
+          'export const B = () => <style dangerouslySetInnerHTML={{ __html: "/* dsaf-ignore dsaf/hardcoded-color -- brand hero exception */\\n.b { color: #112233; }" }} />;',
+          "",
+        ].join("\n")
+      );
+      const r84WaiveScan = scanTarget(r84WaiveFile);
+      assert.equal(r84WaiveScan.ciFindings.active.length, 0);
+      assert.equal(r84WaiveScan.ciFindings.waived.length, 2);
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

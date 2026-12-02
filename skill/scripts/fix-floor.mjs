@@ -334,6 +334,18 @@ function preScanDirectPatchedFvBlocks({
     if (preRawBrs.length === 0 || preRawBrs.some((b) => !isSimpleFocusSelector(b))) continue;
     const preResBrs = splitTopLevelCommas(preBlk.resolvedSelector || preBlk.selector || "").map((rb) => rb.trim()).filter(Boolean);
     if (preResBrs.length > 0 && preResBrs.every((b) => /(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(b)))) {
+      const hasDynOutline =
+        isJsxStyle &&
+        preMatches.some((om) => {
+          const mAbs = baseOffset + preBlk.bodyStart + om.index;
+          const dEnd = findCssDeclEnd(preBlk.body, om.index);
+          const rEnd =
+            dEnd !== -1
+              ? baseOffset + preBlk.bodyStart + dEnd
+              : mAbs + om.matchText.length + preBlk.body.slice(om.index + om.matchText.length).trimEnd().length;
+          return /\$\{/.test(raw.slice(mAbs, rEnd));
+        });
+      if (hasDynOutline) continue;
       const preResBases = new Set(preResBrs.map(normFocusBaseKey).filter(Boolean));
       const needsImp =
         preMatches.some((om) => om.isImportant) ||
@@ -526,6 +538,25 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
     const isDirectFocusVisible = resBranches.length > 0 && resBranches.every((b) => /(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(b)));
 
     if (isDirectFocusVisible) {
+      const hasDynOutline =
+        Boolean(opts.isJsxStyle) &&
+        outMatches.some((om) => {
+          const mAbsStart = bodyStartAbs + om.index;
+          const declEndRel = findCssDeclEnd(blk.body, om.index);
+          const repEnd =
+            declEndRel !== -1
+              ? bodyStartAbs + declEndRel
+              : mAbsStart + om.matchText.length + blk.body.slice(om.index + om.matchText.length).trimEnd().length;
+          return /\$\{/.test(raw.slice(mAbsStart, repEnd));
+        });
+      if (hasDynOutline) {
+        skipped.push({
+          line: ruleLine,
+          ruleId: "dsaf/no-outline-none-naked",
+          reason: "dynamic template interpolation in outline — review manually",
+        });
+        continue;
+      }
       const patchedDecl = directPatchedFvBody.get(blk) || "outline: 2px solid var(--focus, currentColor); outline-offset: 2px;";
       for (let idx = 0; idx < outMatches.length; idx++) {
         const om = outMatches[idx];
@@ -4013,6 +4044,33 @@ function runSelfTest() {
       const r81TwFvPlan = planFloorFixes(r81TwFvOk);
       assert.equal(r81TwFvPlan.beforeFloor, 0, "R81 #1: focus-visible:outline-[2px_solid_${c}] must satisfy outline-none");
       assert.equal(r81TwFvPlan.filesPlanned, 0, "R81 #1: must not emit spurious focus-visible ring edit");
+
+      // Round 84 #7: isDirectFocusVisible must skip & report dynamic ${...} template outline declarations inside <style jsx>
+      for (const dynDecl of [
+        '<style jsx>{`.btn:focus-visible { outline: ${ok ? "none" : "2px solid red"}; }`}</style>\n',
+        '<style jsx>{`.btn:focus-visible { outline: ${customWidth} solid transparent; }`}</style>\n',
+        '<style jsx>{`.btn:focus-visible { outline: 0 ${extra}; }`}</style>\n',
+      ]) {
+        const dynFile = join(r72Dir, "r84-dyn-fv.tsx");
+        writeFileSync(dynFile, `export const C = ({ ok, customWidth, extra }: any) => (${dynDecl});\n`);
+        const dynPlan = applyFloorFixes(dynFile, { dryRun: true });
+        assert.equal(dynPlan.patchesPlanned, 0, `R84 #7: must not overwrite dynamic ${dynDecl.trim()}`);
+        assert.equal(dynPlan.files.length, 0);
+        assert.equal(dynPlan.manualSkipped.length, 1);
+        assert.match(dynPlan.manualSkipped[0].reason, /dynamic template interpolation/i);
+      }
+
+      const r84ComboFile = join(r72Dir, "r84-dyn-combo.tsx");
+      writeFileSync(
+        r84ComboFile,
+        'export const D = ({ ok }: any) => (<style jsx>{`.btn:focus { outline: none; }\n.btn:focus-visible { outline: ${ok ? "none" : "2px solid red"}; }`}</style>);\n'
+      );
+      const r84ComboRes = applyFloorFixes(r84ComboFile, { dryRun: true });
+      assert.ok(r84ComboRes.manualSkipped.some((s) => /dynamic template interpolation/i.test(s.reason)));
+      assert.ok(
+        r84ComboRes.files.length === 1 &&
+          r84ComboRes.files[0].newContent.includes('.btn:focus-visible { outline: ${ok ? "none" : "2px solid red"}; }')
+      );
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

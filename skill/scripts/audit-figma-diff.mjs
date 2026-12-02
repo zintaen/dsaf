@@ -1916,7 +1916,7 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
       if (cutIdx > 0 && (segs[cutIdx] === "$value" || segs[cutIdx] === "value")) {
         const subTail = segs.slice(cutIdx + 1);
         for (const extKey of ["$extensions", "extensions"]) {
-          for (const modeKey of ["mode", "modes"]) {
+          for (const modeKey of ["mode", "modes", "com.figma.mode", "com.figma.modes", "org.designtokens.mode"]) {
             const v = resolveJsonPointerInTree(`#/${[...baseSegs, extKey, modeKey, mk, ...subTail].join("/")}`, rawTree);
             if (v !== undefined) return v;
           }
@@ -4520,6 +4520,8 @@ export function compareDefinedToShipped({ tokensArg, runtimePath, codeConnectDir
           detectDominantPrefix(shippedUnique, noLightDtcg) ||
           detectDominantPrefix(shippedUnique, noModeDtcg) ||
           detectDominantPrefix(dtcgOnlyDefined, shippedUnique) ||
+          detectDominantPrefix(noLightDtcg, shippedUnique) ||
+          detectDominantPrefix(noModeDtcg, shippedUnique) ||
           detectDominantPrefix(cssOnlyDefined, shippedUnique) ||
           detectDominantPrefix(noLightCss, shippedUnique) ||
           detectDominantPrefix(noModeCss, shippedUnique)
@@ -7857,6 +7859,93 @@ function runSelfTest() {
       const r83Diff = compareVertices({ figmaPath: r83Fig, tokensArg: r83Code });
       assert.equal(r83Diff.summary.valueDriftCount, 0, `R83 #8/#5: unexpected valueDrift: ${JSON.stringify(r83Diff.valueDrift)}`);
       assert.ok(r83Diff.summary.matchedCount >= 3, `R83 #8/#5: expected matchedCount >= 3, got ${r83Diff.summary.matchedCount}`);
+
+      // Round 84 #10: tryPtrWithMode must check com.figma.mode, com.figma.modes, and org.designtokens.mode for $value sub-pointers
+      for (const extModeKey of ["com.figma.mode", "com.figma.modes", "org.designtokens.mode"]) {
+        const ptrDir = join(scratch, `r84-ptr-${extModeKey.replace(/\./g, "-")}`);
+        mkdirSync(ptrDir, { recursive: true });
+        const fPath = join(ptrDir, "figma.json");
+        const tPath = join(ptrDir, "tokens.json");
+        writeFileSync(
+          fPath,
+          JSON.stringify({
+            variables: {
+              light: { ds: { surface: "#ffffff", onSurface: "#ffffff" } },
+              dark: { ds: { surface: "#0f172a", onSurface: "#0f172a" } },
+            },
+          })
+        );
+        writeFileSync(
+          tPath,
+          JSON.stringify({
+            ds: {
+              surface: {
+                $type: "color",
+                $value: { colorSpace: "srgb", components: [1, 1, 1], hex: "#ffffff" },
+                $extensions: {
+                  [extModeKey]: {
+                    light: { colorSpace: "srgb", components: [1, 1, 1], hex: "#ffffff" },
+                    dark: { colorSpace: "srgb", components: [0.0588, 0.0902, 0.1647], hex: "#0f172a" },
+                  },
+                },
+              },
+              onSurface: { $type: "color", $value: { $ref: "#/ds/surface/$value/hex" } },
+            },
+          })
+        );
+        const ptrCmp = compareVertices({ figmaPath: fPath, tokensArg: tPath });
+        assert.deepEqual(
+          ptrCmp.valueDrift,
+          [],
+          `R84 #10 (${extModeKey}): expected 0 valueDrift, got ${JSON.stringify(ptrCmp.valueDrift)}`
+        );
+      }
+
+      // Round 84 #11: compareDefinedToShipped must run detectDominantPrefix(noLightDtcg/noModeDtcg, shippedUnique) on mixed DTCG+CSS
+      const r84MixDir = join(scratch, "r84-mixed-shipped");
+      const r84TokDir = join(r84MixDir, "tokens");
+      mkdirSync(r84TokDir, { recursive: true });
+      const r84Rt = join(r84MixDir, "rt.json");
+      writeFileSync(
+        join(r84TokDir, "design.tokens.json"),
+        JSON.stringify({
+          ds: {
+            bg: {
+              surface: { $type: "color", $value: "#ffffff", $extensions: { mode: { light: "#ffffff", dark: "#0f172a" } } },
+              card: { $type: "color", $value: "#f8fafc", $extensions: { mode: { light: "#f8fafc", dark: "#1e293b" } } },
+            },
+            text: { primary: { $type: "color", $value: "#111827", $extensions: { mode: { light: "#111827", dark: "#f8fafc" } } } },
+            space: { md: { $type: "dimension", $value: "16px" } },
+          },
+        })
+      );
+      writeFileSync(join(r84TokDir, "extra.css"), ":root { --header-h: 64px; --sidebar-w: 240px; --footer-h: 48px; }");
+      writeFileSync(
+        r84Rt,
+        JSON.stringify({
+          schema: "dsaf-runtime/1",
+          allPassed: true,
+          files: [
+            {
+              computedVars: {
+                "--bg-surface": "rgb(255, 255, 255)",
+                "--bg-card": "rgb(248, 250, 252)",
+                "--text-primary": "rgb(17, 24, 39)",
+                "--space-md": "16px",
+                "--header-h": "64px",
+                "--sidebar-w": "240px",
+                "--footer-h": "48px",
+              },
+              checks: [{}],
+            },
+          ],
+        })
+      );
+      const r84ShipCmp = compareDefinedToShipped({ tokensArg: r84TokDir, runtimePath: r84Rt });
+      assert.equal(r84ShipCmp.summary.detectedPrefix, "ds", `R84 #11: expected detectedPrefix='ds', got ${r84ShipCmp.summary.detectedPrefix}`);
+      assert.equal(r84ShipCmp.summary.matchedCount, 7);
+      assert.equal(r84ShipCmp.summary.definedNotShippedCount, 0);
+      assert.equal(r84ShipCmp.summary.triangulationCoveragePct, 100);
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

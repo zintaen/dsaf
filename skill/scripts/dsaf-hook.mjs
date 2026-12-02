@@ -28,6 +28,7 @@ import {
   exitAfterStdoutFlush,
   extractImportantStyleSurfacePreservingLines,
   extractRealStyleBlocks,
+  extractStyledAttrsStyleValueSpans,
   findBalancedDelimEndSimple,
   findCssInJsTemplateRanges,
   findHardcodedColorFunctions,
@@ -1174,7 +1175,7 @@ export function extractAtApplyStatements(cssStr) {
       continue;
     }
     if (ch === "$" && s[i + 1] === "{") {
-      const endE = findBalancedDelimEndSimple(s, i + 1, "{", "}");
+      const endE = findBalancedDelimEndSimple(s, i + 1, "{", "}", true);
       if (endE !== -1) {
         i = endE + 1;
         continue;
@@ -1285,7 +1286,7 @@ export function extractAtApplyStatements(cssStr) {
             continue;
           }
           if (kc === "$" && s[k + 1] === "{") {
-            const endE = findBalancedDelimEndSimple(s, k + 1, "{", "}");
+            const endE = findBalancedDelimEndSimple(s, k + 1, "{", "}", true);
             if (endE !== -1) {
               k = endE + 1;
               continue;
@@ -5019,7 +5020,7 @@ export function buildTailwindScanSurfacePreservingLines(surface, isStyle = false
         continue;
       }
       if (ch === "$" && ts[i + 1] === "{") {
-        const endE = findBalancedDelimEndSimple(ts, i + 1, "{", "}");
+        const endE = findBalancedDelimEndSimple(ts, i + 1, "{", "}", true);
         if (endE !== -1) {
           const fill = cssQ || brDepth > 0 ? "_" : " ";
           for (let k = i; k <= endE; k++) {
@@ -7729,55 +7730,12 @@ export function scanUiContent(raw, filePath, options = {}) {
     : { filePath };
   const cleanComments = stripCommentsPreservingLines(raw, sfcCommentOpts);
   const findings = [];
-  const findBal = (srcStr, openIdx, openCh, closeCh, allowRegex = true) => {
-    let depth = 1;
-    let q = null;
-    let lastSig = openCh;
-    const parenStack = [];
-    for (let k = openIdx + 1; k < srcStr.length; k++) {
-      const c = srcStr[k];
-      if (q) {
-        if (c === "\\" && k + 1 < srcStr.length) { k++; continue; }
-        if (q === "`" && c === "$" && srcStr[k + 1] === "{") {
-          const se = findBal(srcStr, k + 1, "{", "}", true);
-          if (se === -1) return -1;
-          k = se;
-          lastSig = "}";
-          continue;
-        }
-        if (c === q || (q !== "`" && c === "\n")) {
-          q = null;
-          lastSig = c;
-        }
-        continue;
-      }
-      if (allowRegex) {
-        const reEnd = skipJsRegexInExpr(srcStr, k, lastSig, openIdx + 1);
-        if (reEnd !== -1) {
-          k = reEnd - 1;
-          lastSig = "/";
-          continue;
-        }
-      }
-      if (c === '"' || c === "'" || c === "`") q = c;
-      else if (c === openCh) depth++;
-      else if (c === closeCh) {
-        depth--;
-        if (depth === 0) return k;
-      }
-      if (!q) {
-        if (c === "(") {
-          if (allowRegex) parenStack.push(/(?:^|[^\w$.])(?:if|while|for(?:\s+await)?)\s*$/.test(srcStr.slice(Math.max(openIdx + 1, k - 16), k)));
-          lastSig = "(";
-        } else if (c === ")") {
-          lastSig = allowRegex && parenStack.length > 0 && parenStack.pop() ? "control)" : ")";
-        } else if (!/\s/.test(c)) {
-          lastSig = c;
-        }
-      }
-    }
-    return -1;
-  };
+  const allowJsxForFile =
+    !isStyle &&
+    !/\.m?ts$/i.test(filePath) &&
+    (!sfcCommentOpts.isMarkupSfc || /<script\b[^>]*\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(raw));
+  const findBal = (srcStr, openIdx, openCh, closeCh, allowRegex = true) =>
+    findBalancedDelimEndSimple(srcStr, openIdx, openCh, closeCh, allowRegex ? allowJsxForFile : false, false, !allowRegex);
   const skipTsGen = (srcStr, startCur) => {
     let cur = startCur;
     while (cur < srcStr.length && /\s/.test(srcStr[cur])) cur++;
@@ -11229,6 +11187,7 @@ export function scanUiContent(raw, filePath, options = {}) {
           cur = gInter.cur;
           const chainM = /^\s*\.(?:attrs|withConfig)\b\s*/.exec(baseSrc.slice(cur, cur + 64));
           if (!chainM) break;
+          const isAttrsChain = /^\s*\.attrs\b/.test(chainM[0]);
           cur += chainM[0].length;
           const gC = skipTsGen(baseSrc, cur);
           if (!gC.ok) { cur = -1; break; }
@@ -11236,7 +11195,11 @@ export function scanUiContent(raw, filePath, options = {}) {
           if (baseSrc[cur] === "(") {
             const endP = findBal(baseSrc, cur, "(", ")");
             if (endP === -1) { cur = -1; break; }
-            localChainSpans.push([cur + 1, endP]);
+            if (isAttrsChain) {
+              for (const [vs, ve] of extractStyledAttrsStyleValueSpans(baseSrc, cur + 1, endP, allowJsxForFile)) {
+                localChainSpans.push([vs, ve]);
+              }
+            }
             cur = endP + 1;
             while (cur < baseSrc.length && /\s/.test(baseSrc[cur])) cur++;
           }
@@ -16660,6 +16623,70 @@ function runSelfTest() {
         `R83 #3: expected 3 hardcoded-color hits (not custom props), got ${JSON.stringify(r83GenRes.active)}`
       );
       assert.equal(r83GenRes.active.filter((f) => f.ruleId === "dsaf/important-override").length, 2);
+
+      // Round 84 #5: Reflex must ignore .withConfig metadata and non-style keys in .attrs(...)
+      const r84NonStyleSrc = [
+        'const Link = styled.a.attrs({ href: "#bad", title: "Urgent !important" })`color: inherit;`;',
+        'const Card = styled.div.withConfig({ displayName: "Card #bad", componentId: "sc-#123456" })`display: block;`;',
+        'const Box = styled.div.attrs({ className: "bg-[#112233] p-[12px]" })`display: block;`;',
+        "",
+      ].join("\n");
+      assert.equal(
+        scanUiContent(r84NonStyleSrc, "r84-nonstyle.tsx", { tier: "all" }).active.length,
+        0,
+        "R84 #5: non-style .attrs and .withConfig metadata must produce 0 findings"
+      );
+
+      // Round 84 #1 (HIGH-1) & #3 (MEDIUM-2): JSX apostrophes inside styled/sx/style-jsx and HTML href=//host without slash
+      const r84Box = [
+        "const Box = styled.div`",
+        "  ${() => <span>Don't</span>}",
+        "  --priv: #123456;",
+        "  color: #ff00aa !important;",
+        "  outline: none !important;",
+        "`;",
+        "",
+      ].join("\n");
+      const r84BoxRes = scanUiContent(r84Box, "Box.tsx", { tier: "all" });
+      assert.equal(r84BoxRes.counts.floor, 1, `R84 HIGH-1 Box: ${JSON.stringify(r84BoxRes.active)}`);
+      assert.equal(r84BoxRes.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 1);
+      assert.equal(r84BoxRes.active.filter((f) => f.ruleId === "dsaf/important-override").length, 2);
+
+      const r84Btn = [
+        "const Btn = styled((props) => <button {...props}>Don't click</button>)`",
+        "  /* dsaf-ignore dsaf/important-override -- legacy specificity override */",
+        "  color: #ff00aa !important;",
+        "  outline: none;",
+        "`;",
+        "",
+      ].join("\n");
+      const r84BtnRes = scanUiContent(r84Btn, "Btn.tsx", { tier: "all" });
+      assert.equal(r84BtnRes.counts.floor, 1, `R84 HIGH-1 Btn: ${JSON.stringify(r84BtnRes.active)}`);
+      assert.equal(r84BtnRes.active.filter((f) => f.ruleId === "dsaf/important-override").length, 0);
+      assert.equal(r84BtnRes.waived.filter((f) => f.ruleId === "dsaf/important-override").length, 1);
+
+      const r84StyleJsx = [
+        "export const D = () => (",
+        "  <style jsx>{`",
+        "    ${() => <><span>Don't</span><span>It's ok</span></>}",
+        "    .real { outline: none; }",
+        "  `}</style>",
+        ");",
+        "",
+      ].join("\n");
+      const r84StyleJsxRes = scanUiContent(r84StyleJsx, "D.tsx", { tier: "all" });
+      assert.equal(r84StyleJsxRes.counts.floor, 1);
+      assert.match(r84StyleJsxRes.active[0].message, /on `\.real`/);
+
+      const r84HtmlProto = '<link rel=dns-prefetch href=//cdn.example.com><button style="outline: none; color: #ff00aa">X</button>\n';
+      for (const [fn, src] of [
+        ["r84.html", r84HtmlProto],
+        ["r84.vue", `<template>${r84HtmlProto}</template>\n`],
+      ]) {
+        const res = scanUiContent(src, fn, { tier: "all" });
+        assert.equal(res.counts.floor, 1, `R84 #3 (${fn}): expected outline-none finding`);
+        assert.equal(res.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 1);
+      }
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");
