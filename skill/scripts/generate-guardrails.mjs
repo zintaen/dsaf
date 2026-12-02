@@ -57,7 +57,7 @@ const QUOTED_HEX_RE = /["']#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9
 const SVG_PROP_HEX_RE =
   /(?<![-\\w])(?:fill|stroke|stopColor|stop-color|floodColor|flood-color|lightingColor|lighting-color)\\s*(?:=|:)\\s*(?:\\{\\s*)?["']#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})["'](?:\\s*\\})?/gi;
 const TW_ARB_COLOR_RE =
-  /(?<=^|[\\s"'\`:!])(!?(?:bg|text|border(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block|[trblxyse]))?|divide(?:-[xy])?|(?:drop-|inset-|text-)?shadow|caret|(?:inset-)?ring(?:-offset)?|placeholder|fill|stroke|from|to|via|accent|outline|decoration)-\\[[^\\]\\s]+\\]!?|!?\\[(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color):[^\\]\\s]+\\]!?)/gi;
+  /(?<=^|[\\s"'\`:!])(!?(?:bg|text|border(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block|[trblxyse]))?|divide(?:-[xy])?|(?:drop-|inset-|text-)?shadow|caret|(?:inset-)?ring(?:-offset)?|placeholder|fill|stroke|from|to|via|accent|outline|decoration)-\\[(?:[^\\[\\]\\s]|\\[[^\\[\\]\\s]*\\])+\\]!?|!?\\[(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color):(?:[^\\[\\]\\s]|\\[[^\\[\\]\\s]*\\])+\\]!?)/gi;
 const TW_ARB_SPACE_RE =
   /(?<=^|[\\s"'\`:!])(!?-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\\[-?\\d+(?:\\.\\d+)?px\\]!?|!?\\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:[\\s_]*-?\\d+(?:\\.\\d+)?px\\]!?)/gi;
 const TW_ARB_RE = new RegExp(TW_ARB_COLOR_RE.source + "|" + TW_ARB_SPACE_RE.source, "gi");
@@ -4702,6 +4702,12 @@ function extractAtApplyStatements(cssStr) {
   return out;
 }
 
+function resolveDynamicColorFallback(exprSlice) {
+  const trimmed = String(exprSlice || "").trim();
+  if (!trimmed) return " ";
+  if (/^[+-]?(?:\\d+(?:\\.\\d+)?|\\.\\d+)%?$/.test(trimmed)) return " " + trimmed + " ";
+  return " var(--_) ";
+}
 function projectExprChunksPreservingLines(rawSpan, exprSlice, transformChunk, fallbackToken = " ", onCssChunk = null, transformRawTpl = null, allowJsx = false) {
   const countNl = (str) => {
     let n = 0;
@@ -4928,16 +4934,17 @@ function extractColorsFromTplCss(innerCss, onNestedCss = null, depth = 0, allowJ
       const nestedCb = onNestedCss ? (rc, cc, ld) => onNestedCss(rc, cc, nlAtExpr + ld) : null;
       const spanSlice = s.slice(i, endE + 1);
       for (let k = i; k <= endE; k++) if (s[k] === "\\n") srcNl++;
+      const colorExprSlice = maskHexSelectorKeys(stripCssCustomPropDefs(s.slice(i + 2, endE), true, true, allowJsx));
       out.push(
         projectExprChunksPreservingLines(
           spanSlice,
-          maskHexSelectorKeys(stripCssCustomPropDefs(s.slice(i + 2, endE), true, true, allowJsx)),
+          colorExprSlice,
           (lit) =>
             maskCssNonColorHashes(
               maskCssQuotedStrings(stripCssCustomPropDefs(stripTokenBlocks(lit, true, false), false, false)),
               false
             ),
-          " var(--_) ",
+          resolveDynamicColorFallback(colorExprSlice),
           nestedCb,
           (rawTplBody, tplDelta, allowW) => {
             const tplBaseDelta = nlAtExpr + tplDelta;
@@ -5163,12 +5170,13 @@ function extractColorsFromSvelteQuoted(attrCss) {
     if (ch === "{") {
       const endB = findBalancedDelimEnd(s, i, "{", "}");
       if (endB !== -1) {
+        const svelteExprSlice = s.slice(i + 1, endB);
         out.push(
           projectExprChunksPreservingLines(
             s.slice(i, endB + 1),
-            s.slice(i + 1, endB),
+            svelteExprSlice,
             (txt) => maskCssQuotedStrings(stripCssCustomPropDefs(txt, false, false)),
-            " "
+            resolveDynamicColorFallback(svelteExprSlice)
           )
         );
         i = endB + 1;
@@ -13290,6 +13298,33 @@ export const Logo = () => (
         const res = runGate(checker, fp, { DSAF_MAX_TW_ARBITRARY: "0", DSAF_MAX_HARDCODED_COLORS: "0" });
         assert.equal(res.status, 1, `R93 A3-L1 flagged (${label}): ${res.stdout}`);
         assert.match(res.stdout, /twArbitrary=1\b/, `R93 A3-L1 flagged (${label}): expected twArbitrary=1, got ${res.stdout}`);
+      }
+
+      // Round 95 A3-M1: nested bracket Tailwind arbitrary colors (e.g. theme(colors.blue[500]))
+      for (const [label, fn, cls, expStatus, expRe] of [
+        ["nested grad hex-first", "r95-nest-1.tsx", "bg-[linear-gradient(#ff0000,theme(colors.blue[500]))]", 1, /twArbitrary=1\b/],
+        ["nested grad theme-first", "r95-nest-2.tsx", "bg-[linear-gradient(theme(colors.blue[500]),#ff0000)]", 1, /twArbitrary=1\b/],
+        ["nested theme only", "r95-nest-ok.tsx", "bg-[theme(colors.blue[500])]", 0, /twArbitrary=0\b/],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, `export const X = () => <div className="${cls}" />;\n`);
+        const res = runGate(checker, fp, { DSAF_MAX_TW_ARBITRARY: "0", DSAF_MAX_HARDCODED_COLORS: "0" });
+        assert.equal(res.status, expStatus, `R95 A3-M1 (${label}): ${res.stdout}`);
+        assert.match(res.stdout, expRe, `R95 A3-M1 (${label}): expected ${expRe}, got ${res.stdout}`);
+      }
+
+      // Round 95 A3-M3: numeric tpl interp vs dynamic Svelte quoted attr brace interp
+      for (const [label, fn, src, expStatus, expRe] of [
+        ["numeric rgb interp in tpl", "r95-num-tpl.tsx", "export const A = () => <div style={{ color: `rgb(${255}, 0, 0)` }} />;\n", 1, /styleColors=1\b/],
+        ["dynamic svelte style attr", "r95-sv-dyn1.svelte", '<script>export let r;</script><div style="color: rgb({r}, 0, 0)">hi</div>\n', 0, /styleColors=0\b/],
+        ["dynamic svelte style dir", "r95-sv-dyn2.svelte", '<script>export let r;</script><div style:color="rgb({r}, 0, 0)">hi</div>\n', 0, /styleColors=0\b/],
+        ["numeric rgb svelte attr", "r95-sv-num.svelte", '<div style="color: rgb({255}, 0, 0)">hi</div>\n', 1, /styleColors=1\b/],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, src);
+        const res = runGate(checker, fp, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_TW_ARBITRARY: "0" });
+        assert.equal(res.status, expStatus, `R95 A3-M3 (${label}): ${res.stdout}`);
+        assert.match(res.stdout, expRe, `R95 A3-M3 (${label}): expected ${expRe}, got ${res.stdout}`);
       }
     }
 

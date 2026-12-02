@@ -1670,6 +1670,15 @@ export function splitTailwindVariants(token) {
   let selfFocusIdx = -1;
   let targetIdx = -1;
   let embeddedTargetFocus = false;
+  let hasRawPrefix = null;
+  const demoteHasFocusToCond = () => {
+    if (focusKind === "has-focus" && hasRawPrefix && relScope === null) {
+      condPrefixes.add(hasRawPrefix);
+      hasInner = null;
+      hasRawPrefix = null;
+      focusKind = null;
+    }
+  };
   for (const rawV of parts) {
     partIdx++;
     const v = rawV.replace(/^!+/, "");
@@ -1678,6 +1687,7 @@ export function splitTailwindVariants(token) {
       if (relScope !== null) {
         condPrefixes.add(`__self_${lv}`);
       } else {
+        demoteHasFocusToCond();
         selfFocusKind = lv;
         focusKind = "focus-visible";
         if (selfFocusIdx === -1) selfFocusIdx = partIdx;
@@ -1686,6 +1696,7 @@ export function splitTailwindVariants(token) {
       if (relScope !== null) {
         condPrefixes.add(`__self_${lv}`);
       } else {
+        demoteHasFocusToCond();
         if (!selfFocusKind || selfFocusKind === "focus-within") selfFocusKind = lv;
         if (!focusKind) focusKind = "focus";
         if (selfFocusIdx === -1) selfFocusIdx = partIdx;
@@ -1694,6 +1705,7 @@ export function splitTailwindVariants(token) {
       if (relScope !== null) {
         condPrefixes.add(`__self_${lv}`);
       } else {
+        demoteHasFocusToCond();
         if (!selfFocusKind) selfFocusKind = lv;
         if (!focusKind) focusKind = "focus-within";
       }
@@ -1702,6 +1714,7 @@ export function splitTailwindVariants(token) {
       if (relScope !== null) {
         condPrefixes.add(`__self_${dfKind}`);
       } else {
+        demoteHasFocusToCond();
         if (dfKind === "focus-visible") {
           selfFocusKind = "focus-visible";
           focusKind = "focus-visible";
@@ -1713,7 +1726,11 @@ export function splitTailwindVariants(token) {
         if (!relFocusPrefix) relFocusPrefix = v;
       }
     } else {
-      const hasM = /^has-(?:\[(.*:focus(?:-visible|-within)?.*)\]|\((.*:focus(?:-visible|-within)?.*)\))$/i.exec(v);
+      const hasRawM = /^has-(?:\[(.*)\]|\((.*)\))$/i.exec(v);
+      const hasM =
+        hasRawM && /(?<!\\):focus(?:-visible|-within)?(?![a-z-])/i.test(stripNotPseudo((hasRawM[1] ?? hasRawM[2] ?? "").toLowerCase()))
+          ? hasRawM
+          : null;
       const hasShorthandM = !hasM ? /^has-(focus(?:-visible|-within)?)$/i.exec(v) : null;
       const relHasNamedM =
         !hasM && !hasShorthandM
@@ -1735,8 +1752,12 @@ export function splitTailwindVariants(token) {
         if (!focusKind) {
           focusKind = "has-focus";
           hasInner = hasM ? (hasM[1] ?? hasM[2]) : `:${hasShorthandM[1].toLowerCase()}`;
+          hasRawPrefix = lv;
+        } else {
+          condPrefixes.add(lv);
         }
       } else if (relHasNamedM) {
+        demoteHasFocusToCond();
         if (selfFocusKind) {
           condPrefixes.add(`__self_${selfFocusKind}`);
           selfFocusKind = null;
@@ -1752,6 +1773,7 @@ export function splitTailwindVariants(token) {
         relHasArbM &&
         /(?<!\\):focus(?:-visible|-within)?(?![a-z-])/i.test(stripNotPseudo((relHasArbM[2] ?? relHasArbM[3] ?? "").toLowerCase()))
       ) {
+        demoteHasFocusToCond();
         if (selfFocusKind) {
           condPrefixes.add(`__self_${selfFocusKind}`);
           selfFocusKind = null;
@@ -1763,6 +1785,7 @@ export function splitTailwindVariants(token) {
         relScope = nm ? `${gp}/${nm}` : gp;
         relFocusPrefix = v;
       } else if (relNamedM) {
+        demoteHasFocusToCond();
         if (selfFocusKind) {
           condPrefixes.add(`__self_${selfFocusKind}`);
           selfFocusKind = null;
@@ -1784,6 +1807,7 @@ export function splitTailwindVariants(token) {
         !/(?<!\\):(?:hover|active)(?![a-zA-Z0-9_-])/i.test(stripNotPseudo(relArbM[2].toLowerCase())) &&
         /(?<!\\):focus(?:-visible|-within)?(?![a-z-])/i.test(stripNotPseudo(relArbM[2].toLowerCase()))
       ) {
+        demoteHasFocusToCond();
         if (selfFocusKind) {
           condPrefixes.add(`__self_${selfFocusKind}`);
           selfFocusKind = null;
@@ -1817,6 +1841,7 @@ export function splitTailwindVariants(token) {
           const sufHasFv = /(?<!\\):focus-visible(?![a-z-])/i.test(sufNoNot) || DATA_FV_ATTR_RE.test(sufNoNot);
           const sufHasF = !sufHasFv && (/(?<!\\):focus(?![a-z-])/i.test(sufNoNot) || DATA_FOCUSED_ATTR_RE.test(sufNoNot));
           if (!sufHasHoverOrActive && (sufHasFv || sufHasF)) {
+            demoteHasFocusToCond();
             if (sufHasFv) focusKind = "focus-visible";
             else if (!focusKind) focusKind = "focus";
             embeddedTargetFocus = true;
@@ -1842,6 +1867,9 @@ export function splitTailwindVariants(token) {
           if (!focusKind) {
             focusKind = "has-focus";
             hasInner = hasExt.hasFocusArgs.join(",");
+            hasRawPrefix = lv;
+          } else {
+            condPrefixes.add(lv);
           }
           const rawHasExt = extractTopLevelHasFocusArgs(inner);
           const remRaw = rawHasExt.outsideHasStr.trim();
@@ -1855,6 +1883,7 @@ export function splitTailwindVariants(token) {
           const innerHasF = !innerHasFv && (/(?<!\\):focus(?![a-z-])/i.test(innerNoNot) || innerHasDataF);
           const innerHasFw = !innerHasFv && !innerHasF && /(?<!\\):focus-within(?![a-z-])/i.test(innerNoNot);
           if (innerHasFv || innerHasF || innerHasFw) {
+            demoteHasFocusToCond();
             if (innerHasFv) focusKind = "focus-visible";
             else if (!focusKind) focusKind = innerHasF ? "focus" : "focus-within";
             if ((innerHasFv || innerHasF) && relScope === null && selfFocusIdx === -1) selfFocusIdx = partIdx;
@@ -1898,15 +1927,17 @@ export function splitTailwindVariants(token) {
 }
 
 const TW_NESTED_BRACKET = "\\[(?:[^\\[\\]\\s`;]|\\[[^\\[\\]\\s`;]*\\])+\\]";
+const TW_VAL_BRACKET_INNER = "(?:[^\\[\\]\\s\"'`;]|\\[[^\\[\\]\\s\"'`;]*\\])+";
+const TW_VAL_BRACKET = `\\[${TW_VAL_BRACKET_INNER}\\]`;
 const TW_NESTED_PAREN = "\\((?:[^()\\s`;]|\\([^()\\s`;]*\\))+\\)";
 export const TW_VARIANT_SEG = `(?:(?:\\*{1,2}|@?${TW_NESTED_BRACKET}|@?[a-zA-Z0-9_-]+(?:-(?:${TW_NESTED_BRACKET}|${TW_NESTED_PAREN}))?)(?:/[a-zA-Z0-9_-]+)?):`;
 export const TW_TRANS_ALL_CORE = `(?:transition-all|transition-\\[[^\\]\\s\`;]*?(?<![a-zA-Z0-9-])all(?![a-zA-Z0-9-])[^\\]\\s\`;]*\\]|\\[transition(?:-property)?:[^\\]\\s\`;]*?(?<![a-zA-Z0-9-])all(?![a-zA-Z0-9-])[^\\]\\s\`;]*\\])`;
 export const TW_VW_CORE = `(?:(?:min-|max-)?w-screen(?![a-zA-Z0-9_-])|(?:min-|max-)?(?:w|size)-\\[[^\\]\\s\`;]*?(?<![a-zA-Z0-9]|[a-zA-Z0-9]-)100vw(?![a-zA-Z0-9]|-[a-zA-Z])[^\\]\\s\`;]*\\]|\\[(?:min-|max-)?(?:width|inline-size):[^\\]\\s\`;]*?(?<![a-zA-Z0-9]|[a-zA-Z0-9]-)100vw(?![a-zA-Z0-9]|-[a-zA-Z])[^\\]\\s\`;]*\\])`;
-const TW_SHADOW_VIS_BODY = `(?:shadow-${TW_NESTED_BRACKET}|\\[box-shadow:[^\\]\\s\`;]+\\])`;
+const TW_SHADOW_VIS_BODY = `(?:shadow-${TW_NESTED_BRACKET}|\\[box-shadow:${TW_VAL_BRACKET_INNER}\\])`;
 const TW_ZERO_LEN_OR_NONE = "(?:(?:length|color):)?(?:(?:0(?:\\.0+)?|\\.0+)(?:px|rem|em|vw|vh|%)?|none|hidden|transparent)";
 const TW_ZERO_ALPHA_MOD = "(?:\\/(?:(?:0(?:\\.0+)?|\\.0+)%?|\\[(?:0(?:\\.0+)?|\\.0+)%?\\]))";
-const TW_OUTLINE_REM_BODY = `(?:outline-(?:none|0|hidden|transparent|opacity-(?:0+(?:\\.0+)?|\\[(?:0+(?:\\.0+)?|\\.0+)%?\\])|${TW_NESTED_BRACKET}${TW_ZERO_ALPHA_MOD}?|(?!offset-)[^\\s"'\`;/]+${TW_ZERO_ALPHA_MOD})|\\[outline(?:-(?:style|width|color))?:(?:${TW_ZERO_LEN_OR_NONE}|[^\\]\\s\`;]+)\\])`;
-const TW_VAL_CHAR = "(?:[a-zA-Z0-9_/.#%-]|\\[[^\\s\"'`;\\]]+\\]|\\([^\\s\"'`;)]+\\))+";
+const TW_OUTLINE_REM_BODY = `(?:outline-(?:none|0|hidden|transparent|opacity-(?:0+(?:\\.0+)?|\\[(?:0+(?:\\.0+)?|\\.0+)%?\\])|${TW_NESTED_BRACKET}${TW_ZERO_ALPHA_MOD}?|(?!offset-)[^\\s"'\`;/]+${TW_ZERO_ALPHA_MOD})|\\[outline(?:-(?:style|width|color))?:(?:${TW_ZERO_LEN_OR_NONE}|${TW_VAL_BRACKET_INNER})\\])`;
+const TW_VAL_CHAR = `(?:[a-zA-Z0-9_/.#%-]|${TW_VAL_BRACKET}|\\([^\\s"'\`;)]+\\))+`;
 const TW_ARB_BORDER_SIDE =
   "(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block|[trblxyse]))?";
 const BORDER_SIDE_WORD_MAP = {
@@ -1930,11 +1961,11 @@ const BORDER_SIDE_WORD_MAP = {
   e: "e",
 };
 const TW_BORDER_VIS_BODY =
-  `(?:border(?![a-zA-Z0-9_-])|border-(?!none\\b|0\\b|transparent\\b|hidden\\b|collapse\\b|separate\\b|spacing-|opacity-|\\[${TW_ZERO_LEN_OR_NONE}\\])${TW_VAL_CHAR}|\\[border${TW_ARB_BORDER_SIDE}(?:-(?:style|width|color))?:(?!${TW_ZERO_LEN_OR_NONE}\\])[^\\]\\s\`;]+\\])`;
+  `(?:border(?![a-zA-Z0-9_-])|border-(?!none\\b|0\\b|transparent\\b|hidden\\b|collapse\\b|separate\\b|spacing-|opacity-|\\[${TW_ZERO_LEN_OR_NONE}\\])${TW_VAL_CHAR}|\\[border${TW_ARB_BORDER_SIDE}(?:-(?:style|width|color))?:(?!${TW_ZERO_LEN_OR_NONE}\\])(?:${TW_VAL_BRACKET_INNER})\\])`;
 const TW_RING_VIS_BODY =
   `(?:(?:inset-)?ring(?![a-zA-Z0-9_-])|(?:inset-)?ring-(?!0\\b|none\\b|transparent\\b|offset-|inset\\b|opacity-|\\[${TW_ZERO_LEN_OR_NONE}\\])${TW_VAL_CHAR})`;
 const TW_OUTLINE_VIS_BODY =
-  `(?:outline(?![a-zA-Z0-9_-])|outline-(?!none\\b|0\\b|hidden\\b|transparent\\b|offset-|opacity-|\\[${TW_ZERO_LEN_OR_NONE}\\])${TW_VAL_CHAR}|\\[outline(?:-(?:style|width|color))?:(?!${TW_ZERO_LEN_OR_NONE}\\])[^\\]\\s\`;]+\\])`;
+  `(?:outline(?![a-zA-Z0-9_-])|outline-(?!none\\b|0\\b|hidden\\b|transparent\\b|offset-|opacity-|\\[${TW_ZERO_LEN_OR_NONE}\\])${TW_VAL_CHAR}|\\[outline(?:-(?:style|width|color))?:(?!${TW_ZERO_LEN_OR_NONE}\\])(?:${TW_VAL_BRACKET_INNER})\\])`;
 const TW_ARB_COLOR_PREFIX_RE =
   "(?:bg|text|border(?:-(?:t|r|b|l|x|y|s|e))?|divide|fill|stroke|(?:inset-)?ring(?:-offset)?|from|to|via|accent|outline|decoration|shadow|caret|placeholder)";
 
@@ -2106,7 +2137,7 @@ const TW_OUTLINE_REM_CORE_RE = new RegExp(`^${TW_OUTLINE_REM_BODY}$`, "i");
 const TW_FOCUS_REP_CORE_RE = new RegExp(`^(?:${TW_RING_VIS_BODY}|${TW_OUTLINE_VIS_BODY}|${TW_BORDER_VIS_BODY}|${TW_SHADOW_VIS_BODY})$`, "i");
 const TW_OUTLINE_VIS_CORE_RE = new RegExp(`^${TW_OUTLINE_VIS_BODY}$`, "i");
 const TW_RING_BORDER_CORE_RE = new RegExp(
-  `^(?:(?:inset-ring|ring|border|outline|shadow)(?:-[^\\s"'\`;]+)?|\\[(?:inset-ring|ring|border${TW_ARB_BORDER_SIDE}|outline|box-shadow)(?:-(?:style|width|color))?:[^\\]\\s\`;]+\\])$`,
+  `^(?:(?:inset-ring|ring|border|outline|shadow)(?:-[^\\s"'\`;]+)?|\\[(?:inset-ring|ring|border${TW_ARB_BORDER_SIDE}|outline|box-shadow)(?:-(?:style|width|color))?:(?:${TW_VAL_BRACKET_INNER})\\])$`,
   "i"
 );
 const TW_TRANS_ALL_CORE_RE = new RegExp(`^${TW_TRANS_ALL_CORE}$`, "i");
@@ -2443,20 +2474,31 @@ export function isInvisibleTwFocusUtility(tok) {
   }
   if (/^(?:(?:inset-)?ring|border|outline)-opacity-(?:0+(?:\.0+)?|\[(?:0+(?:\.0+)?|\.0+)%?\])$/i.test(util)) return true;
   if (/\/(?:(?:0(?:\.0+)?|\.0+)%?|\[(?:0(?:\.0+)?|\.0+)%?\])$/.test(util)) return true;
-  const arbPropM = new RegExp(`^\\[(outline|border${TW_ARB_BORDER_SIDE}|(?:inset-)?ring)(?:-(style|width|color))?:([^\\]]+)\\]$`, "i").exec(util);
+  const arbPropM =
+    util.startsWith("[") && findTwBalancedEnd(util, 0, "[", "]") === util.length - 1
+      ? new RegExp(`^(outline|border${TW_ARB_BORDER_SIDE}|(?:inset-)?ring)(?:-(style|width|color))?:(.+)$`, "i").exec(util.slice(1, -1))
+      : null;
   if (arbPropM) {
     if (arbPropM[2]?.toLowerCase() === "color") return isArbitraryFocusSpecInvisible(arbPropM[1], `color:${arbPropM[3]}`);
     return isArbitraryFocusSpecInvisible(arbPropM[1], arbPropM[3]);
   }
   const propM = new RegExp(`^(outline|border${TW_ARB_BORDER_SIDE}|(?:inset-)?ring)(?=-|$)`, "i").exec(util);
   const utilProp = propM ? propM[1] : "";
-  for (const bm of util.matchAll(/\[([^\]]+)\]/g)) {
-    if (isArbitraryFocusSpecInvisible(utilProp, bm[1])) return true;
+  for (let bi = util.indexOf("["); bi !== -1; ) {
+    const bEnd = findTwBalancedEnd(util, bi, "[", "]");
+    if (bEnd <= bi) break;
+    if (isArbitraryFocusSpecInvisible(utilProp, util.slice(bi + 1, bEnd))) return true;
+    bi = util.indexOf("[", bEnd + 1);
   }
   if (/^shadow-none$/i.test(util)) return true;
-  const shadowBracketM = /^(?:shadow-\[([^\]]+)\]|\[box-shadow:([^\]]+)\])$/i.exec(util);
-  if (shadowBracketM) {
-    const rawShadow = (shadowBracketM[1] || shadowBracketM[2] || "").replace(/_/g, " ").trim();
+  let rawShadowBracket = null;
+  if (/^shadow-\[/i.test(util) && findTwBalancedEnd(util, 7, "[", "]") === util.length - 1) {
+    rawShadowBracket = util.slice(8, -1);
+  } else if (/^\[box-shadow:/i.test(util) && findTwBalancedEnd(util, 0, "[", "]") === util.length - 1) {
+    rawShadowBracket = util.slice(12, -1);
+  }
+  if (rawShadowBracket !== null) {
+    const rawShadow = rawShadowBracket.replace(/_/g, " ").trim();
     if (!rawShadow) return true;
     const layers = splitTopLevelCommas(rawShadow).filter(Boolean);
     return layers.length === 0 || !layers.some((l) => isBoxShadowLayerVisible(l));
@@ -2567,7 +2609,10 @@ function classifyTwRingOrBorder(tok) {
     }
     return null;
   }
-  const arbPm = new RegExp(`^\\[(inset-ring|ring|border|outline)(${TW_ARB_BORDER_SIDE})(?:-(style|width|color))?:([^\\]]+)\\]$`, "i").exec(util);
+  const arbPm =
+    util.startsWith("[") && findTwBalancedEnd(util, 0, "[", "]") === util.length - 1
+      ? new RegExp(`^(inset-ring|ring|border|outline)(${TW_ARB_BORDER_SIDE})(?:-(style|width|color))?:(.+)$`, "i").exec(util.slice(1, -1))
+      : null;
   if (arbPm && arbPm[2] && arbPm[1].toLowerCase() !== "border") return null;
   const pm = arbPm ? [arbPm[0], arbPm[1]] : /^(inset-ring|ring|border|outline)(?:-|$)/.exec(util);
   if (!pm) return null;
@@ -2606,9 +2651,10 @@ function classifyTwRingOrBorder(tok) {
     let killsWidth = isZeroWidthKw;
     let killsStyle = isNoneStyleKw;
     let killsColor = isTransparentKw || hasZeroMod;
-    const bm = /\[([^\]]+)\]/.exec(noAlphaMod);
-    if (bm) {
-      const inner = bm[1].replace(/_/g, " ").trim().replace(/^[a-z-]+:\s*/i, "");
+    const openBrIdx = noAlphaMod.indexOf("[");
+    const closeBrIdx = openBrIdx !== -1 ? findTwBalancedEnd(noAlphaMod, openBrIdx, "[", "]") : -1;
+    if (closeBrIdx > openBrIdx) {
+      const inner = noAlphaMod.slice(openBrIdx + 1, closeBrIdx).replace(/_/g, " ").trim().replace(/^[a-z-]+:\s*/i, "");
       if (hasZeroAlphaColor(inner) || /\btransparent\b/i.test(inner)) killsColor = true;
       if (/(?:^|\s)(?:none|hidden)(?=$|\s)/i.test(inner)) killsStyle = true;
       if (
@@ -2654,7 +2700,7 @@ function classifyTwRingOrBorder(tok) {
     if (/^(?:-(?:1|2|4|8|\d+))?$/i.test(ringTail) || /^-\(length:--[^)]+\)$/i.test(ringTail)) {
       setsWidth = true;
       setsStyle = true;
-    } else if (/^-\[([^\]]+)\]$/.test(ringTail)) {
+    } else if (ringTail.startsWith("-[") && findTwBalancedEnd(ringTail, 1, "[", "]") === ringTail.length - 1) {
       const inner = ringTail.slice(2, -1).replace(/_/g, " ").trim();
       const tokens = stripCssParens(inner).split(/\s+/).filter(Boolean);
       const hasLen = /^length:/i.test(inner) || tokens.some((t) => /^(?:\d|\.\d)/.test(t));
@@ -2671,7 +2717,7 @@ function classifyTwRingOrBorder(tok) {
       setsStyle = true;
     } else if (/^outline-(?:solid|dashed|dotted|double)$/i.test(bare)) {
       setsStyle = true;
-    } else if (/^outline-\[([^\]]+)\]$/.test(bare)) {
+    } else if (bare.startsWith("outline-[") && findTwBalancedEnd(bare, 8, "[", "]") === bare.length - 1) {
       const inner = bare.slice(9, -1).replace(/_/g, " ").trim();
       const tokens = stripCssParens(inner).split(/\s+/).filter(Boolean);
       const hasLen = /^length:/i.test(inner) || tokens.some((t) => /^(?:\d|\.\d)/.test(t));
@@ -2691,21 +2737,24 @@ function classifyTwRingOrBorder(tok) {
       setsWidth = true;
     } else if (/^border(?:-(?:t|r|b|l|x|y|s|e))?-(?:solid|dashed|dotted|double)$/i.test(bare)) {
       setsStyle = true;
-    } else if (/^border(?:-[trblxyse])?-\[([^\]]+)\]$/.test(bare)) {
-      const inner = bare.replace(/^border(?:-[trblxyse])?-\[/, "").slice(0, -1).replace(/_/g, " ").trim();
-      const tokens = stripCssParens(inner).split(/\s+/).filter(Boolean);
-      const hasLen = /^length:/i.test(inner) || tokens.some((t) => /^(?:\d|\.\d)/.test(t));
-      const hasStyleKw = tokens.some((t) => /^(?:solid|dashed|dotted|double)$/i.test(t));
-      const hasDynamicVal = /\bvar\s*\(|#\{|\$[a-zA-Z0-9_-]+/i.test(inner);
-      const hasCol = /^color:/i.test(inner) || tokens.some((t) => !/^(?:length:|\d|\.\d|solid|dashed|dotted|double)/i.test(t));
-      if (tokens.length > 1 && !hasStyleKw && !hasDynamicVal) {
-        return { family, side, isArbitraryProp, killsWidth: false, killsStyle: true, killsColor: false, setsWidth: false, setsStyle: false, setsColor: hasCol };
-      }
-      setsWidth = hasLen || tokens.length === 0;
-      setsStyle = hasStyleKw || tokens.length === 0;
-      setsColor = hasCol;
     } else {
-      setsColor = true;
+      const bDashBr = bare.indexOf("-[");
+      if (/^border(?:-[trblxyse])?-\[/.test(bare) && bDashBr !== -1 && findTwBalancedEnd(bare, bDashBr + 1, "[", "]") === bare.length - 1) {
+        const inner = bare.slice(bDashBr + 2, -1).replace(/_/g, " ").trim();
+        const tokens = stripCssParens(inner).split(/\s+/).filter(Boolean);
+        const hasLen = /^length:/i.test(inner) || tokens.some((t) => /^(?:\d|\.\d)/.test(t));
+        const hasStyleKw = tokens.some((t) => /^(?:solid|dashed|dotted|double)$/i.test(t));
+        const hasDynamicVal = /\bvar\s*\(|#\{|\$[a-zA-Z0-9_-]+/i.test(inner);
+        const hasCol = /^color:/i.test(inner) || tokens.some((t) => !/^(?:length:|\d|\.\d|solid|dashed|dotted|double)/i.test(t));
+        if (tokens.length > 1 && !hasStyleKw && !hasDynamicVal) {
+          return { family, side, isArbitraryProp, killsWidth: false, killsStyle: true, killsColor: false, setsWidth: false, setsStyle: false, setsColor: hasCol };
+        }
+        setsWidth = hasLen || tokens.length === 0;
+        setsStyle = hasStyleKw || tokens.length === 0;
+        setsColor = hasCol;
+      } else {
+        setsColor = true;
+      }
     }
   }
   return { family, side, isArbitraryProp, killsWidth: false, killsStyle: false, killsColor: false, setsWidth, setsStyle, setsColor };
@@ -10357,7 +10406,32 @@ export function scanUiContent(raw, filePath, options = {}) {
         }
         return cBlocks;
       };
+      const rebaseStyledBlocksOnto = (blocks, targetSel, parentBlk) => {
+        const normTarget = String(targetSel || ".dsaf-styled-root").trim() || ".dsaf-styled-root";
+        const parentConds = Array.isArray(parentBlk?.conditions) ? parentBlk.conditions : [];
+        const parentInKf = Boolean(parentBlk?.inKeyframes);
+        const parentLayer = parentBlk?.layer ?? null;
+        return (blocks || []).map((b) => {
+          const origSel = String(b.resolvedSelector || b.selector || ".dsaf-styled-root");
+          const rebasedSel =
+            normTarget === ".dsaf-styled-root"
+              ? origSel
+              : origSel.replace(/\.dsaf-styled-root(?![a-zA-Z0-9_-])/g, normTarget);
+          const childConds = Array.isArray(b.conditions) ? b.conditions : [];
+          return {
+            ...b,
+            selector: rebasedSel,
+            resolvedSelector: rebasedSel,
+            conditions: parentConds.length > 0 ? [...parentConds, ...childConds] : childConds,
+            inKeyframes: Boolean(b.inKeyframes || parentInKf),
+            layer: b.layer ?? parentLayer,
+          };
+        });
+      };
       const scanCssTemplateSpanFloor = (tr, scanOpts = {}) => {
+        const visitedTpls = scanOpts._visitedTpls instanceof Set ? scanOpts._visitedTpls : new Set();
+        if (visitedTpls.has(tr)) return [];
+        visitedTpls.add(tr);
         const allowExternal = scanOpts.allowExternalFocus !== false;
         const extBlocks = allowExternal && Array.isArray(options.externalCssBlocks) ? options.externalCssBlocks : [];
         const extraSafety = Array.isArray(scanOpts.extraSafetyBlocks) ? scanOpts.extraSafetyBlocks : Array.isArray(tr.extraSafetyBlocks) ? tr.extraSafetyBlocks : [];
@@ -10413,21 +10487,15 @@ export function scanUiContent(raw, filePath, options = {}) {
           }
           tplExprMeta.push({ es, ee, sRel, eRel, inDeclVal });
         }
-        const WRAP_PRE = ".dsaf-styled-root{";
+        const rootSel = String(scanOpts.rootSelectorPrefix || ".dsaf-styled-root").trim() || ".dsaf-styled-root";
+        const WRAP_PRE = `${rootSel}{`;
         const commentFreeTpl = normalizeJsCssQuoteEscapesPreservingOffsets(innerChars.join(""));
         const wrapped = `${WRAP_PRE}${commentFreeTpl}}`;
         const cBlocks = extractCssRuleBlocks(wrapped);
-        if (tr.inKeyframes) {
+        if (tr.inKeyframes || scanOpts.inKeyframes) {
           for (const blk of cBlocks) blk.inKeyframes = true;
         }
         for (const blk of cBlocks) blk.bodyStart += tr.start - WRAP_PRE.length;
-        if (scanOpts.emitFindings === false) return cBlocks;
-        const safetyAll = extraSafety.length > 0 ? [...cBlocks, ...extraSafety.filter((b) => !cBlocks.includes(b))] : cBlocks;
-        const safeFocus = createFocusSafetyChecker(safetyAll, extBlocks);
-        for (const blk of cBlocks) {
-          const effSel = blk.resolvedSelector || blk.selector;
-          checkCssDeclsFloor(blk.body, blk.bodyStart, effSel, blk, safeFocus);
-        }
         const findContainingTplBlock = (sRelPos) => {
           const absPos = tr.start + sRelPos;
           let best = null;
@@ -10437,8 +10505,78 @@ export function scanUiContent(raw, filePath, options = {}) {
               best = b;
             }
           }
-          return best || cBlocks[0] || { selector: ".dsaf-styled-root", resolvedSelector: ".dsaf-styled-root", body: "", bodyStart: tr.start, inKeyframes: false, inStartingStyle: false };
+          return best || cBlocks[0] || { selector: rootSel, resolvedSelector: rootSel, body: "", bodyStart: tr.start, inKeyframes: Boolean(tr.inKeyframes || scanOpts.inKeyframes), inStartingStyle: false };
         };
+        const interpSafetyBlocks = [];
+        for (const meta of tplExprMeta) {
+          if (meta.inDeclVal) continue;
+          const rawExpr = nonStyleClean.slice(meta.es + 2, meta.ee - 1);
+          const containingBlk = findContainingTplBlock(meta.sRel);
+          const effSel = containingBlk.resolvedSelector || containingBlk.selector;
+          const unwrapped = unwrapStyledInterpolationExpr(rawExpr, meta.es + 2);
+          if (unwrapped.length !== 1) continue;
+          const [ul, ur] = trimAttrExprSpan(nonStyleClean, unwrapped[0].offset, unwrapped[0].offset + unwrapped[0].expr.length);
+          const childTr = styledTemplateRanges.find(
+            (r) => r !== tr && r !== scanOpts._skipTpl && !visitedTpls.has(r) && r.outerStart === ul && r.end + 1 === ur
+          );
+          if (childTr) {
+            const childBlocks = scanCssTemplateSpanFloor(childTr, { emitFindings: false, _visitedTpls: visitedTpls, _skipTpl: scanOpts._skipTpl });
+            interpSafetyBlocks.push(...rebaseStyledBlocksOnto(childBlocks, effSel, containingBlk));
+            continue;
+          }
+          const childPc = pendingStyledCalls.find((pcItem) => pcItem.callStart === ul && pcItem.callEnd === ur);
+          if (childPc) {
+            const callBlocks = scanCssInJsCallArgs(
+              childPc.argsStart,
+              childPc.argsEnd,
+              Boolean(tr.inKeyframes || scanOpts.inKeyframes || childPc.isKeyframesCall),
+              [],
+              allowExternal,
+              { emitFindings: false }
+            );
+            interpSafetyBlocks.push(...rebaseStyledBlocksOnto(callBlocks, effSel, containingBlk));
+            continue;
+          }
+          if (!/(?<![a-zA-Z0-9_$.])(?:styled(?:\.[a-zA-Z0-9_$]+|\s*\()|css\s*(?:\(|`)|createGlobalStyle\s*(?:\(|`)|keyframes\s*(?:\(|`))/.test(rawExpr)) {
+            const { values, hasConditionalFalsy } = extractJsStyleExprValues(unwrapped[0].expr, unwrapped[0].offset, null);
+            if (!hasConditionalFalsy && values.length === 1 && !values[0].underCond) {
+              const itemVal = values[0];
+              if (itemVal.val && (itemVal.val.includes(":") || /@apply\b/i.test(itemVal.val))) {
+                const cleanLit = blankCssCustomPropDeclsPreservingLines(
+                  stripRawCssCommentsPreservingLines(normalizeJsCssQuoteEscapesPreservingOffsets(itemVal.val))
+                );
+                if (/\{/.test(cleanLit)) {
+                  const subPre = `${effSel}{`;
+                  const subBlocks = extractCssRuleBlocks(`${subPre}${cleanLit}}`);
+                  const parentConds = Array.isArray(containingBlk.conditions) ? containingBlk.conditions : [];
+                  for (const sb of subBlocks) {
+                    sb.bodyStart += itemVal.offset - subPre.length;
+                    if (parentConds.length > 0) sb.conditions = [...parentConds, ...(sb.conditions || [])];
+                    if (containingBlk.inKeyframes) sb.inKeyframes = true;
+                    if (sb.layer == null && containingBlk.layer != null) sb.layer = containingBlk.layer;
+                  }
+                  interpSafetyBlocks.push(...subBlocks);
+                } else {
+                  interpSafetyBlocks.push({
+                    ...containingBlk,
+                    selector: effSel,
+                    resolvedSelector: effSel,
+                    body: cleanLit,
+                    bodyStart: tr.start + meta.sRel,
+                  });
+                }
+              }
+            }
+          }
+        }
+        const ownAndInterpBlocks = [...cBlocks, ...interpSafetyBlocks];
+        if (scanOpts.emitFindings === false) return ownAndInterpBlocks;
+        const safetyAll = extraSafety.length > 0 ? [...ownAndInterpBlocks, ...extraSafety.filter((b) => !ownAndInterpBlocks.includes(b))] : ownAndInterpBlocks;
+        const safeFocus = createFocusSafetyChecker(safetyAll, extBlocks);
+        for (const blk of cBlocks) {
+          const effSel = blk.resolvedSelector || blk.selector;
+          checkCssDeclsFloor(blk.body, blk.bodyStart, effSel, blk, safeFocus);
+        }
         for (const meta of tplExprMeta) {
           const rawExpr = nonStyleClean.slice(meta.es + 2, meta.ee - 1);
           const containingBlk = findContainingTplBlock(meta.sRel);
@@ -10544,8 +10682,9 @@ export function scanUiContent(raw, filePath, options = {}) {
                   stripRawCssCommentsPreservingLines(normalizeJsCssQuoteEscapesPreservingOffsets(item.val))
                 );
                 if (/\{/.test(cleanLit)) {
-                  const subBlocks = extractCssRuleBlocks(`.dsaf-styled-root{${cleanLit}}`);
-                  for (const sb of subBlocks) sb.bodyStart += item.offset - WRAP_PRE.length;
+                  const subPre = `${effSel}{`;
+                  const subBlocks = extractCssRuleBlocks(`${subPre}${cleanLit}}`);
+                  for (const sb of subBlocks) sb.bodyStart += item.offset - subPre.length;
                   const subSafeFocus = createFocusSafetyChecker(
                     [...safetyAll, ...subBlocks],
                     extBlocks
@@ -10569,7 +10708,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             }
           }
         }
-        return cBlocks;
+        return ownAndInterpBlocks;
       };
 
       const splitCommaTop = (str, lStart, lEnd) => {
@@ -10809,13 +10948,13 @@ export function scanUiContent(raw, filePath, options = {}) {
             (pcItem) => pcItem.callStart >= l && pcItem.callEnd === r && /^\s*$/.test(nonStyleClean.slice(l, pcItem.callStart))
           );
           if (matchedStyledCall) {
-            if (!scannedStyledCalls.has(matchedStyledCall) && !isInsideTemplateStaticCss(matchedStyledCall.callStart, matchedStyledCall.callEnd)) {
+            if ((scanOpts.emitFindings === false || !scannedStyledCalls.has(matchedStyledCall)) && !isInsideTemplateStaticCss(matchedStyledCall.callStart, matchedStyledCall.callEnd)) {
               items.push({ kind: "styledCall", pc: matchedStyledCall, unconditional: isUnconditional });
             }
             return;
           }
           if (nonStyleClean[l] === "{" && findBal(nonStyleClean, l, "{", "}") === r - 1) {
-            if (!isAlreadyScannedStyledSpan(l, r)) {
+            if (scanOpts.emitFindings === false || !isAlreadyScannedStyledSpan(l, r)) {
               items.push({ kind: "obj", start: l + 1, end: r - 1, unconditional: isUnconditional });
             }
             return;
@@ -11138,11 +11277,20 @@ export function scanUiContent(raw, filePath, options = {}) {
         }
       }
 
+      const findInnermostEnclosingTpl = (sOff, eOff, excludeTr = null) => {
+        let best = null;
+        for (const r of styledTemplateRanges) {
+          if (r === excludeTr) continue;
+          if (Array.isArray(r.exprSpans) && r.exprSpans.some(([es, ee]) => sOff >= es && eOff <= ee)) {
+            if (!best || r.end - r.start < best.end - best.start) best = r;
+          }
+        }
+        return best;
+      };
+
       for (const pc of pendingStyledCalls) {
         if (scannedStyledCalls.has(pc) || isInsideTemplateStaticCss(pc.callStart, pc.callEnd)) continue;
-        const enclosingTpl = styledTemplateRanges.find(
-          (r) => Array.isArray(r.exprSpans) && r.exprSpans.some(([es, ee]) => pc.callStart >= es && pc.callEnd <= ee)
-        );
+        const enclosingTpl = findInnermostEnclosingTpl(pc.callStart, pc.callEnd);
         const tplSafety = enclosingTpl
           ? [...(enclosingTpl.extraSafetyBlocks || []), ...scanCssTemplateSpanFloor(enclosingTpl, { emitFindings: false })]
           : [];
@@ -11160,7 +11308,29 @@ export function scanUiContent(raw, filePath, options = {}) {
 
       // Process innermost-safe CSS-in-JS template slices (masking child ${...} spans; inject dynamic value tokens only inside declaration values)
       for (const tr of styledTemplateRanges) {
-        scanCssTemplateSpanFloor(tr, { allowExternalFocus: true });
+        const enclosingTpl = findInnermostEnclosingTpl(tr.outerStart, tr.end + 1, tr);
+        if (enclosingTpl) {
+          const outerBlocks = [
+            ...(enclosingTpl.extraSafetyBlocks || []),
+            ...scanCssTemplateSpanFloor(enclosingTpl, { emitFindings: false, _skipTpl: tr }),
+          ];
+          let containingOuter = null;
+          for (const b of outerBlocks) {
+            if (tr.outerStart >= b.bodyStart && tr.outerStart <= b.bodyStart + b.body.length && (!containingOuter || b.body.length <= containingOuter.body.length)) {
+              containingOuter = b;
+            }
+          }
+          const rootSelectorPrefix = containingOuter ? containingOuter.resolvedSelector || containingOuter.selector : ".dsaf-styled-root";
+          const outerInKeyframes = Boolean(enclosingTpl.inKeyframes || containingOuter?.inKeyframes);
+          scanCssTemplateSpanFloor(tr, {
+            allowExternalFocus: true,
+            extraSafetyBlocks: [...(tr.extraSafetyBlocks || []), ...outerBlocks],
+            rootSelectorPrefix,
+            inKeyframes: outerInKeyframes,
+          });
+        } else {
+          scanCssTemplateSpanFloor(tr, { allowExternalFocus: true });
+        }
       }
 
       // B. Native HTML/Vue/Svelte inline `style="..."` and `css="..."` attributes
@@ -11787,9 +11957,12 @@ export function scanUiContent(raw, filePath, options = {}) {
     const twSurface = buildTailwindScanSurfacePreservingLines(twInput, isStyle, markupOpts, styleTagRanges);
     const isHardcodedTwArbitraryColor = (tok) => {
       if (isTokenizedTwArbitraryColor(tok)) return false;
-      const bm = /\[([^\]]+)\]/.exec(String(tok || ""));
-      if (!bm) return false;
-      const rawInner = bm[1]
+      const tokStr = String(tok || "");
+      const openBr = tokStr.indexOf("[");
+      const closeBr = openBr !== -1 ? findTwBalancedEnd(tokStr, openBr, "[", "]") : -1;
+      if (closeBr <= openBr) return false;
+      const rawInner = tokStr
+        .slice(openBr + 1, closeBr)
         .replace(
           /^(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color|shadow|image|length):/i,
           ""
@@ -11827,7 +12000,7 @@ export function scanUiContent(raw, filePath, options = {}) {
       return false;
     };
     const twArbColorRe = new RegExp(
-      `(?<=^|[\\s"'\`:!])((?:bg|text|border${TW_ARB_BORDER_SIDE}|divide(?:-[xy])?|fill|stroke|(?:inset-)?ring(?:-offset)?|from|to|via|accent|outline|decoration|(?:drop-|inset-|text-)?shadow|caret|placeholder)-\\[[^\\]\\s]+\\]!?|\\[(?:color|background(?:-color|-image)?|border${TW_ARB_BORDER_SIDE}(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color):[^\\]\\s]+\\]!?)`,
+      `(?<=^|[\\s"'\`:!])((?:bg|text|border${TW_ARB_BORDER_SIDE}|divide(?:-[xy])?|fill|stroke|(?:inset-)?ring(?:-offset)?|from|to|via|accent|outline|decoration|(?:drop-|inset-|text-)?shadow|caret|placeholder)-\\[(?:[^\\[\\]\\s]|\\[[^\\[\\]\\s]*\\])+\\]!?|\\[(?:color|background(?:-color|-image)?|border${TW_ARB_BORDER_SIDE}(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color):(?:[^\\[\\]\\s]|\\[[^\\[\\]\\s]*\\])+\\]!?)`,
       "gi"
     );
     const twArbSpaceRe =
@@ -17656,6 +17829,62 @@ function runSelfTest() {
         if (expectedSub) {
           assert.ok(hits[0].message.includes(expectedSub), `R94 A3-M1 message (${label}): expected '${expectedSub}' in '${hits[0].message}'`);
         }
+      }
+
+      // R95 A3-H1: CSS-in-JS template ${...} interpolations compose focus replacements cleanly
+      for (const [label, code] of [
+        ["css tpl inside focus-visible", 'import styled, { css } from "styled-components";\nconst Btn = styled.button`\n  outline: none;\n  &:focus-visible { ${css`outline: 2px solid blue;`} }\n`;\n'],
+        ["str lit inside focus-visible", 'import styled from "styled-components";\nconst Btn = styled.button`\n  outline: none;\n  &:focus-visible { ${"outline: 2px solid blue;"} }\n`;\n'],
+        ["css tpl outline-none with outer focus-visible", 'import styled, { css } from "styled-components";\nconst Btn = styled.button`\n  ${css`outline: none;`}\n  &:focus-visible { outline: 2px solid blue; }\n`;\n'],
+        ["str lit focus-visible rule", 'import styled from "styled-components";\nconst Btn = styled.button`\n  outline: none;\n  ${"&:focus-visible { outline: 2px solid blue; }"}\n`;\n'],
+        ["css tpl focus-visible rule", 'import styled, { css } from "styled-components";\nconst Btn = styled.button`\n  outline: none;\n  ${css`&:focus-visible { outline: 2px solid blue; }`}\n`;\n'],
+        ["css obj call inside focus-visible", 'import styled, { css } from "styled-components";\nconst Btn = styled.button`\n  outline: none;\n  &:focus-visible { ${css({ outline: "2px solid blue" })} }\n`;\n'],
+      ]) {
+        const res = scanUiContent(code, `r95-h1-ok-${label}.tsx`, { tier: "all" });
+        assert.equal(res.counts.floor, 0, `R95 A3-H1 ok (${label}): ${JSON.stringify(res.active)}`);
+      }
+      for (const [label, code] of [
+        ["conditional css tpl", 'import styled, { css } from "styled-components";\nconst Btn = styled.button`\n  outline: none;\n  &:focus-visible { ${(p: any) => p.show && css`outline: 2px solid blue;`} }\n`;\n'],
+        ["hover only", 'import styled, { css } from "styled-components";\nconst Btn = styled.button`\n  ${css`outline: none;`}\n  &:hover { outline: 2px solid blue; }\n`;\n'],
+        ["suppression inside focus-visible", 'import styled, { css } from "styled-components";\nconst Btn = styled.button`\n  &:focus-visible { ${css`outline: none;`} }\n`;\n'],
+      ]) {
+        const res = scanUiContent(code, `r95-h1-bad-${label}.tsx`, { tier: "floor" });
+        assert.ok(res.counts.floor >= 1, `R95 A3-H1 bad (${label}): expected >=1 floor finding, got ${JSON.stringify(res.active)}`);
+      }
+
+      // R95 A3-H2: nested bracket Tailwind arbitrary utilities in Floor & Reflex
+      for (const [label, cls, expFloor] of [
+        ["zero-spread nested shadow", "outline-none focus-visible:shadow-[0_0_0_0_theme(colors.blue[500])]", 1],
+        ["valid nested outline", "outline-none focus-visible:outline-[2px_solid_theme(colors.blue[500])]", 0],
+        ["valid nested [box-shadow:...]", "outline-none focus-visible:[box-shadow:0_0_0_2px_theme(colors.blue[500])]", 0],
+      ]) {
+        const res = scanUiContent(`<button className="${cls}">x</button>\n`, `r95-h2-fl-${label}.tsx`, { tier: "floor" });
+        assert.equal(res.counts.floor, expFloor, `R95 A3-H2 Floor (${label}): ${JSON.stringify(res.active)}`);
+      }
+      {
+        const r95TwBad1 = scanUiContent('<div className="bg-[linear-gradient(theme(colors.blue[500]),#ff0000)]" />\n', "r95-h2-rf1.tsx", { tier: "reflex" });
+        assert.equal(r95TwBad1.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 1);
+        const r95TwBad2 = scanUiContent('<div className="bg-[linear-gradient(#ff0000,theme(colors.blue[500]))]" />\n', "r95-h2-rf2.tsx", { tier: "reflex" });
+        const twHits2 = r95TwBad2.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary");
+        assert.equal(twHits2.length, 1);
+        assert.ok(
+          twHits2[0].message.includes("bg-[linear-gradient(#ff0000,theme(colors.blue[500]))]"),
+          `R95 A3-H2 full token msg: ${twHits2[0].message}`
+        );
+        const r95TwOk = scanUiContent('<div className="bg-[theme(colors.blue[500])]" />\n', "r95-h2-rf-ok.tsx", { tier: "reflex" });
+        assert.equal(r95TwOk.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 0);
+      }
+
+      // R95 A3-M2: splitTailwindVariants :not(:focus) in has-[...] and combined self-focus + has-[...]
+      for (const [label, cls, expFloor] of [
+        ["focus + has-focus-visible", "outline-none focus:has-[input:focus-visible]:ring-2", 1],
+        ["has-focus + focus-visible", "outline-none has-[input:focus]:focus-visible:ring-2", 1],
+        ["focus + [&:has(...)]", "outline-none focus:[&:has(input:focus-visible)]:ring-2", 1],
+        ["has-[input:not(:focus)] covered", "has-[input:not(:focus)]:outline-none focus-visible:ring-2", 0],
+        ["matching combined has-focus + focus-visible", "has-[input:focus]:focus-visible:outline-none has-[input:focus]:focus-visible:ring-2", 0],
+      ]) {
+        const res = scanUiContent(`<button className="${cls}">x</button>\n`, `r95-m2-${label}.tsx`, { tier: "floor" });
+        assert.equal(res.counts.floor, expFloor, `R95 A3-M2 (${label}): ${JSON.stringify(res.active)}`);
       }
     }
 

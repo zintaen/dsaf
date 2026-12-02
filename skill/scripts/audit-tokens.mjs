@@ -5889,9 +5889,21 @@ export function scanTarget(targetPath, options = {}) {
 
     const isHardcodedTwArbitraryColor = (tok) => {
       if (isTokenizedTwArbitraryColor(tok)) return false;
-      const bm = /\[([^\]]+)\]/.exec(String(tok || ""));
-      if (!bm) return false;
-      const rawInner = bm[1]
+      const tokStr = String(tok || "");
+      const openBr = tokStr.indexOf("[");
+      if (openBr === -1) return false;
+      let brDepth = 0;
+      let closeBr = -1;
+      for (let bi = openBr; bi < tokStr.length; bi++) {
+        if (tokStr[bi] === "[") brDepth++;
+        else if (tokStr[bi] === "]") {
+          brDepth--;
+          if (brDepth === 0) { closeBr = bi; break; }
+        }
+      }
+      if (closeBr === -1) return false;
+      const rawInner = tokStr
+        .slice(openBr + 1, closeBr)
         .replace(
           /^(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color|shadow|image|length):/i,
           ""
@@ -5916,7 +5928,7 @@ export function scanTarget(targetPath, options = {}) {
       return false;
     };
     const twArbColorRe =
-      /(?<=^|[\s"'`:!])((?:bg|text|border(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block|[trblxyse]))?|divide(?:-[xy])?|fill|stroke|(?:inset-)?ring(?:-offset)?|from|to|via|accent|outline|decoration|(?:drop-|inset-|text-)?shadow|caret|placeholder)-\[[^\]\s]+\]!?|\[(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color):[^\]\s]+\]!?)/gi;
+      /(?<=^|[\s"'`:!])((?:bg|text|border(?:-(?:inline-start|inline-end|block-start|block-end|top|right|bottom|left|inline|block|[trblxyse]))?|divide(?:-[xy])?|fill|stroke|(?:inset-)?ring(?:-offset)?|from|to|via|accent|outline|decoration|(?:drop-|inset-|text-)?shadow|caret|placeholder)-\[(?:[^\[\]\s]|\[[^\[\]\s]*\])+\]!?|\[(?:color|background(?:-color|-image)?|border(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?(?:-color)?|outline(?:-color)?|(?:box|text)-shadow|fill|stroke|accent-color|caret-color):(?:[^\[\]\s]|\[[^\[\]\s]*\])+\]!?)/gi;
     const twArbSpaceRe =
       /(?<=^|[\s"'`:!])(-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\[-?\d+(?:\.\d+)?px\]!?|\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:[\s_]*-?\d+(?:\.\d+)?px\]!?)/gi;
     const twPrimColorRe =
@@ -11134,6 +11146,31 @@ function runSelfTest() {
         assert.ok(
           r94AlphaMsg.includes("rgba(255, 0, 0, ${alpha})"),
           `R94 A3-M1 message: expected 'rgba(255, 0, 0, \${alpha})' in '${r94AlphaMsg}'`
+        );
+
+        // R95 A3-H2 parity: nested bracket TW arbitrary utilities (e.g. theme(colors.blue[500]))
+        const r95TwDir = join(r90Dir, "r95-tw-nested");
+        mkdirSync(r95TwDir, { recursive: true });
+        writeFileSync(
+          join(r95TwDir, "TwNested.tsx"),
+          [
+            'export const Bad1 = () => <div className="bg-[linear-gradient(theme(colors.blue[500]),#ff0000)]" />;',
+            'export const Bad2 = () => <div className="bg-[linear-gradient(#ff0000,theme(colors.blue[500]))]" />;',
+            'export const Ok = () => <div className="bg-[theme(colors.blue[500])]" />;',
+            "",
+          ].join("\n"),
+          "utf8"
+        );
+        const r95TwRes = scanTarget(r95TwDir);
+        assert.equal(
+          r95TwRes.drift.tailwind.arbitraryColors,
+          2,
+          `R95 A3-H2: expected 2 nested-bracket arbitraryColors, got ${JSON.stringify(r95TwRes.drift.tailwind)}`
+        );
+        assert.equal(
+          r95TwRes.drift.hardcodedColorHits,
+          0,
+          `R95 A3-H2: nested TW arbitrary color #ff0000 must stay masked from raw hex drift, got ${r95TwRes.drift.hardcodedColorHits}`
         );
       } finally {
         rmSync(r90Dir, { recursive: true, force: true });

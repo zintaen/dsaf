@@ -4155,7 +4155,7 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
     for (const [dKey, dVal] of darkCssMap.entries()) {
       const alreadyDark = /^dark\./i.test(dKey);
       const displayKey = alreadyDark ? dKey : `dark.${dKey}`;
-      const lookupKeys = alreadyDark ? [dKey, dKey.slice(5)] : [dKey];
+      const lookupKeys = alreadyDark ? [dKey, dKey.slice(5)] : [dKey, displayKey];
       for (const lk of lookupKeys) {
         const lck = canonKey(lk);
         if (!darkDirectLookup.has(lk)) darkDirectLookup.set(lk, { key: displayKey, value: dVal });
@@ -4163,6 +4163,14 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
         if (definedPrefix && lck.startsWith(`${definedPrefix}.`)) {
           const bareCanon = lck.slice(definedPrefix.length + 1);
           if (!darkStrippedLookup.has(bareCanon)) darkStrippedLookup.set(bareCanon, { key: displayKey, value: dVal });
+          if (!alreadyDark && !darkStrippedLookup.has(`dark.${bareCanon}`)) {
+            darkStrippedLookup.set(`dark.${bareCanon}`, { key: displayKey, value: dVal });
+          }
+        }
+        const { mode: lkMode, rest: lkRest } = splitLeadingMode(lck);
+        if (definedPrefix && lkMode === "dark" && lkRest.startsWith(`${definedPrefix}.`)) {
+          const bareModeCanon = `dark.${lkRest.slice(definedPrefix.length + 1)}`;
+          if (!darkStrippedLookup.has(bareModeCanon)) darkStrippedLookup.set(bareModeCanon, { key: displayKey, value: dVal });
         }
       }
     }
@@ -8269,6 +8277,69 @@ function runSelfTest() {
       assert.equal(valuesMatch("0", "-0"), true, "R94 A2-L1: signed zero equality");
       assert.equal(valuesMatch("1.5px", "1.50"), false, "R94 A2-L1 negative: unit vs unitless must not match");
       assert.equal(valuesMatch("1.5", "1.52"), false, "R94 A2-L1 negative: distinct decimals must not match");
+    }
+
+    // Round 95 A2-M1: explicit CSS dark-mode overrides must beat DTCG dark.* / $extensions.mode.dark in compareVertices
+    {
+      const r95Dir = join(scratch, "r95-dark-compare");
+      mkdirSync(r95Dir, { recursive: true });
+
+      const r95Unpref = join(r95Dir, "unprefixed");
+      mkdirSync(r95Unpref, { recursive: true });
+      writeFileSync(
+        join(r95Unpref, "tokens.json"),
+        JSON.stringify({
+          light: { bg: { $type: "color", $value: "#ffffff" } },
+          dark: { bg: { $type: "color", $value: "#111111" } },
+        })
+      );
+      writeFileSync(join(r95Unpref, "tokens.css"), ":root { --surface: var(--bg); }\n.dark { --bg: #0f172a; }\n");
+      const r95FigUnpref = join(r95Dir, "figma-unpref.json");
+      writeFileSync(
+        r95FigUnpref,
+        JSON.stringify({
+          "light/bg": "#ffffff",
+          "dark/bg": "#0f172a",
+          "light/surface": "#ffffff",
+          "dark/surface": "#0f172a",
+        })
+      );
+      const r95Cmp1 = compareVertices({ figmaPath: r95FigUnpref, tokensArg: r95Unpref });
+      assert.equal(r95Cmp1.summary.matchedCount, 4, `R95 A2-M1 unprefixed: ${JSON.stringify(r95Cmp1)}`);
+      assert.equal(r95Cmp1.summary.valueDriftCount, 0);
+      assert.equal(r95Cmp1.summary.designOnlyCount, 0);
+      assert.equal(r95Cmp1.summary.codeOnlyCount, 0);
+
+      const r95Ext = join(r95Dir, "ext-mode");
+      mkdirSync(r95Ext, { recursive: true });
+      writeFileSync(
+        join(r95Ext, "tokens.json"),
+        JSON.stringify({
+          bg: { $type: "color", $value: "#ffffff", $extensions: { mode: { dark: "#111111" } } },
+        })
+      );
+      writeFileSync(join(r95Ext, "tokens.css"), ".dark { --bg: #0f172a; }\n");
+      const r95FigExt = join(r95Dir, "figma-ext.json");
+      writeFileSync(r95FigExt, JSON.stringify({ "light/bg": "#ffffff", "dark/bg": "#0f172a" }));
+      const r95Cmp2 = compareVertices({ figmaPath: r95FigExt, tokensArg: r95Ext });
+      assert.equal(r95Cmp2.summary.matchedCount, 2, `R95 A2-M1 ext-mode: ${JSON.stringify(r95Cmp2)}`);
+      assert.equal(r95Cmp2.summary.valueDriftCount, 0);
+
+      const r95Pref = join(r95Dir, "prefixed");
+      mkdirSync(r95Pref, { recursive: true });
+      writeFileSync(
+        join(r95Pref, "tokens.json"),
+        JSON.stringify({
+          ds: {
+            light: { bg: { $type: "color", $value: "#ffffff" } },
+            dark: { bg: { $type: "color", $value: "#111111" } },
+          },
+        })
+      );
+      writeFileSync(join(r95Pref, "tokens.css"), ".dark { --ds-bg: #0f172a; }\n");
+      const r95Cmp3 = compareVertices({ figmaPath: r95FigExt, tokensArg: r95Pref });
+      assert.equal(r95Cmp3.summary.matchedCount, 2, `R95 A2-M1 prefixed: ${JSON.stringify(r95Cmp3)}`);
+      assert.equal(r95Cmp3.summary.valueDriftCount, 0);
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");
