@@ -6416,7 +6416,12 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
     const rep = "!important";
     for (let i = 0; i < rep.length; i++) chars[abs + i] = rep[i];
   };
-  for (const m of sForCtx.matchAll(/(?<![a-zA-Z0-9_-])style(?::(?:--[a-zA-Z0-9_-]+|[a-z][a-z0-9-]*)(?<imp>\|important)?)?\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+  const lowerSurfaceFp = String(options?.filePath || "").toLowerCase();
+  const isHtmlOrVueStyleAttr = /\.(?:html?|htm|vue)$/i.test(lowerSurfaceFp) || (!options?.filePath && Boolean(options?.isMarkupSfc));
+  const quotedStyleAttrRe = isHtmlOrVueStyleAttr
+    ? /(?<![a-zA-Z0-9_-])style(?::(?:--[a-zA-Z0-9_-]+|[a-z][a-z0-9-]*)(?<imp>\|important)?)?\s*=\s*(?:"([^"]*)"|'([^']*)')/gi
+    : /(?<![a-zA-Z0-9_-])style(?::(?:--[a-zA-Z0-9_-]+|[a-z][a-z0-9-]*)(?<imp>\|important)?)?\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+  for (const m of sForCtx.matchAll(quotedStyleAttrRe)) {
     if (!inRealTagAttrNamePos(m.index)) continue;
     copyDirectiveImportant(m);
     const val = m[2] !== undefined ? m[2] : m[3];
@@ -6482,7 +6487,7 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
   const tplCopyOpts = { statefulCssQuotes: true, allowJsx: allowJsxInSurface };
   for (const m of sForCtx.matchAll(/(?<![a-zA-Z0-9_-])(?:style(?::(?:--[a-zA-Z0-9_-]+|[a-z][a-z0-9-]*)(?<imp>\|important)?)?|sx|css)\s*=\s*\{/gi)) {
     const propHead = m[0].slice(0, m[0].search(/[\s=:]/));
-    if (/^(?:sx|css)$/i.test(propHead) && propHead !== propHead.toLowerCase()) continue;
+    if (/^(?:style|sx|css)$/i.test(propHead) && propHead !== propHead.toLowerCase()) continue;
     if (!inRealTagAttrNamePos(m.index)) continue;
     copyDirectiveImportant(m);
     const openOuter = sForCtx.indexOf("{", m.index);
@@ -8701,7 +8706,7 @@ export function parseInlineIgnores(raw, options = {}) {
       }
       for (const bm of tagSlice.matchAll(bracedStyleAttrRe)) {
         const propHead = bm[0].slice(0, bm[0].search(/[\s=:]/));
-        if (/^(?:sx|css)$/i.test(propHead) && propHead !== propHead.toLowerCase()) continue;
+        if (/^(?:style|sx|css)$/i.test(propHead) && propHead !== propHead.toLowerCase()) continue;
         const absIdx = tag.start + bm.index;
         if (inTagSub(absIdx)) continue;
         const openBrace = absIdx + bm[0].length - 1;
@@ -13049,6 +13054,17 @@ function runSelfTest() {
       assert.ok(r86ParenBlanked.includes("#778899") && r86ParenBlanked.includes("#8899aa"), "non-call helper declarations named css must not be blanked");
       const r86ParenTpls = findCssInJsTemplateRanges(r86ParenCssInJs, null, { filePath: "r86-paren.tsx" });
       assert.equal(r86ParenTpls.length, 4);
+
+      // Round 87 A4 LOW-3: JSX custom component Style prop must not be treated as DOM style attr
+      const r87CustomStyle = '<Custom Style={{ color: "#dead00 !important" }} Style="color: #dead00 !important" />\n';
+      const r87TsxSurf = extractImportantStyleSurfacePreservingLines(r87CustomStyle, false, { filePath: "C.tsx" });
+      assert.ok(!r87TsxSurf.includes("#dead00") && !r87TsxSurf.includes("!important"), `R87 A4-L3: Custom Style prop leaked in C.tsx: ${r87TsxSurf}`);
+      const r87HtmlSurf = extractImportantStyleSurfacePreservingLines('<div STYLE="color: #dead00 !important" />\n', false, { filePath: "C.html" });
+      assert.ok(r87HtmlSurf.includes("#dead00 !important"), "HTML STYLE attribute must remain case-insensitive");
+      assert.equal(
+        parseInlineIgnores('<Custom Style="/* dsaf-ignore dsaf/important-override -- fake */ color: red !important" />\n', { filePath: "C.tsx" }).length,
+        0
+      );
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

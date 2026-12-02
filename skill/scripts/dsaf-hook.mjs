@@ -2082,6 +2082,18 @@ const TW_RING_BORDER_CORE_RE = new RegExp(
 const TW_TRANS_ALL_CORE_RE = new RegExp(`^${TW_TRANS_ALL_CORE}$`, "i");
 const TW_VW_CORE_RE = new RegExp(`^${TW_VW_CORE}$`, "i");
 
+export function normalizeTwArbitraryCustomProps(core) {
+  return String(core || "").replace(/--[a-zA-Z0-9_-]+/g, "--v");
+}
+
+export function isTw100vwCore(core) {
+  return TW_VW_CORE_RE.test(normalizeTwArbitraryCustomProps(core));
+}
+
+export function isTwTransitionAllCore(core) {
+  return TW_TRANS_ALL_CORE_RE.test(normalizeTwArbitraryCustomProps(core));
+}
+
 function parseSimpleCompoundAtoms(rawSel) {
   const s = String(rawSel || "")
     .replace(/(?<!\\):focus(?:-visible|-within)?(?![a-zA-Z0-9_-])/gi, "")
@@ -5488,8 +5500,7 @@ function collectRuleBorderAndShadowFromRawBody(rawBody, options = {}) {
     const rawStmt = maskAtApplyQuotedStringsPreservingLines(st.body, "_");
     const stmtImp = /\s*!\s*important\s*$/i.test(rawStmt);
     const appNoImp = stmtImp ? rawStmt.replace(/\s*!\s*important\s*$/i, "") : rawStmt;
-    let tokSeq = 0;
-    for (const rawTok of appNoImp.trim().split(/\s+/).filter(Boolean)) {
+    for (const { tok: rawTok, index: tokIdx } of scanTwTokensWithOffsets(appNoImp)) {
       const info = splitTailwindVariants(rawTok);
       if (info.targetPrefixes.size > 0 || info.condPrefixes.size > 0) continue;
       if (info.focusKind !== null && (!allowFocusVariants || (info.focusKind !== "focus" && info.focusKind !== "focus-visible"))) {
@@ -5503,7 +5514,7 @@ function collectRuleBorderAndShadowFromRawBody(rawBody, options = {}) {
       const tokImp = stmtImp || /(?:^|:)!|!$/.test(rawTok);
       if (impFilter === "normal-only" && tokImp) continue;
       if (impFilter === "important-only" && !tokImp) continue;
-      const off = baseOffset + appStart + tokSeq++ * 0.0001;
+      const off = baseOffset + appStart + tokIdx;
       const evSpec = treatFocusMatch ? 2 : info.focusKind === "focus-visible" ? 2 : info.focusKind === "focus" ? 1 : 0;
       if (rb.family === "border") {
         const isKiller = rb.killsWidth || rb.killsStyle || rb.killsColor;
@@ -5693,12 +5704,13 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
       const rawStmt = applyMaskedBody.slice(appStart, am.bodyEnd);
       const stmtImp = /\s*!\s*important\s*$/i.test(rawStmt);
       const appNoImp = stmtImp ? rawStmt.replace(/\s*!\s*important\s*$/i, "") : rawStmt;
-      for (const { tok: rawTok } of scanTwTokensWithOffsets(appNoImp)) {
+      for (const { tok: rawTok, index: tokIdx } of scanTwTokensWithOffsets(appNoImp)) {
         const info = splitTailwindVariants(rawTok);
         if (info.targetPrefixes.size > 0) continue;
         if (options.forWrapperChildFocus && (info.focusKind === "focus" || info.focusKind === "focus-visible")) continue;
         const util = getTwUtilityPart(rawTok).toLowerCase();
         if (/^(?:outline(?:-|$)|\[outline(?:-(?:style|width|color))?:)/i.test(util)) continue;
+        const candOff = appStart + tokIdx;
         const isKiller = isInvisibleTwFocusUtility(rawTok);
         let tok = isFocusSelector && !info.focusKind ? `focus-visible:${rawTok}` : rawTok;
         if (stmtImp && !/(?:^|:)!|!$/.test(tok)) tok = `!${tok}`;
@@ -5730,20 +5742,20 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
         if (!isKiller && isRingOrShadow) {
           if (pureBoxUnrecov) continue;
           if (pureBoxImpSup && !tokHasImp) continue;
-          if (pureBoxKillers.some((bd) => bd.imp && (!tokHasImp || bd.spec > tokSpec || (bd.spec === tokSpec && bd.offset > appStart)))) continue;
-          if (!tokHasImp && pureBoxKillers.some((bd) => !bd.imp && (bd.spec > tokSpec || (bd.spec === tokSpec && bd.offset > appStart)))) continue;
+          if (pureBoxKillers.some((bd) => bd.imp && (!tokHasImp || bd.spec > tokSpec || (bd.spec === tokSpec && bd.offset > candOff)))) continue;
+          if (!tokHasImp && pureBoxKillers.some((bd) => !bd.imp && (bd.spec > tokSpec || (bd.spec === tokSpec && bd.offset > candOff)))) continue;
           if (isRingFamily && rb) {
             if ((options.ringUnrecoverableProps || []).length > 0) continue;
-            nonOutlineEntries.push({ tok, isBorderCand: false, isRingCand: true, appStart, tokHasImp, tokSpec, rb });
+            nonOutlineEntries.push({ tok, isBorderCand: false, isRingCand: true, appStart: candOff, stmtStart: appStart, tokHasImp, tokSpec, rb });
             continue;
           }
           if (isInsetRingFamily && rb) {
             if ((options.insetRingUnrecoverableProps || []).length > 0) continue;
-            nonOutlineEntries.push({ tok, isBorderCand: false, isInsetRingCand: true, appStart, tokHasImp, tokSpec, rb });
+            nonOutlineEntries.push({ tok, isBorderCand: false, isInsetRingCand: true, appStart: candOff, stmtStart: appStart, tokHasImp, tokSpec, rb });
             continue;
           }
           if (isShadowFamily && rb) {
-            nonOutlineEntries.push({ tok, isBorderCand: false, isShadowCand: true, appStart, tokHasImp, tokSpec, rb });
+            nonOutlineEntries.push({ tok, isBorderCand: false, isShadowCand: true, appStart: candOff, stmtStart: appStart, tokHasImp, tokSpec, rb });
             continue;
           }
         }
@@ -5756,13 +5768,14 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
         if (!coversFocus) continue;
         if (!isKiller && isBorderUtil && rb) {
           if (borderUnrecoverable) continue;
-          nonOutlineEntries.push({ tok, isBorderCand: true, appStart, tokHasImp, tokSpec, rb });
+          nonOutlineEntries.push({ tok, isBorderCand: true, appStart: candOff, tokHasImp, tokSpec, rb });
         } else if (isKiller && isShadowFamily) {
           nonOutlineEntries.push({
             tok,
             isBorderCand: false,
             isShadowKiller: true,
-            appStart,
+            appStart: candOff,
+            stmtStart: appStart,
             tokHasImp,
             tokSpec,
             hasCondPrefix: info.condPrefixes.size > 0,
@@ -5933,8 +5946,8 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
           if (
             !e.tokHasImp &&
             !e.hasCondPrefix &&
-            survivingBoxEntries.some((cand) => (!isFocusSelector && cand.tokSpec > e.tokSpec) || (cand.appStart > e.appStart && (isFocusSelector || cand.tokSpec >= e.tokSpec))) &&
-            !survivingBoxEntries.some((cand) => cand.appStart <= e.appStart && (isFocusSelector || cand.tokSpec <= e.tokSpec))
+            survivingBoxEntries.some((cand) => (!isFocusSelector && cand.tokSpec > e.tokSpec) || (cand.stmtStart > e.stmtStart && (isFocusSelector || cand.tokSpec >= e.tokSpec))) &&
+            !survivingBoxEntries.some((cand) => cand.stmtStart <= e.stmtStart && (isFocusSelector || cand.tokSpec <= e.tokSpec))
           ) {
             return false;
           }
@@ -8068,7 +8081,7 @@ export function scanUiContent(raw, filePath, options = {}) {
       for (const { tok, index: tokIdx } of scanTwTokensWithOffsets(cleanAppText)) {
         const parts = splitTwTokenParts(tok);
         if (!parts.valid) continue;
-        if (TW_TRANS_ALL_CORE_RE.test(parts.core)) {
+        if (isTwTransitionAllCore(parts.core)) {
           findings.push({
             file: filePath,
             line: offsetToLine(cleanComments, appBase + tokIdx),
@@ -8077,7 +8090,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             severity: "error",
             message: `Disallowed Tailwind \`@apply ${tok}\`; use \`transition-colors\` or \`transition-transform\`.`,
           });
-        } else if (TW_VW_CORE_RE.test(parts.core)) {
+        } else if (isTw100vwCore(parts.core)) {
           findings.push({
             file: filePath,
             line: offsetToLine(cleanComments, appBase + tokIdx),
@@ -8443,7 +8456,7 @@ export function scanUiContent(raw, filePath, options = {}) {
       const maskedSpan = maskTailwindQuotedContentPreservingLines(span.content, "_", Boolean(span.isJsString));
       for (const { tok, index: tokIdx } of scanTwTokensWithOffsets(maskedSpan)) {
         const parts = splitTwTokenParts(tok);
-        if (!parts.valid || !TW_TRANS_ALL_CORE_RE.test(parts.core)) continue;
+        if (!parts.valid || !isTwTransitionAllCore(parts.core)) continue;
         const absOff = span.contentStart + tokIdx;
         if (seenTransOffsets.has(absOff)) continue;
         seenTransOffsets.add(absOff);
@@ -8463,7 +8476,7 @@ export function scanUiContent(raw, filePath, options = {}) {
       const maskedSpan = maskTailwindQuotedContentPreservingLines(span.content, "_", Boolean(span.isJsString));
       for (const { tok, index: tokIdx } of scanTwTokensWithOffsets(maskedSpan)) {
         const parts = splitTwTokenParts(tok);
-        if (!parts.valid || !TW_VW_CORE_RE.test(parts.core)) continue;
+        if (!parts.valid || !isTw100vwCore(parts.core)) continue;
         const absOff = span.contentStart + tokIdx;
         if (seenVwOffsets.has(absOff)) continue;
         seenVwOffsets.add(absOff);
@@ -8532,7 +8545,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             }
           } else {
             const dirParts = splitTwTokenParts(String(dir.cls || "").trim());
-            if (dirParts.valid && TW_TRANS_ALL_CORE_RE.test(dirParts.core)) {
+            if (dirParts.valid && isTwTransitionAllCore(dirParts.core)) {
               findings.push({
                 file: filePath,
                 line: offsetToLine(nonStyleClean, dir.index),
@@ -8541,7 +8554,7 @@ export function scanUiContent(raw, filePath, options = {}) {
                 severity: "error",
                 message: "Disallowed Svelte `class:transition-all`; transition explicit composited properties instead.",
               });
-            } else if (dirParts.valid && TW_VW_CORE_RE.test(dirParts.core)) {
+            } else if (dirParts.valid && isTw100vwCore(dirParts.core)) {
               findings.push({
                 file: filePath,
                 line: offsetToLine(nonStyleClean, dir.index),
@@ -10870,7 +10883,11 @@ export function scanUiContent(raw, filePath, options = {}) {
         }
         return charsAttr.join("");
       };
-      for (const am of nonStyleClean.matchAll(/(?<![a-zA-Z0-9_:-])style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+      const isHtmlCaseInsensitiveStyle = /\.(?:html?|htm|vue)$/i.test(String(filePath || ""));
+      const inlineStyleAttrRe = isHtmlCaseInsensitiveStyle
+        ? /(?<![a-zA-Z0-9_:-])style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi
+        : /(?<![a-zA-Z0-9_:-])style\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+      for (const am of nonStyleClean.matchAll(inlineStyleAttrRe)) {
         if (!isRealOpenTagAttrPos(am.index)) continue;
         const rawVal = am[1] !== undefined ? am[1] : am[2];
         const qChar = am[1] !== undefined ? '"' : "'";
@@ -11154,7 +11171,7 @@ export function scanUiContent(raw, filePath, options = {}) {
       }
       for (const sm of baseSrc.matchAll(/(?<![a-zA-Z0-9_-])(style|sx|css)\s*=\s*\{/gi)) {
         const attrName = sm[1];
-        if (/^(?:sx|css)$/i.test(attrName) && attrName !== attrName.toLowerCase()) continue;
+        if (/^(?:style|sx|css)$/i.test(attrName) && attrName !== attrName.toLowerCase()) continue;
         if (!ciIsRealOpenTagAttrPos(surfCtx, sm.index)) continue;
         const openBrace = baseSrc.indexOf("{", sm.index);
         const closeBrace = findBal(baseSrc, openBrace, "{", "}");
@@ -11330,7 +11347,11 @@ export function scanUiContent(raw, filePath, options = {}) {
           nvChars[blk.bodyStart + k] = sliceRep[k];
         }
       }
-      for (const attrMatch of surface.matchAll(/(?<![a-zA-Z0-9_:-])style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi)) {
+      const isHtmlCaseInsensitiveReflexStyle = /^\.(?:html?|htm|vue)$/i.test(String(ext || ""));
+      const reflexInlineStyleAttrRe = isHtmlCaseInsensitiveReflexStyle
+        ? /(?<![a-zA-Z0-9_:-])style\s*=\s*(?:"([^"]*)"|'([^']*)')/gi
+        : /(?<![a-zA-Z0-9_:-])style\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+      for (const attrMatch of surface.matchAll(reflexInlineStyleAttrRe)) {
         if (!ciIsRealOpenTagAttrPos(reflexSurfCtx, attrMatch.index)) continue;
         const val = attrMatch[1] !== undefined ? attrMatch[1] : attrMatch[2];
         const qChar = attrMatch[1] !== undefined ? '"' : "'";
@@ -11490,6 +11511,7 @@ export function scanUiContent(raw, filePath, options = {}) {
         let hStart = 0;
         let q = null;
         let interpDepth = 0;
+        let parenDepth = 0;
         for (let i = 0; i < noUrlCss.length; i++) {
           const c = noUrlCss[i];
           if (q) {
@@ -11520,12 +11542,26 @@ export function scanUiContent(raw, filePath, options = {}) {
                 maskRangePreservingLines(chars, hStart, i);
               }
               hStart = i + 1;
+              parenDepth = 0;
             }
+          } else if (c === "(") {
+            if (interpDepth === 0) parenDepth++;
+          } else if (c === ")") {
+            if (interpDepth === 0 && parenDepth > 0) parenDepth--;
           } else if (c === ";") {
-            if (interpDepth === 0) hStart = i + 1;
+            if (interpDepth === 0 && parenDepth === 0) {
+              const hdrTrim = noUrlCss.slice(hStart, i).trimStart();
+              if (/^@(?:import|charset|namespace)\b/i.test(hdrTrim)) {
+                maskRangePreservingLines(chars, hStart, i);
+              }
+              hStart = i + 1;
+            }
           } else if (c === "}") {
             if (interpDepth > 0) interpDepth--;
-            else hStart = i + 1;
+            else {
+              hStart = i + 1;
+              parenDepth = 0;
+            }
           }
         }
       }
@@ -11915,24 +11951,45 @@ export function installAgentHook({ agent = "claude", dir = ".", local = false } 
     if (!cfg.hooks || typeof cfg.hooks !== "object" || Array.isArray(cfg.hooks)) cfg.hooks = {};
     if (!Array.isArray(cfg.hooks.PostToolUse)) cfg.hooks.PostToolUse = [];
 
+    const isDsafCmd = (command) =>
+      typeof command === "string" && (command.includes("dsaf-hook.mjs") || command.includes("@zintaen/dsaf hook"));
     const isDsafMatcher = (entry) =>
-      Array.isArray(entry?.hooks) && entry.hooks.some((h) => typeof h?.command === "string" && (h.command.includes("dsaf-hook.mjs") || h.command.includes("@zintaen/dsaf hook")));
+      Array.isArray(entry?.hooks) && entry.hooks.some((h) => isDsafCmd(h?.command));
 
+    const newDsafHook = {
+      type: "command",
+      command: cmd,
+      timeout: 5,
+      statusMessage: "DSAF edit-time Floor check",
+    };
     const newEntry = {
       matcher: "Edit|Write",
-      hooks: [
-        {
-          type: "command",
-          command: cmd,
-          timeout: 5,
-          statusMessage: "DSAF edit-time Floor check",
-        },
-      ],
+      hooks: [newDsafHook],
     };
 
     const existingIdx = cfg.hooks.PostToolUse.findIndex(isDsafMatcher);
-    if (existingIdx >= 0) cfg.hooks.PostToolUse[existingIdx] = newEntry;
-    else cfg.hooks.PostToolUse.push(newEntry);
+    if (existingIdx >= 0) {
+      const existingEntry = cfg.hooks.PostToolUse[existingIdx];
+      if (existingEntry.hooks.every((h) => isDsafCmd(h?.command))) {
+        cfg.hooks.PostToolUse[existingIdx] = newEntry;
+      } else {
+        let replaced = false;
+        const nextHooks = [];
+        for (const h of existingEntry.hooks) {
+          if (isDsafCmd(h?.command)) {
+            if (!replaced) {
+              nextHooks.push(newDsafHook);
+              replaced = true;
+            }
+          } else {
+            nextHooks.push(h);
+          }
+        }
+        cfg.hooks.PostToolUse[existingIdx] = { ...existingEntry, hooks: nextHooks };
+      }
+    } else {
+      cfg.hooks.PostToolUse.push(newEntry);
+    }
   }
 
   writeFileSync(targetFile, JSON.stringify(cfg, null, 2) + "\n", "utf8");
@@ -16832,6 +16889,110 @@ function runSelfTest() {
       assert.ok(r86HookParenRes.active.some((f) => f.ruleId === "dsaf/hardcoded-color" && f.message.includes("#ff00aa")));
       assert.ok(r86HookParenRes.active.some((f) => f.ruleId === "dsaf/tailwind-arbitrary" && f.message.includes("bg-[#aa00bb]")));
       assert.ok(r86HookParenRes.active.some((f) => f.ruleId === "dsaf/hardcoded-color" && f.message.includes("#bb00cc")));
+    }
+
+    // Round 87 regressions: [A3 M-1] var(--100vw)/var(--all), [A3 M-2] same-@apply focus ordering + !,
+    // [A3 M-3] preserve co-located PostToolUse hooks, [A2 L-3] @import supports(...), [A4 L-3] Custom Style=
+    {
+      const r87TwSafe = '<div className="w-[var(--100vw)] max-w-[var(--drawer-100vw)] [width:var(--my_100vw)] w-[var(--100vw-2)] transition-[var(--all-props)]" />\n';
+      const r87TwSafeRes = scanUiContent(r87TwSafe, "r87-var-100vw.tsx", { tier: "all" });
+      assert.equal(r87TwSafeRes.counts.floor, 0, `R87 A3-M1 safe var(--100vw): ${JSON.stringify(r87TwSafeRes.active)}`);
+      assert.equal(
+        scanUiContent(".a { @apply [width:var(--my_100vw)]; }\n", "r87-apply-100vw.css", { tier: "floor" }).counts.floor,
+        0,
+        "R87 A3-M1 @apply custom prop containing 100vw must pass"
+      );
+
+      const r87TwFail = '<div className="w-[var(--x,100vw)] w-[calc(100%_-_100vw)] transition-[var(--t,all)]" />\n';
+      const r87TwFailRes = scanUiContent(r87TwFail, "r87-var-fallback-100vw.tsx", { tier: "all" });
+      assert.equal(r87TwFailRes.counts.floor, 3, `R87 A3-M1 fallback 100vw/all: ${JSON.stringify(r87TwFailRes.active)}`);
+      assert.equal(r87TwFailRes.active.filter((f) => f.ruleId === "dsaf/no-100vw").length, 2);
+      assert.equal(r87TwFailRes.active.filter((f) => f.ruleId === "dsaf/no-transition-all").length, 1);
+
+      const r87ApplySafeCss = [
+        ".ok-ring:focus-visible { outline: none; @apply ring-0 ring-2 ring-blue-500; }",
+        ".ok-border:focus-visible { outline: none; @apply border-0 border-2 border-blue-500; }",
+        ".ok-important:focus-visible { outline: none; @apply shadow-none ring-2! ring-blue-500!; }",
+        ".ok-inset:focus-visible { outline: none; @apply inset-ring-0 inset-ring-2 inset-ring-blue-500; }",
+        ".ok-shadow:focus-visible { outline: none; @apply shadow-none shadow-[0_0_0_2px_blue]; }",
+        ".ok-ring-imp { @apply outline-none focus-visible:ring-0! focus-visible:ring-2!; }",
+        "",
+      ].join("\n");
+      const r87ApplySafeRes = scanUiContent(r87ApplySafeCss, "r87-apply-safe.css", { tier: "floor" });
+      assert.equal(r87ApplySafeRes.counts.floor, 0, `R87 A3-M2 same-@apply upgrade should pass: ${JSON.stringify(r87ApplySafeRes.active)}`);
+
+      const r87ApplyFailCss = [
+        ".bad-ring:focus-visible { outline: none; @apply ring-2 ring-blue-500 ring-0; }",
+        ".bad-border:focus-visible { outline: none; @apply border-2 border-blue-500 border-0; }",
+        ".bad-shadow:focus-visible { outline: none; @apply shadow-[0_0_0_2px_blue] shadow-none; }",
+        ".bad-later-css:focus-visible { outline: none; @apply ring-0 ring-2; box-shadow: none; }",
+        "",
+      ].join("\n");
+      const r87ApplyFailRes = scanUiContent(r87ApplyFailCss, "r87-apply-fail.css", { tier: "floor" });
+      assert.equal(r87ApplyFailRes.counts.floor, 4, `R87 A3-M2 reversed @apply strip must fail: ${JSON.stringify(r87ApplyFailRes.active)}`);
+
+      for (const [agent, relCfg] of [
+        ["claude", ".claude/settings.json"],
+        ["codex", ".codex/hooks.json"],
+      ]) {
+        const proj = join(scratch, `r87-hook-${agent}`);
+        const cfgFile = join(proj, relCfg);
+        mkdirSync(dirname(cfgFile), { recursive: true });
+        writeFileSync(
+          cfgFile,
+          JSON.stringify({
+            hooks: {
+              PostToolUse: [
+                {
+                  matcher: "Edit|Write",
+                  hooks: [
+                    { type: "command", command: "npx prettier --write" },
+                    { type: "command", command: "node old/dsaf-hook.mjs" },
+                    { type: "command", command: "npx eslint --fix" },
+                    { type: "command", command: "npx @zintaen/dsaf hook" },
+                  ],
+                },
+                {
+                  matcher: "Bash",
+                  hooks: [{ type: "command", command: "echo audit" }],
+                },
+              ],
+            },
+          })
+        );
+        const instRes = installAgentHook({ agent, dir: proj });
+        const after = JSON.parse(readFileSync(instRes.file, "utf8"));
+        assert.equal(after.hooks.PostToolUse.length, 2, `R87 A3-M3 (${agent}): must preserve unrelated matchers`);
+        const ewHooks = after.hooks.PostToolUse[0].hooks;
+        assert.equal(ewHooks.length, 3, `R87 A3-M3 (${agent}): expected prettier + single DSAF + eslint`);
+        assert.equal(ewHooks[0].command, "npx prettier --write");
+        assert.ok(ewHooks[1].command.includes("dsaf-hook.mjs") || ewHooks[1].command.includes("@zintaen/dsaf hook"));
+        assert.equal(ewHooks[2].command, "npx eslint --fix");
+      }
+
+      const r87ImportCss = [
+        '@import url("https://example.com/a.css") supports(color: oklch(0.6 0.2 240));',
+        '@import "./b.css" supports((display: flex) and (color: #dead00));',
+        ".real { color: #ff00aa; }",
+        "",
+      ].join("\n");
+      const r87ImportRes = scanUiContent(r87ImportCss, "r87-import.css", { tier: "all" });
+      assert.deepEqual(
+        r87ImportRes.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").map((f) => f.message),
+        r87ImportRes.active.filter((f) => f.ruleId === "dsaf/hardcoded-color" && f.message.includes("#ff00aa")).map((f) => f.message),
+        `R87 A2-L3 @import supports() must not leak colors: ${JSON.stringify(r87ImportRes.active)}`
+      );
+      assert.equal(r87ImportRes.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 1);
+
+      const r87TsxProp = '<Custom Style={{ color: "#dead00", background: "#bad123 !important" }} Style="width: 100vw; color: #dead00 !important" />\n';
+      const r87TsxRes = scanUiContent(r87TsxProp, "r87-custom-style.tsx", { tier: "all" });
+      assert.equal(r87TsxRes.active.length, 0, `R87 A4-L3 TSX Style prop must be ignored: ${JSON.stringify(r87TsxRes.active)}`);
+
+      const r87HtmlAttr = '<div STYLE="width: 100vw; color: #dead00 !important">x</div>\n';
+      const r87HtmlRes = scanUiContent(r87HtmlAttr, "r87-html-style.html", { tier: "all" });
+      assert.equal(r87HtmlRes.counts.floor, 1, `R87 A4-L3 HTML STYLE attr floor: ${JSON.stringify(r87HtmlRes.active)}`);
+      assert.ok(r87HtmlRes.active.some((f) => f.ruleId === "dsaf/hardcoded-color"));
+      assert.ok(r87HtmlRes.active.some((f) => f.ruleId === "dsaf/important-override"));
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

@@ -46,6 +46,8 @@ import {
   getTwUtilityPart,
   hasVisibleFocusIndicator,
   isInvisibleTwFocusUtility,
+  isTw100vwCore,
+  isTwTransitionAllCore,
   isUnmutedAutoplayVideo,
   maskAtApplyDeclsPreservingLines,
   maskAtApplyQuotedStringsPreservingLines,
@@ -58,8 +60,6 @@ import {
   stripCssParens,
   stripNotPseudo,
   stripQuotedAttrValues,
-  TW_TRANS_ALL_CORE,
-  TW_VW_CORE,
 } from "./dsaf-hook.mjs";
 
 export const FIX_VERSION = "0.9.3";
@@ -1221,8 +1221,6 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             .map(({ tok }) => (/(?:^|:)!|!$/.test(tok) ? tok : `!${tok}`))
             .join(" ");
         };
-        const applyTransCoreRe = new RegExp(`^${TW_TRANS_ALL_CORE}$`, "i");
-        const applyVwCoreRe = new RegExp(`^${TW_VW_CORE}$`, "i");
         for (let amIdx = 0; amIdx < applyMatches.length; amIdx++) {
           const { appBase, rawAppText, sanAppText, appText, cleanAppText, stmtImp } = applyMatches[amIdx];
           const prevApplyText = applyMatches
@@ -1237,7 +1235,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           if (transLines.size > 0) {
             for (const { tok, index, end } of appTokens) {
               const parts = splitTwTokenParts(tok);
-              if (!parts.valid || !applyTransCoreRe.test(parts.core)) continue;
+              if (!parts.valid || !isTwTransitionAllCore(parts.core)) continue;
               const tokStart = appBase + index;
               const ln = offsetToLine(cleanComments, tokStart);
               if (!transLines.has(ln)) continue;
@@ -1265,7 +1263,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           if (vwLines.size > 0) {
             for (const { tok, index, end } of appTokens) {
               const parts = splitTwTokenParts(tok);
-              if (!parts.valid || !applyVwCoreRe.test(parts.core)) continue;
+              if (!parts.valid || !isTw100vwCore(parts.core)) continue;
               const tokStart = appBase + index;
               const ln = offsetToLine(cleanComments, tokStart);
               if (!vwLines.has(ln)) continue;
@@ -1555,8 +1553,6 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   }
 
   if (!isStyle) {
-    const twTransCoreRe = new RegExp(`^${TW_TRANS_ALL_CORE}$`, "i");
-    const twVwCoreRe = new RegExp(`^${TW_VW_CORE}$`, "i");
     const tailwindSpans = (transLines.size > 0 || vwLines.size > 0) ? extractTailwindClassSpans(nonStyleClean, { ...markupOpts, includeAllCvaArgs: true }) : [];
     if (transLines.size > 0) {
       const seenTrans = new Set();
@@ -1564,7 +1560,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         const maskedContent = maskTailwindQuotedContentPreservingLines(span.content, "_", Boolean(span.isJsString));
         for (const { tok, index, end } of scanTwTokensWithOffsets(maskedContent)) {
           const parts = splitTwTokenParts(tok);
-          if (!parts.valid || !twTransCoreRe.test(parts.core)) continue;
+          if (!parts.valid || !isTwTransitionAllCore(parts.core)) continue;
           const absOff = span.contentStart + index;
           if (seenTrans.has(absOff)) continue;
           const ln = offsetToLine(nonStyleClean, absOff);
@@ -1599,7 +1595,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         const maskedContent = maskTailwindQuotedContentPreservingLines(span.content, "_", Boolean(span.isJsString));
         for (const { tok, index, end } of scanTwTokensWithOffsets(maskedContent)) {
           const parts = splitTwTokenParts(tok);
-          if (!parts.valid || !twVwCoreRe.test(parts.core)) continue;
+          if (!parts.valid || !isTw100vwCore(parts.core)) continue;
           const absOff = span.contentStart + index;
           if (seenVw.has(absOff)) continue;
           const ln = offsetToLine(nonStyleClean, absOff);
@@ -4071,6 +4067,20 @@ function runSelfTest() {
         r84ComboRes.files.length === 1 &&
           r84ComboRes.files[0].newContent.includes('.btn:focus-visible { outline: ${ok ? "none" : "2px solid red"}; }')
       );
+
+      // Round 87 A3 MEDIUM-1: CSS custom property names containing 100vw must not trigger dsaf/no-100vw
+      const r87VarFile = join(r72Dir, "r87-var-100vw.tsx");
+      writeFileSync(r87VarFile, 'export const Ok = () => <div className="w-[var(--100vw)] [width:var(--my_100vw)] w-[var(--100vw-2)]" />;\n');
+      const r87VarPlan = planFloorFixes(r87VarFile);
+      assert.equal(r87VarPlan.beforeFloor, 0, `R87 A3-M1: custom property names with 100vw must not trigger no-100vw: ${JSON.stringify(r87VarPlan)}`);
+      assert.equal(r87VarPlan.filesPlanned, 0);
+      assert.equal(r87VarPlan.manualSkipped.length, 0);
+
+      const r87RealVwFile = join(r72Dir, "r87-real-100vw.tsx");
+      writeFileSync(r87RealVwFile, 'export const Bad = () => <div className="w-[var(--x,100vw)]" />;\n');
+      const r87RealVwPlan = planFloorFixes(r87RealVwFile);
+      assert.equal(r87RealVwPlan.beforeFloor, 1);
+      assert.equal(r87RealVwPlan.manualSkipped.length, 1);
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

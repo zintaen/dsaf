@@ -1739,7 +1739,8 @@ function stripComments(text, isCss = true, allowLineComments = !isCss, allowBack
   const BT = String.fromCharCode(96);
   const topMode = () => (tplModes.length > 0 ? tplModes[tplModes.length - 1] : null);
   const inCssTpl = () => isCss && allowBacktickStrings && (!topMode() || topMode().kind === "css-tpl");
-  const isInOpenJsxNow = allowJsx ? createJsxChildrenCursor(out) : () => false;
+  const allowJsxRoot = !isCss && allowJsx;
+  const isInOpenJsxNow = allowJsxRoot ? createJsxChildrenCursor(out) : () => false;
 
   for (let i = 0; i < text.length; i++) {
     const ch = text[i];
@@ -1766,7 +1767,7 @@ function stripComments(text, isCss = true, allowLineComments = !isCss, allowBack
 
     if (inSingle || inDouble) {
       if (!escaped && inCssTpl() && ch === "$" && next === "{") {
-        const endE = findBalancedDelimEnd(text, i + 1, "{", "}");
+        const endE = findBalancedDelimEnd(text, i + 1, "{", "}", allowJsx);
         if (endE !== -1) {
           out.push(text.slice(i, endE + 1));
           i = endE;
@@ -1865,11 +1866,21 @@ function stripComments(text, isCss = true, allowLineComments = !isCss, allowBack
       }
     }
 
+    if (isCss && allowJsx && mode && mode.kind === "expr") {
+      const je = skipJsxElementInExpr(text, i, text.length, lastSig, 0);
+      if (je !== -1) {
+        out.push(text.slice(i, je));
+        lastSig = ">";
+        i = je - 1;
+        continue;
+      }
+    }
+
     if (ch === "/" && next === "*") {
       const closeIdx = text.indexOf("*/", i + 2);
       if (closeIdx !== -1) {
         const chBefore = i > 0 ? text[i - 1] : "";
-        const inOpenJsx = allowJsx && chBefore !== "{" && isInOpenJsxNow();
+        const inOpenJsx = allowJsxRoot && chBefore !== "{" && isInOpenJsxNow();
         if (!inOpenJsx) {
           const bStart = i;
           i += 2;
@@ -1924,7 +1935,7 @@ function stripComments(text, isCss = true, allowLineComments = !isCss, allowBack
       const isProtoUrlAfterEq = prev === "=" && /^\\/\\/[A-Za-z0-9._-]+\\//.test(text.slice(i, i + 64)) && isHtmlAttrAssign(out);
       const recentOut = out.slice(-64).join("");
       const inCssUrlCtx = isCss && (!mode || mode.kind === "css-tpl") && /(?:^|[^A-Za-z0-9_$-])url\\(\\s*$/i.test(recentOut);
-      const inOpenJsxLine = allowJsx && isInOpenJsxNow();
+      const inOpenJsxLine = allowJsxRoot && isInOpenJsxNow();
       if (!isUrlSchemeBefore && !isProtoUrlAfterEq && !inCssUrlCtx && !inOpenJsxLine) {
         const lStart = i;
         while (i < text.length && text[i] !== "\\n") i++;
@@ -2103,7 +2114,7 @@ function stripComments(text, isCss = true, allowLineComments = !isCss, allowBack
     }
 
     const isOpenJsxProseQuote = () => {
-      if (!allowJsx || (mode && mode.kind !== "expr") || out.length === 0) return false;
+      if (!allowJsxRoot || (mode && mode.kind !== "expr") || out.length === 0) return false;
       if (lastSig === "=" && isHtmlAttrAssign(out)) return false;
       return isInOpenJsxNow();
     };
@@ -2154,7 +2165,7 @@ function stripComments(text, isCss = true, allowLineComments = !isCss, allowBack
         }
       }
       const isProseLeadingApostrophe =
-        allowJsx &&
+        allowJsxRoot &&
         (!isJsValCtx || !hasClosingSingleQuoteOnLine) &&
         (prev === "" || /[\\s>([]/.test(prev)) &&
         /^'(?:\\d{2}s|tis|twas|twere|twill|twould|em|cause|til|bout|round|neath|gainst|mid|mongst|n)(?![A-Za-z0-9_$])/i.test(text.slice(i, i + 16));
@@ -2167,7 +2178,7 @@ function stripComments(text, isCss = true, allowLineComments = !isCss, allowBack
         isJsKeywordBefore &&
         (!inOpenJsxForQuote || (hasClosingSingleQuoteOnLine && !/^'s(?![A-Za-z0-9_$])/i.test(text.slice(i, i + 4))));
       if (
-        allowJsx &&
+        allowJsxRoot &&
         (isProseLeadingApostrophe ||
           (!blockProseForJsKw && /[A-Za-z0-9]/.test(prev) && /[A-Za-z]/.test(nxt)) ||
           (!isJsKeywordBefore &&
@@ -2179,7 +2190,7 @@ function stripComments(text, isCss = true, allowLineComments = !isCss, allowBack
         continue;
       }
       inSingle = true;
-      quoteMultiline = allowJsx && lastSig === "=" && isHtmlAttrAssign(out);
+      quoteMultiline = allowJsxRoot && lastSig === "=" && isHtmlAttrAssign(out);
     } else if (ch === '"') {
       if (isOpenJsxProseQuote()) {
         lastSig = ch;
@@ -2187,7 +2198,7 @@ function stripComments(text, isCss = true, allowLineComments = !isCss, allowBack
         continue;
       }
       inDouble = true;
-      quoteMultiline = allowJsx && lastSig === "=" && isHtmlAttrAssign(out);
+      quoteMultiline = allowJsxRoot && lastSig === "=" && isHtmlAttrAssign(out);
     } else if (allowBacktickStrings && ch === BT) {
       if (isOpenJsxProseQuote()) {
         lastSig = BT;
@@ -2260,9 +2271,9 @@ function isFullSkipTokenHeader(hdr) {
   );
 }
 
-function stripTokenBlocks(css, allowLineComments = false, allowBacktickStrings = false, onComment = null) {
+function stripTokenBlocks(css, allowLineComments = false, allowBacktickStrings = false, onComment = null, allowJsx = false) {
   const BT = String.fromCharCode(96);
-  const stripped = stripComments(css, true, allowLineComments, allowBacktickStrings, false, onComment, 0);
+  const stripped = stripComments(css, true, allowLineComments, allowBacktickStrings, allowJsx, onComment, 0);
   const out = [];
   let idx = 0;
   const skipStack = [];
@@ -2309,12 +2320,21 @@ function stripTokenBlocks(css, allowLineComments = false, allowBacktickStrings =
         idx++;
         continue;
       }
-      const reEnd = skipJsRegexLiteral(stripped, idx, top.lastSig || "", 0);
+      const reEnd = skipJsRegexLiteral(stripped, idx, top.lastSig || "", 0, allowJsx);
       if (reEnd !== -1) {
         for (let k = idx; k < reEnd; k++) pushChar(stripped[k]);
         top.lastSig = "/";
         idx = reEnd;
         continue;
+      }
+      if (allowJsx) {
+        const je = skipJsxElementInExpr(stripped, idx, stripped.length, top.lastSig || "", 0);
+        if (je !== -1) {
+          for (let k = idx; k < je; k++) pushChar(stripped[k]);
+          top.lastSig = ">";
+          idx = je;
+          continue;
+        }
       }
       pushChar(ch);
       if (ch === "'" || ch === '"') {
@@ -2351,7 +2371,7 @@ function stripTokenBlocks(css, allowLineComments = false, allowBacktickStrings =
     }
     if (quote) {
       if (allowBacktickStrings && (!top || top.kind === "css-tpl") && ch === "$" && stripped[idx + 1] === "{") {
-        const endE = findBalancedDelimEnd(stripped, idx + 1, "{", "}");
+        const endE = findBalancedDelimEnd(stripped, idx + 1, "{", "}", allowJsx);
         if (endE !== -1) {
           for (let k = idx; k <= endE; k++) {
             pushChar(stripped[k]);
@@ -3008,7 +3028,7 @@ function maskRange(chars, start, end) {
   }
 }
 
-function maskCssUrls(src, allowBackticks = false) {
+function maskCssUrls(src, allowBackticks = false, allowJsx = false) {
   const BT = String.fromCharCode(96);
   const s = String(src || "");
   const out = [];
@@ -3074,7 +3094,7 @@ function maskCssUrls(src, allowBackticks = false) {
               if (uq2) {
                 if (uc === "\\\\" && uj + 1 < inner.length) { uj += 2; continue; }
                 if (uq2 === BT && uc === "$" && inner[uj + 1] === "{") {
-                  const endE = findBalancedDelimEnd(inner, uj + 1, "{", "}");
+                  const endE = findBalancedDelimEnd(inner, uj + 1, "{", "}", allowJsx);
                   if (endE !== -1) { uj = endE + 1; continue; }
                 }
                 if (uc === uq2 || (uq2 !== BT && uc === "\\n")) uq2 = null;
@@ -3083,7 +3103,7 @@ function maskCssUrls(src, allowBackticks = false) {
               }
               if (uc === "\\\\" && uj + 1 < inner.length) { uj += 2; continue; }
               if (uc === "$" && inner[uj + 1] === "{") {
-                const endE = findBalancedDelimEnd(inner, uj + 1, "{", "}");
+                const endE = findBalancedDelimEnd(inner, uj + 1, "{", "}", allowJsx);
                 if (endE !== -1) { uj = endE + 1; continue; }
               }
               if (uc === '"' || uc === "'" || (allowBackticks && uc === BT)) { uq2 = uc; uj++; continue; }
@@ -3119,7 +3139,7 @@ function maskCssUrls(src, allowBackticks = false) {
         if (uq) {
           if (c === "\\\\" && j + 1 < s.length) { j += 2; continue; }
           if (uq === BT && c === "$" && s[j + 1] === "{") {
-            const endE = findBalancedDelimEnd(s, j + 1, "{", "}");
+            const endE = findBalancedDelimEnd(s, j + 1, "{", "}", allowJsx);
             if (endE !== -1) { j = endE + 1; continue; }
           }
           if (c === uq || (uq !== BT && c === "\\n")) uq = null;
@@ -3128,7 +3148,7 @@ function maskCssUrls(src, allowBackticks = false) {
         }
         if (c === "\\\\" && j + 1 < s.length) { j += 2; continue; }
         if (c === "$" && s[j + 1] === "{") {
-          const endE = findBalancedDelimEnd(s, j + 1, "{", "}");
+          const endE = findBalancedDelimEnd(s, j + 1, "{", "}", allowJsx);
           if (endE !== -1) { j = endE + 1; continue; }
         }
         if (c === '"' || c === "'" || (allowBackticks && c === BT)) { uq = c; j++; continue; }
@@ -3149,12 +3169,13 @@ function maskCssUrls(src, allowBackticks = false) {
   return out.join("");
 }
 
-function maskCssNonColorHashes(cssSrc, allowBackticks = false) {
+function maskCssNonColorHashes(cssSrc, allowBackticks = false, allowJsx = false) {
   const BT = String.fromCharCode(96);
-  const noUrls = maskCssUrls(cssSrc, allowBackticks);
+  const noUrls = maskCssUrls(cssSrc, allowBackticks, allowJsx);
   const chars = noUrls.split("");
   let headerStart = 0;
   let quote = null;
+  let parenDepth = 0;
   let interpDepth = 0;
   let interpStart = -1;
   const tplStack = [];
@@ -3210,28 +3231,40 @@ function maskCssNonColorHashes(cssSrc, allowBackticks = false) {
         continue;
       }
       if (allowBackticks && ch === "$" && noUrls[i + 1] === "{") {
-        const endE = findBalancedDelimEnd(noUrls, i + 1, "{", "}");
+        const endE = findBalancedDelimEnd(noUrls, i + 1, "{", "}", allowJsx);
         if (endE !== -1) {
           i = endE;
           continue;
         }
       }
-      if (ch === quote || ch === "\\n") quote = null;
+      if (ch === quote || ch === "\\n") {
+        if (top && top.kind === "expr") top.lastSig = ch;
+        quote = null;
+      }
       continue;
     }
     if ((!top || top.kind === "css-tpl") && ch === "\\\\" && i + 1 < noUrls.length) {
       i = (allowBackticks ? advanceTemplateEscapeOutsideQuote(noUrls, i, noUrls.length) : i + 2) - 1;
       continue;
     }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      continue;
-    }
     if (allowBackticks && top && top.kind === "expr") {
-      const reEnd = skipJsRegexLiteral(noUrls, i, top.lastSig || "", top.start + 2);
+      const reEnd = skipJsRegexLiteral(noUrls, i, top.lastSig || "", top.start + 2, allowJsx);
       if (reEnd !== -1) {
         top.lastSig = "/";
         i = reEnd - 1;
+        continue;
+      }
+      if (allowJsx) {
+        const je = skipJsxElementInExpr(noUrls, i, noUrls.length, top.lastSig || "", top.start + 2);
+        if (je !== -1) {
+          top.lastSig = ">";
+          i = je - 1;
+          continue;
+        }
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        top.lastSig = ch;
         continue;
       }
       if (ch === BT) {
@@ -3274,6 +3307,10 @@ function maskCssNonColorHashes(cssSrc, allowBackticks = false) {
       if (!/\\s/.test(ch)) top.lastSig = ch;
       continue;
     }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
     if (allowBackticks && ch === "$" && noUrls[i + 1] === "{") {
       tplStack.push({ kind: "expr", braceDepth: 0, start: i, savedHeaderStart: headerStart, lastSig: "{", parenStack: [] });
       i++;
@@ -3295,9 +3332,20 @@ function maskCssNonColorHashes(cssSrc, allowBackticks = false) {
       } else {
         maskHeader(headerStart, i);
         headerStart = i + 1;
+        parenDepth = 0;
       }
-    } else if (ch === ";") {
-      if (interpDepth === 0) headerStart = i + 1;
+    } else if (interpDepth === 0 && ch === "(") {
+      parenDepth++;
+    } else if (interpDepth === 0 && ch === ")") {
+      parenDepth = Math.max(0, parenDepth - 1);
+    } else if (ch === ";" && interpDepth === 0 && parenDepth === 0) {
+      const stmtTrim = noUrls.slice(headerStart, i).trimStart();
+      if (/^@(?:import|charset|namespace)\\b/i.test(stmtTrim)) {
+        for (let k = headerStart; k < i; k++) {
+          if (chars[k] !== "\\n" && !interpSpans.some(([s0, e0]) => k >= s0 && k <= e0)) chars[k] = " ";
+        }
+      }
+      headerStart = i + 1;
     } else if (ch === "}") {
       if (interpDepth > 0) {
         interpDepth--;
@@ -3307,6 +3355,7 @@ function maskCssNonColorHashes(cssSrc, allowBackticks = false) {
         }
       } else {
         headerStart = i + 1;
+        parenDepth = 0;
       }
     }
   }
@@ -4738,7 +4787,7 @@ function extractImportantFromTplCss(innerCss, onNestedCss = null, depth = 0, all
             const tplBaseDelta = nlAtExpr + tplDelta;
             const tplCmts = [];
             const onTplCmt = onNestedCss && allowW ? (k, s0, e0, t0) => tplCmts.push({ kind: k, start: s0, end: e0, text: t0 }) : null;
-            const stripped = stripTokenBlocks(rawTplBody, true, true, onTplCmt);
+            const stripped = stripTokenBlocks(rawTplBody, true, true, onTplCmt, allowJsx);
             if (onNestedCss && allowW && tplCmts.length > 0) onNestedCss(rawTplBody, tplCmts, tplBaseDelta);
             const nonVar = stripCssCustomPropDefs(stripped, false, true, allowJsx);
             const nextCb = onNestedCss && allowW ? (rc, cc, ld) => onNestedCss(rc, cc, tplBaseDelta + ld) : null;
@@ -4857,13 +4906,13 @@ function extractColorsFromTplCss(innerCss, onNestedCss = null, depth = 0, allowJ
             const tplBaseDelta = nlAtExpr + tplDelta;
             const tplCmts = [];
             const onTplCmt = onNestedCss && allowW ? (k, s0, e0, t0) => tplCmts.push({ kind: k, start: s0, end: e0, text: t0 }) : null;
-            const stripped = stripTokenBlocks(rawTplBody, true, true, onTplCmt);
+            const stripped = stripTokenBlocks(rawTplBody, true, true, onTplCmt, allowJsx);
             if (onNestedCss && allowW && tplCmts.length > 0) onNestedCss(rawTplBody, tplCmts, tplBaseDelta);
             const nonVar = stripCssCustomPropDefs(stripped, false, true, allowJsx);
             const nextCb = onNestedCss && allowW ? (rc, cc, ld) => onNestedCss(rc, cc, tplBaseDelta + ld) : null;
             return depth < 6
-              ? maskCssUrls(extractColorsFromTplCss(maskCssNonColorHashes(nonVar, true), nextCb, depth + 1, allowJsx))
-              : maskCssNonColorHashes(maskCssUrls(nonVar), true);
+              ? maskCssUrls(extractColorsFromTplCss(maskCssNonColorHashes(nonVar, true, allowJsx), nextCb, depth + 1, allowJsx), true, allowJsx)
+              : maskCssNonColorHashes(maskCssUrls(nonVar, true, allowJsx), true, allowJsx);
           },
           allowJsx
         )
@@ -6046,11 +6095,11 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
     if (!cssText) return;
     const cssCmts = [];
     const onCssCmt = collectCssWaivers ? (k, s0, e0, t0) => cssCmts.push({ kind: k, start: s0, end: e0, text: t0 }) : null;
-    const strippedBlk = stripTokenBlocks(cssText, isScssTag || fromTpl, fromTpl, onCssCmt);
+    const strippedBlk = stripTokenBlocks(cssText, isScssTag || fromTpl, fromTpl, onCssCmt, fromTpl && allowJsxInFile);
     if (collectCssWaivers && cssCmts.length > 0) mergeWaivedFromCss(cssText, cssCmts, baseLine);
     const nonVarBlk = stripCssCustomPropDefs(strippedBlk, false, fromTpl, fromTpl && allowJsxInFile);
     const maskedBlk = fromTpl
-      ? extractColorsFromTplCss(maskCssNonColorHashes(nonVarBlk, true), null, 0, allowJsxInFile)
+      ? extractColorsFromTplCss(maskCssNonColorHashes(nonVarBlk, true, allowJsxInFile), null, 0, allowJsxInFile)
       : maskCssNonColorHashes(maskCssQuotedStrings(nonVarBlk), false);
     pushStyleChunk(maskedBlk, baseLine);
     const onImpNested = collectCssWaivers ? (rc, cc, ld) => mergeWaivedFromCss(rc, cc, baseLine + ld) : null;
@@ -6495,10 +6544,10 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
           const onTplCmt2 = ch.allowTplWaiver
             ? (k, s0, e0, t0) => tplCmts2.push({ kind: k, start: s0, end: e0, text: t0 })
             : null;
-          const strippedTpl2 = stripTokenBlocks(ch.text, true, true, onTplCmt2);
+          const strippedTpl2 = stripTokenBlocks(ch.text, true, true, onTplCmt2, allowJsxInFile);
           if (ch.allowTplWaiver && tplCmts2.length > 0) mergeWaivedFromCss(ch.text, tplCmts2, chLine);
           const nonVarTpl2 = stripCssCustomPropDefs(strippedTpl2, false, true, allowJsxInFile);
-          pushStyleChunk(maskCssUrls(extractColorsFromTplCss(maskCssNonColorHashes(nonVarTpl2, true), null, 0, allowJsxInFile)), chLine);
+          pushStyleChunk(maskCssUrls(extractColorsFromTplCss(maskCssNonColorHashes(nonVarTpl2, true, allowJsxInFile), null, 0, allowJsxInFile), true, allowJsxInFile), chLine);
           const onImpNested2 = ch.allowTplWaiver ? (rc, cc, ld) => mergeWaivedFromCss(rc, cc, chLine + ld) : null;
           pushImpChunk(extractImportantFromTplCss(nonVarTpl2, onImpNested2, 0, allowJsxInFile), chLine);
         } else {
@@ -6516,12 +6565,12 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
       for (const [cs, ce] of chainCallSpans) scanStyleCallArg(cs, ce);
       const innerCss = afterStyleTags.slice(afterGen + 1, btEnd);
       const tplCmts = [];
-      const strippedTpl = stripTokenBlocks(innerCss, true, true, (k, s0, e0, t0) => tplCmts.push({ kind: k, start: s0, end: e0, text: t0 }));
+      const strippedTpl = stripTokenBlocks(innerCss, true, true, (k, s0, e0, t0) => tplCmts.push({ kind: k, start: s0, end: e0, text: t0 }), allowJsxInFile);
       const tplBaseLine = lineAtSrc(afterStyleTags, afterGen + 1);
       if (tplCmts.length > 0) mergeWaivedFromCss(innerCss, tplCmts, tplBaseLine);
       const nonVarTpl = stripCssCustomPropDefs(strippedTpl, false, true, allowJsxInFile);
       pushStyleChunk(
-        extractColorsFromTplCss(maskCssNonColorHashes(nonVarTpl, true), null, 0, allowJsxInFile),
+        extractColorsFromTplCss(maskCssNonColorHashes(nonVarTpl, true, allowJsxInFile), null, 0, allowJsxInFile),
         tplBaseLine
       );
       pushImpChunk(
@@ -6567,10 +6616,10 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         if (ch.isRawTpl) {
           const tplCmtsAttr = [];
           const onTplCmtAttr = ch.allowTplWaiver ? (k, s0, e0, t0) => tplCmtsAttr.push({ kind: k, start: s0, end: e0, text: t0 }) : null;
-          const strippedTplAttr = stripTokenBlocks(ch.text, true, true, onTplCmtAttr);
+          const strippedTplAttr = stripTokenBlocks(ch.text, true, true, onTplCmtAttr, allowJsxInFile);
           if (ch.allowTplWaiver && tplCmtsAttr.length > 0) mergeWaivedFromCss(ch.text, tplCmtsAttr, chLine);
           const nonVarTplAttr = stripCssCustomPropDefs(strippedTplAttr, false, true, allowJsxInFile);
-          pushStyleChunk(maskCssUrls(extractColorsFromTplCss(maskCssNonColorHashes(nonVarTplAttr, true), null, 0, allowJsxInFile)), chLine);
+          pushStyleChunk(maskCssUrls(extractColorsFromTplCss(maskCssNonColorHashes(nonVarTplAttr, true, allowJsxInFile), null, 0, allowJsxInFile), true, allowJsxInFile), chLine);
           const onImpNestedAttr = ch.allowTplWaiver ? (rc, cc, ld) => mergeWaivedFromCss(rc, cc, chLine + ld) : null;
           pushImpChunk(extractImportantFromTplCss(nonVarTplAttr, onImpNestedAttr, 0, allowJsxInFile), chLine);
         } else {
@@ -12790,6 +12839,20 @@ export const Logo = () => (
         writeFileSync(tf, src);
         const res = runGate(checker, tf, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_IMPORTANT: "0" });
         assert.equal(res.status, 0, `R86 neg (${label}): expected pass, got ${res.stdout}`);
+      }
+
+      // Round 87 A3 MEDIUM-4 & A2 LOW-3 parity: maskCssNonColorHashes/stripTokenBlocks JSX awareness in ${...} + @import supports()
+      for (const [label, fn, src] of [
+        ["styled #facade after jsx apos", "r87-facade.tsx", "export const X = styled.div`\n  ${() => <span>Don't</span>}\n  #facade { color: var(--fg); }\n`;"],
+        ["global @property after jsx apos", "r87-prop.tsx", 'export const G = createGlobalStyle`\n  ${() => <span>Don\'t</span>};\n  @property --x { syntax: "<color>"; inherits: false; initial-value: #ff00aa; }\n`;'],
+        ["styled waiver after jsx apos", "r87-waiver.tsx", "export const W = styled.div`\n  ${() => <span>Don't</span>}\n  /* dsaf-ignore dsaf/hardcoded-color -- brand override */\n  color: #ff00aa;\n`;"],
+        ["css #facade+@property after jsx apos", "r87-css-both.tsx", 'export const C = css`\n  ${() => <span>Don\'t</span>}\n  #facade { color: var(--fg); }\n  @property --y { syntax: "<color>"; inherits: false; initial-value: #112233; }\n`;'],
+        ["css @import supports color", "r87-import.css", '@import "./wide-gamut.css" supports(color: oklch(0.7 0.2 240));\n@import "./hex.css" supports(color: #ff0000);\n'],
+      ]) {
+        const tf = join(r72Dir, fn);
+        writeFileSync(tf, src);
+        const res = runGate(checker, tf, { DSAF_MAX_HARDCODED_COLORS: "0" });
+        assert.equal(res.status, 0, `R87 (${label}): expected pass, got ${res.stdout}`);
       }
     }
 
