@@ -3109,7 +3109,7 @@ function findBalancedCssParenEnd(str, openIdx) {
   return -1;
 }
 
-const HEX_COLOR_RE = /(?<=^|[:,\s("'=/_])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
+const HEX_COLOR_RE = /(?<=^|[:,\s("'=/_`])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/g;
 
 function findBalIdx(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.length, allowJsx = false) {
   if (allowJsx) {
@@ -11175,6 +11175,30 @@ function runSelfTest() {
       } finally {
         rmSync(r90Dir, { recursive: true, force: true });
       }
+    }
+
+    // R99 A2-L2: template-literal hex colors (`#rrggbb`) in swatches, SVGs, and JS/JSX expressions
+    {
+      assert.equal(countColorHitsInSegment("const palette = [`#ff0000`, `#00ff00`];"), 2, "R99 A2-L2: template-literal swatch hex hits");
+      assert.equal(countColorHitsInSegment("<svg><path fill={`#123456`} /></svg>", true), 1, "R99 A2-L2: template-literal SVG fill hex hit");
+      assert.equal(countColorHitsInSegment('<a href={`#123456`}>Jump</a>', true), 0, "R99 A2-L2: template-literal href fragment must stay masked");
+
+      const r99Dir = join(scratch, "r99-backtick-hex");
+      mkdirSync(r99Dir, { recursive: true });
+      writeFileSync(
+        join(r99Dir, "SwatchSvg.tsx"),
+        [
+          "export const SWATCH_PALETTE = [`#ff0000`, `#00ff00`];",
+          "export const Icon = () => <svg viewBox=\"0 0 10 10\"><path fill={`#123456`} /></svg>;",
+          "export const Card = () => <div style={{ color: `#abcdef` }} />;",
+          "",
+        ].join("\n"),
+        "utf8"
+      );
+      const r99Res = scanTarget(r99Dir);
+      assert.equal(r99Res.drift.swatchPaletteHits, 2, `R99 A2-L2: expected 2 swatchPaletteHits, got ${JSON.stringify(r99Res.drift)}`);
+      assert.equal(r99Res.drift.svgPaletteHits, 1, `R99 A2-L2: expected 1 svgPaletteHits, got ${JSON.stringify(r99Res.drift)}`);
+      assert.equal(r99Res.drift.hardcodedColorHits, 1, `R99 A2-L2: expected 1 hardcodedColorHits for template style, got ${JSON.stringify(r99Res.drift)}`);
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

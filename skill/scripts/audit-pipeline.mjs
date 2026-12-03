@@ -1864,6 +1864,29 @@ function runSelfTest() {
       assert.equal(r58Parsed.ciGate.floor, 0);
     }
 
+    // R99 A2-L1: --prefix=--ds- must be accepted while empty/flag-shaped values exit 2
+    {
+      const plSelfPath = fileURLToPath(import.meta.url);
+      for (const okArgs of [
+        [r23App, "--prefix=--ds-", "--json"],
+        [r23App, "--prefix=--uxs-", "--json"],
+      ]) {
+        const res = spawnSync(process.execPath, [plSelfPath, ...okArgs], { encoding: "utf8" });
+        assert.equal(res.status, 0, `R99 A2-L1: '${okArgs.join(" ")}' must succeed: ${res.stderr}`);
+        assert.equal(JSON.parse(res.stdout).schema, "dsaf-audit/1");
+      }
+      for (const badArgs of [
+        [r23App, "--prefix", "   "],
+        [r23App, "--prefix", "--json"],
+        [r23App, "--prefix=--format"],
+        [r23App, "--prefix=-h"],
+        [r23App, "--prefix=--"],
+      ]) {
+        const res = spawnSync(process.execPath, [plSelfPath, ...badArgs], { encoding: "utf8" });
+        assert.equal(res.status, 2, `R99 A2-L1 negative: '${badArgs.join(" ")}' must exit 2: ${res.stderr}`);
+      }
+    }
+
     console.log("AUDIT_PIPELINE_SELF_TEST_PASSED (recon + scoped tokens + personas + html + figma-diff + SARIF)");
     return 0;
   } finally {
@@ -1871,40 +1894,43 @@ function runSelfTest() {
   }
 }
 
+const PIPELINE_CLI_OPTIONS = {
+  url: { type: "string" },
+  routes: { type: "string" },
+  cdp: { type: "string" },
+  target: { type: "string" },
+  "extended-viewports": { type: "boolean", default: false },
+  "no-hide-overlays": { type: "boolean", default: false },
+  figma: { type: "string" },
+  "code-connect": { type: "string" },
+  prefix: { type: "string" },
+  storybook: { type: "string" },
+  baseline: { type: "string" },
+  current: { type: "string" },
+  axe: { type: "string" },
+  "executable-path": { type: "string" },
+  "theme-toggle": { type: "string" },
+  "ds-css": { type: "string", multiple: true, default: [] },
+  "include-demos": { type: "boolean", default: false },
+  "report-unused-ignores": { type: "boolean", default: false },
+  sarif: { type: "string" },
+  github: { type: "boolean", default: false },
+  scope: { type: "string" },
+  out: { type: "string" },
+  html: { type: "string" },
+  "preview-href": { type: "string" },
+  compact: { type: "boolean", default: false },
+  json: { type: "boolean", default: false },
+  format: { type: "string" },
+  "self-test": { type: "boolean", default: false },
+  help: { type: "boolean", short: "h", default: false },
+};
+const PIPELINE_CLI_FLAGS = new Set(["-h", ...Object.keys(PIPELINE_CLI_OPTIONS).map((k) => `--${k}`)]);
+
 function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
-    options: {
-      url: { type: "string" },
-      routes: { type: "string" },
-      cdp: { type: "string" },
-      target: { type: "string" },
-      "extended-viewports": { type: "boolean", default: false },
-      "no-hide-overlays": { type: "boolean", default: false },
-      figma: { type: "string" },
-      "code-connect": { type: "string" },
-      prefix: { type: "string" },
-      storybook: { type: "string" },
-      baseline: { type: "string" },
-      current: { type: "string" },
-      axe: { type: "string" },
-      "executable-path": { type: "string" },
-      "theme-toggle": { type: "string" },
-      "ds-css": { type: "string", multiple: true, default: [] },
-      "include-demos": { type: "boolean", default: false },
-      "report-unused-ignores": { type: "boolean", default: false },
-      sarif: { type: "string" },
-      github: { type: "boolean", default: false },
-      scope: { type: "string" },
-      out: { type: "string" },
-      html: { type: "string" },
-      "preview-href": { type: "string" },
-      compact: { type: "boolean", default: false },
-      json: { type: "boolean", default: false },
-      format: { type: "string" },
-      "self-test": { type: "boolean", default: false },
-      help: { type: "boolean", short: "h", default: false },
-    },
+    options: PIPELINE_CLI_OPTIONS,
   });
 
   if (values.help) {
@@ -1954,7 +1980,6 @@ function main() {
     ["target", "--target"],
     ["figma", "--figma"],
     ["code-connect", "--code-connect"],
-    ["prefix", "--prefix"],
     ["storybook", "--storybook"],
     ["baseline", "--baseline"],
     ["current", "--current"],
@@ -1974,6 +1999,18 @@ function main() {
     assertNotFlagValue(cssPath, "--ds-css");
   }
   assertNotFlagValue(target, "<target>");
+  if (values.prefix !== undefined) {
+    const trimmedPrefix = String(values.prefix).trim();
+    if (!trimmedPrefix) {
+      console.error("Error: --prefix <str> cannot be empty or whitespace-only.");
+      process.exit(2);
+    }
+    const flagHead = trimmedPrefix.split("=")[0];
+    if (PIPELINE_CLI_FLAGS.has(flagHead) || trimmedPrefix === "--") {
+      console.error(`Error: invalid value '${values.prefix}' for --prefix (looks like a CLI flag; provide an explicit value instead).`);
+      process.exit(2);
+    }
+  }
 
   const summary = runAuditPipeline({
     target,

@@ -2683,6 +2683,12 @@ function classifyTwRingOrBorder(tok) {
     if (!killsWidth && !killsColor && !killsStyle) killsWidth = true;
     return { family, side, isArbitraryProp, killsWidth, killsStyle, killsColor, setsWidth: false, setsStyle: false, setsColor: false };
   }
+  const isMathFnToken = (innerStr, toks) =>
+    /\b(?:calc|min|max|clamp)\s*\(/i.test(innerStr) && toks.some((t) => /^(?:calc|min|max|clamp)$/i.test(t));
+  const isTopDynamicToken = (innerStr, toks) =>
+    (/\bvar\s*\(/i.test(innerStr) && toks.some((t) => /^var$/i.test(t))) ||
+    toks.some((t) => /^(?:#\{|\$[a-zA-Z0-9_-]+)/.test(t));
+  const isMathLenKeyword = (hasMathLen, tokStr) => hasMathLen && /^(?:calc|min|max|clamp)$/i.test(tokStr);
   if (arbPm) {
     if (subProp === "style") return { family, side, isArbitraryProp, killsWidth: false, killsStyle: false, killsColor: false, setsWidth: false, setsStyle: true, setsColor: false };
     if (subProp === "width") return { family, side, isArbitraryProp, killsWidth: false, killsStyle: false, killsColor: false, setsWidth: true, setsStyle: false, setsColor: false };
@@ -2690,10 +2696,13 @@ function classifyTwRingOrBorder(tok) {
     const inner = arbPm[4].replace(/_/g, " ").trim();
     const tokens = stripCssParens(inner).split(/\s+/).filter(Boolean);
     const hasStyleKw = tokens.some((t) => /^(?:solid|dashed|dotted|double|groove|ridge|inset|outset|auto)$/i.test(t));
-    const hasDynamicVal = /\bvar\s*\(|#\{|\$[a-zA-Z0-9_-]+/i.test(inner);
-    const hasLen = /^length:/i.test(inner) || tokens.some((t) => /^(?:\d|\.\d)/.test(t));
-    const hasCol = /^color:/i.test(inner) || tokens.some((t) => !/^(?:length:|\d|\.\d|solid|dashed|dotted|double|groove|ridge|inset|outset|auto)$/i.test(t));
-    const shorthandKillsStyle = family === "border" && !subProp && !hasStyleKw && !hasDynamicVal;
+    const hasMathLen = isMathFnToken(inner, tokens);
+    const hasTopDynamicVal = isTopDynamicToken(inner, tokens);
+    const hasLen = /^length:/i.test(inner) || tokens.some((t) => /^(?:\d|\.\d)/.test(t)) || hasMathLen;
+    const hasCol =
+      /^color:/i.test(inner) ||
+      tokens.some((t) => !/^(?:length:|\d|\.\d|solid|dashed|dotted|double|groove|ridge|inset|outset|auto)$/i.test(t) && !isMathLenKeyword(hasMathLen, t));
+    const shorthandKillsStyle = family === "border" && !subProp && !hasStyleKw && !hasTopDynamicVal;
     return {
       family,
       side,
@@ -2701,8 +2710,8 @@ function classifyTwRingOrBorder(tok) {
       killsWidth: false,
       killsStyle: shorthandKillsStyle,
       killsColor: false,
-      setsWidth: hasLen || tokens.length === 0,
-      setsStyle: hasStyleKw || ((family === "ring" || family === "inset-ring") && hasLen) || (tokens.length === 0 && !shorthandKillsStyle),
+      setsWidth: hasLen || hasTopDynamicVal || tokens.length === 0,
+      setsStyle: hasStyleKw || hasTopDynamicVal || ((family === "ring" || family === "inset-ring") && hasLen) || (tokens.length === 0 && !shorthandKillsStyle),
       setsColor: hasCol,
     };
   }
@@ -2718,8 +2727,9 @@ function classifyTwRingOrBorder(tok) {
     } else if (ringTail.startsWith("-[") && findTwBalancedEnd(ringTail, 1, "[", "]") === ringTail.length - 1) {
       const inner = ringTail.slice(2, -1).replace(/_/g, " ").trim();
       const tokens = stripCssParens(inner).split(/\s+/).filter(Boolean);
-      const hasLen = /^length:/i.test(inner) || tokens.some((t) => /^(?:\d|\.\d)/.test(t));
-      const hasCol = /^color:/i.test(inner) || tokens.some((t) => !/^(?:length:|\d|\.\d)/.test(t));
+      const hasMathLen = isMathFnToken(inner, tokens);
+      const hasLen = /^length:/i.test(inner) || tokens.some((t) => /^(?:\d|\.\d)/.test(t)) || hasMathLen;
+      const hasCol = /^color:/i.test(inner) || tokens.some((t) => !/^(?:length:|\d|\.\d)/.test(t) && !isMathLenKeyword(hasMathLen, t));
       setsWidth = hasLen || tokens.length === 0;
       setsStyle = setsWidth;
       setsColor = hasCol;
@@ -2735,9 +2745,12 @@ function classifyTwRingOrBorder(tok) {
     } else if (bare.startsWith("outline-[") && findTwBalancedEnd(bare, 8, "[", "]") === bare.length - 1) {
       const inner = bare.slice(9, -1).replace(/_/g, " ").trim();
       const tokens = stripCssParens(inner).split(/\s+/).filter(Boolean);
-      const hasLen = /^length:/i.test(inner) || tokens.some((t) => /^(?:\d|\.\d)/.test(t));
+      const hasMathLen = isMathFnToken(inner, tokens);
+      const hasLen = /^length:/i.test(inner) || tokens.some((t) => /^(?:\d|\.\d)/.test(t)) || hasMathLen;
       const hasStyleKw = tokens.some((t) => /^(?:solid|dashed|dotted|double|auto)$/i.test(t));
-      const hasCol = /^color:/i.test(inner) || tokens.some((t) => !/^(?:length:|\d|\.\d|solid|dashed|dotted|double|auto)/i.test(t));
+      const hasCol =
+        /^color:/i.test(inner) ||
+        tokens.some((t) => !/^(?:length:|\d|\.\d|solid|dashed|dotted|double|auto)/i.test(t) && !isMathLenKeyword(hasMathLen, t));
       setsWidth = hasLen || tokens.length === 0;
       setsStyle = hasStyleKw || tokens.length === 0;
       setsColor = hasCol;
@@ -2757,10 +2770,13 @@ function classifyTwRingOrBorder(tok) {
       if (/^border(?:-[trblxyse])?-\[/.test(bare) && bDashBr !== -1 && findTwBalancedEnd(bare, bDashBr + 1, "[", "]") === bare.length - 1) {
         const inner = bare.slice(bDashBr + 2, -1).replace(/_/g, " ").trim();
         const tokens = stripCssParens(inner).split(/\s+/).filter(Boolean);
-        const hasLen = /^length:/i.test(inner) || tokens.some((t) => /^(?:\d|\.\d)/.test(t));
+        const hasMathLen = isMathFnToken(inner, tokens);
+        const hasLen = /^length:/i.test(inner) || tokens.some((t) => /^(?:\d|\.\d)/.test(t)) || hasMathLen;
         const hasStyleKw = tokens.some((t) => /^(?:solid|dashed|dotted|double)$/i.test(t));
         const hasDynamicVal = /\bvar\s*\(|#\{|\$[a-zA-Z0-9_-]+/i.test(inner);
-        const hasCol = /^color:/i.test(inner) || tokens.some((t) => !/^(?:length:|\d|\.\d|solid|dashed|dotted|double)/i.test(t));
+        const hasCol =
+          /^color:/i.test(inner) ||
+          tokens.some((t) => !/^(?:length:|\d|\.\d|solid|dashed|dotted|double)/i.test(t) && !isMathLenKeyword(hasMathLen, t));
         if (tokens.length > 1 && !hasStyleKw && !hasDynamicVal) {
           return { family, side, isArbitraryProp, killsWidth: false, killsStyle: true, killsColor: false, setsWidth: false, setsStyle: false, setsColor: hasCol };
         }
@@ -18122,6 +18138,29 @@ function runSelfTest() {
           const r = scanUiContent(src, fname, { tier: "all" });
           assert.equal(r.active.length, 3, `R98 A3-M1 (${extLabel}): ${JSON.stringify(r.active)}`);
         }
+      }
+
+      // R99 A3-M1: classifyTwRingOrBorder recognizes math length fns (calc/min/max/clamp) and top-level var(...) focus rings
+      for (const safeCls of [
+        "outline-none focus-visible:ring-[calc(2px)]",
+        "outline-none focus-visible:ring-[min(2px,0.2rem)]",
+        "outline-none focus-visible:ring-[clamp(1px,0.2vw,3px)]",
+        "outline-none focus-visible:[outline:calc(2px)_solid_blue]",
+        "outline-none focus-visible:[outline:var(--focus-ring)]",
+        "outline-none focus-visible:[border:var(--focus-border)]",
+        "outline-none focus-visible:outline-solid focus-visible:outline-[calc(2px)]",
+        "outline-none focus-visible:border-solid focus-visible:border-[clamp(1px,0.2vw,3px)]",
+      ]) {
+        assert.equal(analyzeTailwindOutline(safeCls).naked, false, `R99 A3-M1 safe: '${safeCls}' must not flag naked`);
+      }
+      for (const badCls of [
+        "outline-none focus-visible:ring-[calc(0px)]",
+        "outline-none focus-visible:[outline:calc(0px)_solid_blue]",
+        "outline-none focus-visible:outline-[calc(0px)] focus-visible:outline-solid",
+        "outline-none focus-visible:[outline:hsl(var(--primary))]",
+        "outline-none focus-visible:outline-[var(--focus-color)]",
+      ]) {
+        assert.equal(analyzeTailwindOutline(badCls).naked, true, `R99 A3-M1 negative: '${badCls}' must still flag naked`);
       }
     }
 

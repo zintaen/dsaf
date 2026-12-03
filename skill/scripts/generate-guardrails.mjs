@@ -7042,7 +7042,10 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
   }
 
   const afterJsx = chars.join("");
-  const styleAttrRe = isHtmlOnly ? /(?<![-\\w])style\\s*=\\s*(?=["'])/gi : /(?<![-\\w])style\\s*=\\s*(?=["'])/g;
+  const styleAttrRe =
+    isHtmlOnly || lowerExt === ".vue"
+      ? /(?<![-\\w])style\\s*=\\s*(?=["'])/gi
+      : /(?<![-\\w])style\\s*=\\s*(?=["'])/g;
   let sm;
   while ((sm = styleAttrRe.exec(afterJsx)) !== null) {
     const valPos = sm.index + sm[0].length;
@@ -13351,6 +13354,18 @@ export const Logo = () => (
         assert.equal(res.status, expStatus, `R98 A3-M2 (${label}): ${res.stdout}`);
         assert.match(res.stdout, expRe, `R98 A3-M2 (${label}): expected ${expRe}, got ${res.stdout}`);
       }
+
+      // Round 99 A3-L1: case-insensitive Style= attribute matching in .vue templates (matching HTML and dsaf-hook)
+      const r99VueFp = join(r72Dir, "r99-style-case.vue");
+      writeFileSync(r99VueFp, '<template><div Style="color: #ff00aa !important">Hello</div></template>\n');
+      const r99VueRes = runGate(checker, r99VueFp, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_IMPORTANT: "0" });
+      assert.equal(r99VueRes.status, 1, `R99 A3-L1 vue Style=: ${r99VueRes.stdout}`);
+      assert.match(r99VueRes.stdout, /styleColors=1\b.*important=1\b/, `R99 A3-L1 expected styleColors=1 and important=1, got ${r99VueRes.stdout}`);
+
+      const r99TsxFp = join(r72Dir, "r99-jsx-prop.tsx");
+      writeFileSync(r99TsxFp, 'export const Comp = () => <Card Style="color: #ff00aa !important">Hello</Card>;\n');
+      const r99TsxRes = runGate(checker, r99TsxFp, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_IMPORTANT: "0" });
+      assert.equal(r99TsxRes.status, 0, `R99 A3-L1 TSX PascalCase Style prop must stay case-sensitive: ${r99TsxRes.stdout}`);
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)
