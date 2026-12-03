@@ -18097,6 +18097,32 @@ function runSelfTest() {
           assert.equal(res.counts.floor, expFloor, `R97 ${label}: ${JSON.stringify(res.active)}`);
         }
       }
+
+      // R98 A3-M1: bracket-bound [--name:value] inside @apply must not erase subsequent twArbitrary or !important findings
+      {
+        const r98GapCss = scanUiContent(".a { @apply [--gap:16px] p-[13px] bg-[#112233] !important; }\n", "r98-gap.css", { tier: "all" });
+        assert.equal(r98GapCss.active.length, 3, `R98 A3-M1 css [--gap]: ${JSON.stringify(r98GapCss.active)}`);
+        assert.equal(r98GapCss.active.filter((f) => f.ruleId === "dsaf/important-override").length, 1);
+        assert.equal(r98GapCss.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 2);
+
+        const r98VarBg = scanUiContent(".a { @apply [--x:1px]:bg-[#112233]; }\n", "r98-var-bg.css", { tier: "all" });
+        assert.equal(r98VarBg.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 1, `R98 A3-M1 [--x:1px]:bg: ${JSON.stringify(r98VarBg.active)}`);
+
+        const r98CustomHex = scanUiContent(".a { @apply [--x:#112233]; }\n", "r98-custom-hex.css", { tier: "all" });
+        assert.equal(r98CustomHex.active.length, 0, `R98 A3-M1 [--x:#hex] parity with JSX: ${JSON.stringify(r98CustomHex.active)}`);
+
+        const r98NestedBr = scanUiContent(".a { @apply [--bg:theme(colors.blue[500])] bg-[#112233]; }\n", "r98-nested.css", { tier: "all" });
+        assert.equal(r98NestedBr.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 1, `R98 A3-M1 nested []: ${JSON.stringify(r98NestedBr.active)}`);
+
+        for (const [extLabel, fname, src] of [
+          ["html style", "r98-style.html", "<style>\n.a { @apply [--gap:16px] p-[13px] bg-[#112233] !important; }\n</style>\n"],
+          ["jsx style", "r98-jsx.tsx", 'export const C = () => <style jsx>{`.a { @apply [--gap:16px] p-[13px] bg-[#112233] !important; }`}</style>;\n'],
+          ["styled.div", "r98-styled.tsx", 'const Box = styled.div`@apply [--gap:16px] p-[13px] bg-[#112233] !important;`;\n'],
+        ]) {
+          const r = scanUiContent(src, fname, { tier: "all" });
+          assert.equal(r.active.length, 3, `R98 A3-M1 (${extLabel}): ${JSON.stringify(r.active)}`);
+        }
+      }
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

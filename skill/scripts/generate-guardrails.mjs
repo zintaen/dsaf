@@ -2745,6 +2745,7 @@ function stripCssCustomPropDefs(text, isJsx = false, allowBackticks = isJsx, all
     }
 
     let matchLen = 0;
+    let matchIsBracketBound = false;
     if (isJsx && (ch === "'" || ch === '"')) {
       let p = i - 1;
       while (p >= 0 && /\\s/.test(text[p])) p--;
@@ -2765,7 +2766,12 @@ function stripCssCustomPropDefs(text, isJsx = false, allowBackticks = isJsx, all
       const prev = i > 0 ? text[i - 1] : "";
       if (!/[a-zA-Z0-9_.&#:-]/.test(prev)) {
         const m = /^--[a-zA-Z0-9_-]+\\s*:(?!:)/.exec(text.slice(i, i + 128));
-        if (m) matchLen = m[0].length;
+        if (m) {
+          matchLen = m[0].length;
+          let bp = i - 1;
+          while (bp >= 0 && (text[bp] === " " || text[bp] === "\\t")) bp--;
+          matchIsBracketBound = bp >= 0 && text[bp] === "[";
+        }
       }
     }
 
@@ -3008,6 +3014,7 @@ function stripCssCustomPropDefs(text, isJsx = false, allowBackticks = isJsx, all
           brDepth++;
           vRootLastSig = "[";
         } else if (vc === "]") {
+          if (matchIsBracketBound && brDepth === 0 && pDepth === 0 && bDepth === 0) break;
           brDepth = Math.max(0, brDepth - 1);
           vRootLastSig = "]";
         } else if (vc === "{") {
@@ -13325,6 +13332,24 @@ export const Logo = () => (
         const res = runGate(checker, fp, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_TW_ARBITRARY: "0" });
         assert.equal(res.status, expStatus, `R95 A3-M3 (${label}): ${res.stdout}`);
         assert.match(res.stdout, expRe, `R95 A3-M3 (${label}): expected ${expRe}, got ${res.stdout}`);
+      }
+
+      // Round 98 A3-M2: bracket-bound [--name:value] inside @apply must not erase subsequent twArbitrary or !important findings
+      for (const [label, fn, src, expStatus, expRe] of [
+        ["css gap+important", "r98-gap.css", ".a { @apply [--gap:16px] p-[13px] bg-[#112233] !important; }\n", 1, /styleColors=0.*important=1.*twArbitrary=2\b/],
+        ["css [--x:1px]:bg", "r98-varbg.css", ".a { @apply [--x:1px]:bg-[#112233]; }\n", 1, /styleColors=0.*twArbitrary=1\b/],
+        ["css [--x:#hex] ok", "r98-hex-ok.css", ".a { @apply [--x:#112233]; }\n", 0, /styleColors=0.*important=0.*twArbitrary=0\b/],
+        ["css multiline", "r98-multi.css", ".a {\n  @apply [--gap:16px]\n    p-[13px]\n    bg-[#112233] !important;\n}\n", 1, /important=1.*twArbitrary=2\b/],
+        ["css nested bracket", "r98-nested.css", ".a { @apply [--bg:theme(colors.blue[500])] bg-[#112233]; }\n", 1, /twArbitrary=1\b/],
+        ["html style", "r98-style.html", "<style>\n.a { @apply [--gap:16px] p-[13px] bg-[#112233] !important; }\n</style>\n", 1, /styleColors=0.*important=1.*twArbitrary=2\b/],
+        ["jsx style", "r98-jsx.tsx", 'export const C = () => <style jsx>{`.a { @apply [--gap:16px] p-[13px] bg-[#112233] !important; }`}</style>;\n', 1, /styleColors=0.*important=1.*twArbitrary=2\b/],
+        ["styled.div", "r98-styled.tsx", 'const Box = styled.div`@apply [--gap:16px] p-[13px] bg-[#112233] !important;`;\n', 1, /styleColors=0.*important=1.*twArbitrary=2\b/],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, src);
+        const res = runGate(checker, fp, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_TW_ARBITRARY: "0", DSAF_MAX_IMPORTANT: "0" });
+        assert.equal(res.status, expStatus, `R98 A3-M2 (${label}): ${res.stdout}`);
+        assert.match(res.stdout, expRe, `R98 A3-M2 (${label}): expected ${expRe}, got ${res.stdout}`);
       }
     }
 

@@ -4461,7 +4461,8 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
       } else {
         const cmpShippedMode = isDarkModeKey(ck) ? "dark" : isLightModeKey(ck) ? "light" : null;
         const allowUnitlessLength = isNumericLengthKey(figma.variables, pair.figmaKey) || isNumericLengthKey(defined, pair.definedKey);
-        if (valuesMatch(pair.value, hit.value, cmpShippedMode, { allowUnitlessLength })) {
+        const disallowNumericLength = isNonLengthKey(figma.variables, pair.figmaKey) || isNonLengthKey(defined, pair.definedKey);
+        if (valuesMatch(pair.value, hit.value, cmpShippedMode, { allowUnitlessLength, disallowNumericLength })) {
           shippedSummary.shippedMatchedCount++;
         } else {
           shippedSummary.shippedDrift.push({
@@ -8461,6 +8462,68 @@ function runSelfTest() {
         "R96 A2-L1: explicit allowUnitlessLength:false must reject number array vs px array"
       );
       assert.equal(valuesMatch(16, "16px"), true, "R96 A2-L1: omitted allowUnitlessLength must preserve backward-compatible numeric length match");
+    }
+
+    // R98 A2-L1: 3-vertex Vertex 2<->3 (Defined <-> Shipped) must enforce disallowNumericLength
+    {
+      const r98Dir = join(scratch, "r98-v23");
+      const r98CaseADir = join(r98Dir, "case-a");
+      mkdirSync(r98CaseADir, { recursive: true });
+      writeFileSync(
+        join(r98CaseADir, "tokens.json"),
+        JSON.stringify({
+          zIndex: { base: { $type: "number", $value: 0 } },
+          elevation: { base: { $type: "number", $value: 10 } },
+          spacing: { none: { $type: "dimension", $value: "0" } },
+        })
+      );
+      const r98Fig = join(r98Dir, "figma.json");
+      writeFileSync(
+        r98Fig,
+        JSON.stringify({
+          zIndex: { base: { $type: "number", $value: 0 } },
+          elevation: { base: { $type: "zIndex", $value: 10 } },
+          spacing: { none: { $type: "dimension", $value: "0" } },
+        })
+      );
+      const r98RtDrift = join(r98Dir, "runtime-drift.json");
+      writeFileSync(
+        r98RtDrift,
+        JSON.stringify({
+          files: [
+            {
+              computedVars: {
+                "--z-index-base": "0px",
+                "--elevation-base": "10px",
+                "--spacing-none": "0px",
+              },
+            },
+          ],
+        })
+      );
+      const r98DriftCmp = compareVertices({ figmaPath: r98Fig, tokensArg: r98CaseADir, runtimePath: r98RtDrift });
+      assert.equal(r98DriftCmp.summary.matchedCount, 3, `R98 A2-L1 V1-2 expected 3: ${JSON.stringify(r98DriftCmp)}`);
+      assert.equal(r98DriftCmp.shippedSummary.shippedMatchedCount, 1, `R98 A2-L1 V2-3 only spacing.none 0==0px should match: ${JSON.stringify(r98DriftCmp.shippedSummary)}`);
+      assert.equal(r98DriftCmp.shippedSummary.shippedDriftCount, 2, `R98 A2-L1 V2-3 zIndex 0->0px and elevation 10->10px must drift: ${JSON.stringify(r98DriftCmp.shippedSummary)}`);
+
+      const r98RtOk = join(r98Dir, "runtime-ok.json");
+      writeFileSync(
+        r98RtOk,
+        JSON.stringify({
+          files: [
+            {
+              computedVars: {
+                "--z-index-base": "0",
+                "--elevation-base": "10",
+                "--spacing-none": "0px",
+              },
+            },
+          ],
+        })
+      );
+      const r98OkCmp = compareVertices({ figmaPath: r98Fig, tokensArg: r98CaseADir, runtimePath: r98RtOk });
+      assert.equal(r98OkCmp.shippedSummary.shippedMatchedCount, 3, `R98 A2-L1 V2-3 ok expected 3: ${JSON.stringify(r98OkCmp.shippedSummary)}`);
+      assert.equal(r98OkCmp.shippedSummary.shippedDriftCount, 0);
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

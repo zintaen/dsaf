@@ -3326,8 +3326,12 @@ export function blankStyledTemplateCustomPropsPreservingLines(src, markupCtx = n
         if (!/[a-zA-Z0-9_.&$-]/.test(prev)) {
           const dm = /^--[a-zA-Z0-9_-]+\s*:(?!:)/.exec(s.slice(k, Math.min(tEnd, k + 128)));
           if (dm) {
+            let bp = k - 1;
+            while (bp >= cur + 1 && (s[bp] === " " || s[bp] === "\t")) bp--;
+            const isBracketBound = bp >= cur + 1 && s[bp] === "[";
             let j = k + dm[0].length;
             let parenDepth = 0;
+            let bracketDepth = 0;
             let interpDepth = 0;
             let declQuote = null;
             let stop = tEnd;
@@ -3371,6 +3375,14 @@ export function blankStyledTemplateCustomPropsPreservingLines(src, markupCtx = n
               else if (interpDepth > 0) {
                 if (dc === "{") interpDepth++;
                 else if (dc === "}") interpDepth--;
+              } else if (dc === "[") {
+                bracketDepth++;
+              } else if (dc === "]") {
+                if (isBracketBound && bracketDepth === 0 && parenDepth === 0) {
+                  stop = j;
+                  break;
+                }
+                if (bracketDepth > 0) bracketDepth--;
               } else if (dc === ";" && parenDepth === 0) {
                 stop = j + 1;
                 break;
@@ -4033,8 +4045,12 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
       if (!/[a-zA-Z0-9_.&$-]/.test(prev)) {
         const m = /^--[a-zA-Z0-9_-]+\s*:(?!:)/.exec(s.slice(i, i + 128));
         if (m) {
+          let bp = i - 1;
+          while (bp >= 0 && (s[bp] === " " || s[bp] === "\t")) bp--;
+          const isBracketBound = bp >= 0 && s[bp] === "[";
           let j = i + m[0].length;
           let parenDepth = 0;
+          let bracketDepth = 0;
           let interpDepth = 0;
           let declQuote = null;
           let stop = s.length;
@@ -4100,6 +4116,20 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
                 break;
               }
               parenDepth--;
+              j++;
+              continue;
+            }
+            if (dc === "[") {
+              bracketDepth++;
+              j++;
+              continue;
+            }
+            if (dc === "]") {
+              if (isBracketBound && bracketDepth === 0 && parenDepth === 0 && interpDepth === 0) {
+                stop = j;
+                break;
+              }
+              if (bracketDepth > 0) bracketDepth--;
               j++;
               continue;
             }
@@ -13215,6 +13245,20 @@ function runSelfTest() {
         ),
         []
       );
+
+      // R98: bracket-bound [--name:value] in @apply must stop before closing ] and preserve trailing utilities & !important
+      const r98CssOut = blankCssCustomPropDeclsPreservingLines(".a { @apply [--gap:16px] p-[13px] bg-[#112233] !important; }\n");
+      assert.ok(r98CssOut.includes("p-[13px] bg-[#112233] !important;"), `R98 css preserve: ${r98CssOut}`);
+      assert.ok(r98CssOut.includes(`[${" ".repeat("--gap:16px".length)}]`), `R98 css balanced []: ${r98CssOut}`);
+      const r98VarOut = blankCssCustomPropDeclsPreservingLines(".a { @apply [--x:1px]:bg-[#112233]; }\n");
+      assert.ok(r98VarOut.includes(`[${" ".repeat("--x:1px".length)}]:bg-[#112233];`), `R98 css variant: ${r98VarOut}`);
+      const r98HexOut = blankCssCustomPropDeclsPreservingLines(".a { @apply [--x:#112233]; }\n");
+      assert.ok(!r98HexOut.includes("#112233"), `R98 css [--x:#hex] blanked: ${r98HexOut}`);
+      const r98NestOut = blankCssCustomPropDeclsPreservingLines(".a { @apply [--bg:theme(colors.blue[500])] bg-[#112233]; }\n");
+      assert.ok(r98NestOut.includes("] bg-[#112233];") && !r98NestOut.includes("500"), `R98 css nested []: ${r98NestOut}`);
+      const r98StyledOut = blankStyledTemplateCustomPropsPreservingLines('const Box = styled.div`@apply [--gap:16px] p-[13px] bg-[#112233] !important;`;\n');
+      assert.ok(r98StyledOut.includes("p-[13px] bg-[#112233] !important;"), `R98 styled preserve: ${r98StyledOut}`);
+      assert.ok(r98StyledOut.includes(`[${" ".repeat("--gap:16px".length)}]`), `R98 styled balanced []: ${r98StyledOut}`);
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");
