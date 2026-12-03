@@ -3328,12 +3328,28 @@ function runSelfTest() {
 
     // Round 54 (#9): group-focus* / peer-focus* variants must stay untouched when valid and preserve prefix when repaired
     const r54ValidRel = join(r53Dir, "RelOk.html");
-    const r54ValidRelSrc = '<button class="group-focus-visible:outline-none group-focus-visible:ring-2 focus:outline-none group-focus:ring-2">Go</button>\n';
+    const r54ValidRelSrc = '<button class="group-focus-visible:outline-none group-focus-visible:ring-2 group-focus:outline-none group-focus:ring-2">Go</button>\n';
     writeFileSync(r54ValidRel, r54ValidRelSrc);
     const r54ValidRelRes = applyFloorFixes(r54ValidRel, { dryRun: false });
-    assert.equal(r54ValidRelRes.beforeFloor, 0, "R54 #9: valid group-focus-visible & focus+group-focus pairs must have beforeFloor=0");
+    assert.equal(r54ValidRelRes.beforeFloor, 0, "R54 #9: valid group-focus-visible & group-focus pairs must have beforeFloor=0");
     assert.equal(r54ValidRelRes.patchesApplied, 0);
     assert.equal(readFileSync(r54ValidRel, "utf8"), r54ValidRelSrc);
+
+    const r106RelGrp = join(r53Dir, "R106RelGrp.html");
+    writeFileSync(r106RelGrp, '<button class="focus:outline-none group-focus:ring-2">Go</button>\n');
+    const r106RelGrpRes = applyFloorFixes(r106RelGrp, { dryRun: false });
+    assert.equal(r106RelGrpRes.beforeFloor, 1, "R106 A3-3: focus:outline-none group-focus:ring-2 must report beforeFloor=1");
+    assert.equal(r106RelGrpRes.afterFloor, 0, "R106 A3-3: focus:outline-none group-focus:ring-2 must repair cleanly to afterFloor=0");
+
+    for (const [fn, eol] of [["R106LcLf.tsx", "\n"], ["R106LcCrlf.tsx", "\r\n"]]) {
+      const fp = join(r53Dir, fn);
+      writeFileSync(fp, `const A = () => <div className={"text-sm \\${eol}w-[100vw]"} />;${eol}`);
+      const lcRes = applyFloorFixes(fp, { dryRun: false });
+      assert.equal(lcRes.beforeFloor, 1, `R106 A3-6 (${fn}): expected beforeFloor=1`);
+      assert.equal(lcRes.afterFloor, 0, `R106 A3-6 (${fn}): expected afterFloor=0`);
+      assert.equal(lcRes.filesModified, 1, `R106 A3-6 (${fn}): expected filesModified=1`);
+      assert.match(readFileSync(fp, "utf8"), /w-full/);
+    }
 
     const r54NakedRel = join(r53Dir, "RelNaked.html");
     writeFileSync(r54NakedRel, '<button class="group-focus:outline-none dark:group-focus/card:outline-none">Go</button>\n');

@@ -408,6 +408,136 @@ export function detectSurfaceMode(input) {
   return { surfaceMode: "persuade", surfaceModeRationale: "Defaulted to conversion/product presentation surface (landing/marketing/site)." };
 }
 
+export function parsePnpmWorkspaceGlobs(yamlText) {
+  if (!yamlText || typeof yamlText !== "string") return [];
+  const parseScalar = (rawVal) => {
+    const t = String(rawVal || "").trim();
+    if (!t) return "";
+    if (t[0] === "'") {
+      let val = "";
+      for (let i = 1; i < t.length; i++) {
+        if (t[i] === "'" && t[i + 1] === "'") {
+          val += "'";
+          i++;
+          continue;
+        }
+        if (t[i] === "'") return val.trim();
+        val += t[i];
+      }
+      return val.trim();
+    }
+    if (t[0] === '"') {
+      let val = "";
+      for (let i = 1; i < t.length; i++) {
+        if (t[i] === "\\" && i + 1 < t.length) {
+          val += t[i + 1];
+          i++;
+          continue;
+        }
+        if (t[i] === '"') return val.trim();
+        val += t[i];
+      }
+      return val.trim();
+    }
+    return t.replace(/\s+#.*$/, "").trim();
+  };
+  const extractFlowItems = (flowBody) => {
+    const items = [];
+    let q = null;
+    let start = 0;
+    let stop = false;
+    for (let i = 0; i < flowBody.length; i++) {
+      const ch = flowBody[i];
+      if (q) {
+        if (q === "'" && ch === "'" && flowBody[i + 1] === "'") {
+          i++;
+          continue;
+        }
+        if (q === '"' && ch === "\\" && i + 1 < flowBody.length) {
+          i++;
+          continue;
+        }
+        if (ch === q) q = null;
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        q = ch;
+        continue;
+      }
+      if (ch === "#") {
+        const piece = parseScalar(flowBody.slice(start, i));
+        if (piece) items.push(piece);
+        start = flowBody.length;
+        break;
+      }
+      if (ch === ",") {
+        const piece = parseScalar(flowBody.slice(start, i));
+        if (piece) items.push(piece);
+        start = i + 1;
+        continue;
+      }
+      if (ch === "]") {
+        const piece = parseScalar(flowBody.slice(start, i));
+        if (piece) items.push(piece);
+        stop = true;
+        break;
+      }
+    }
+    if (!stop && start < flowBody.length) {
+      const piece = parseScalar(flowBody.slice(start));
+      if (piece) items.push(piece);
+    }
+    return { items, closed: stop };
+  };
+
+  const lines = yamlText.replace(/^\uFEFF/, "").split(/\r?\n/);
+  const globs = [];
+  let inPackages = false;
+  let packagesIndent = 0;
+  let inFlowSeq = false;
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (inFlowSeq) {
+      const { items, closed } = extractFlowItems(trimmed);
+      globs.push(...items);
+      if (closed) {
+        inFlowSeq = false;
+        inPackages = false;
+      }
+      continue;
+    }
+    const indent = rawLine.length - rawLine.trimStart().length;
+    if (!inPackages) {
+      if (indent === 0) {
+        const pkgM = /^packages\s*:(.*)$/.exec(trimmed);
+        if (pkgM) {
+          inPackages = true;
+          packagesIndent = 0;
+          const after = pkgM[1].trim();
+          if (after.startsWith("[")) {
+            const { items, closed } = extractFlowItems(after.slice(1));
+            globs.push(...items);
+            if (closed) inPackages = false;
+            else inFlowSeq = true;
+          }
+        }
+      }
+      continue;
+    }
+    if (indent <= packagesIndent && !trimmed.startsWith("-")) {
+      break;
+    }
+    if (/^-(?:\s+|$)/.test(trimmed)) {
+      const itemText = parseScalar(trimmed.slice(1));
+      if (itemText) globs.push(itemText);
+    } else if (indent > packagesIndent && /^[A-Za-z0-9_.-]+\s*:/.test(trimmed)) {
+      break;
+    }
+  }
+  return globs;
+}
+
 export function analyzeDirectory(inputDir) {
   const root = resolve(inputDir);
   if (!existsSync(root) || !statSync(root).isDirectory()) {
@@ -418,11 +548,18 @@ export function analyzeDirectory(inputDir) {
   const relFiles = allFiles.map((f) => relative(root, f).replace(/\\/g, "/"));
 
   const rootPkg = relFiles.includes("package.json") ? safeReadJson(join(root, "package.json")) : null;
-  const wsGlobs = Array.isArray(rootPkg?.workspaces)
+  const pkgWsGlobs = Array.isArray(rootPkg?.workspaces)
     ? rootPkg.workspaces
     : Array.isArray(rootPkg?.workspaces?.packages)
     ? rootPkg.workspaces.packages
     : [];
+  const pnpmWsFile = relFiles.includes("pnpm-workspace.yaml")
+    ? "pnpm-workspace.yaml"
+    : relFiles.includes("pnpm-workspace.yml")
+    ? "pnpm-workspace.yml"
+    : null;
+  const pnpmWsGlobs = pnpmWsFile ? parsePnpmWorkspaceGlobs(safeReadText(join(root, pnpmWsFile))) : [];
+  const wsGlobs = pnpmWsGlobs.length > 0 ? pnpmWsGlobs : pkgWsGlobs;
   const expandWorkspaceBraces = (pat, maxOut = 64) => {
     const s = String(pat || "");
     const step = (str) => {
@@ -1745,6 +1882,46 @@ function runSelfTest() {
       assert.equal(wsRes.counts.packages, 3, "R104 A3-L1: packages/ui* must match both packages/ui and packages/ui-icons (plus root)");
       assert.equal(wsRes.stack.frameworks.includes("vite"), true, "R104 A3-L1: deps from packages/ui-icons must be collected");
       assert.equal(wsRes.stack.frameworks.includes("tailwindcss"), false, "R104 A3-L1: packages/other must not match packages/ui*");
+
+      // R106 A3-7: pnpm-workspace.yaml parsing (block, !negations, **, sibling keys, and flow sequences)
+      const pnpmDir = join(scratch, "r106-pnpm-ws");
+      mkdirSync(join(pnpmDir, "apps/web"), { recursive: true });
+      mkdirSync(join(pnpmDir, "apps/legacy"), { recursive: true });
+      mkdirSync(join(pnpmDir, "services/billing/ui"), { recursive: true });
+      writeFileSync(join(pnpmDir, "package.json"), JSON.stringify({ name: "mono", private: true }));
+      writeFileSync(
+        join(pnpmDir, "pnpm-workspace.yaml"),
+        [
+          "catalog:",
+          "  packages: ^1.0.0",
+          "packages:",
+          "  - 'apps/*'",
+          "  - '!apps/legacy'",
+          "  - 'services/**' # nested services",
+          "onlyBuiltDependencies:",
+          "  - esbuild",
+        ].join("\n") + "\n"
+      );
+      writeFileSync(join(pnpmDir, "apps/web/package.json"), JSON.stringify({ dependencies: { react: "19.0.0" } }));
+      writeFileSync(join(pnpmDir, "apps/legacy/package.json"), JSON.stringify({ dependencies: { vue: "3.0.0", "@mui/material": "6.0.0" } }));
+      writeFileSync(join(pnpmDir, "services/billing/ui/package.json"), JSON.stringify({ dependencies: { svelte: "5.0.0" } }));
+      const pnpmRes = analyzeDirectory(pnpmDir);
+      assert.equal(pnpmRes.recommendedMode, "P", "R106 A3-7: excluded !apps/legacy DS dep must not flip mode to C");
+      assert.deepEqual(pnpmRes.stack.designSystemPackages, [], "R106 A3-7: @mui/material in !apps/legacy must be excluded");
+      assert.equal(pnpmRes.stack.frameworks.includes("react"), true, "R106 A3-7: apps/web framework must be included");
+      assert.equal(pnpmRes.stack.frameworks.includes("svelte"), true, "R106 A3-7: services/** nested package must be included");
+      assert.equal(pnpmRes.stack.frameworks.includes("vue"), false, "R106 A3-7: !apps/legacy vue must be excluded");
+
+      assert.deepEqual(
+        parsePnpmWorkspaceGlobs("packages:\n- 'apps/*'\n- \"!apps/legacy\"\n"),
+        ["apps/*", "!apps/legacy"],
+        "R106 A3-7: zero-indent block sequence must parse"
+      );
+      assert.deepEqual(
+        parsePnpmWorkspaceGlobs("packages: ['apps/*', \"!apps/legacy\"] # inline\n"),
+        ["apps/*", "!apps/legacy"],
+        "R106 A3-7: inline flow sequence must parse"
+      );
     }
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");

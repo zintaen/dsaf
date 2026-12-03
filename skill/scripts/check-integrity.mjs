@@ -48,7 +48,62 @@ const REQUIRED_FILES = [
   "scripts/check-integrity.mjs",
 ];
 
-const CONTAM_RE = /((?<![A-Za-z0-9_-])\.?evolve\/|benchmark\.md|(?<![A-Za-z0-9_.-])(?<!https?:\/\/[^\s"'<>()[\]{},;\\|`]*)(?:\/|(?:[A-Za-z]:)?\\{1,2})(?:Users|home)(?:\/|\\{1,2})[A-Za-z0-9._-]+(?=$|[\s"'<>()[\]{},;`:\/\\])|(?:^|[^a-z])file:\/\/[A-Za-z0-9._:/\\-]+|[A-Za-z0-9._%+-]+@(?!(?:[A-Za-z0-9.-]*\.(?:png|jpe?g|webp|svg|gif|avif|tar|tgz|zip)(?![A-Za-z0-9-]|\.[A-Za-z0-9])))(?!example\.com(?![A-Za-z0-9-]|\.[A-Za-z0-9])|users\.noreply\.github\.com(?![A-Za-z0-9-]|\.[A-Za-z0-9]))(?!v?\d+\.\d+\.\d+(?:-(?:alpha|beta|rc|next|canary|dev|pre|preview|nightly|insiders|snapshot|experimental)(?:[.-](?:alpha|beta|rc|\d+))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?![A-Za-z0-9-]|\.[A-Za-z0-9]))[A-Za-z0-9.-]+\.[A-Za-z]{2,})/i;
+export function findContamination(text) {
+  const s = String(text || "");
+  const evolveM = /(?<![A-Za-z0-9_-])\.?evolve\//i.exec(s);
+  if (evolveM) return evolveM[0];
+  const benchM = /benchmark\.md/i.exec(s);
+  if (benchM) return benchM[0];
+  const fileUriM = /(?:^|[^a-z])file:\/\/[A-Za-z0-9._:/\\-]+/i.exec(s);
+  if (fileUriM) return fileUriM[0];
+  // Blank HTTP(S) URLs before checking /Users|home so URLs never need an unbounded lookbehind.
+  const noUrls = s.replace(/https?:\/\/[^\s"'<>()[\]{},;\\|`]*/gi, " ");
+  const userPathM =
+    /(?<![A-Za-z0-9_.-])(?:\/|(?:[A-Za-z]:)?\\{1,2})(?:Users|home)(?:\/|\\{1,2})[A-Za-z0-9._-]+(?=$|[\s"'<>()[\]{},;`:\/\\])/i.exec(
+      noUrls
+    );
+  if (userPathM) return userPathM[0];
+
+  let pos = 0;
+  while (pos < s.length) {
+    const atIdx = s.indexOf("@", pos);
+    if (atIdx === -1) break;
+    pos = atIdx + 1;
+    let lStart = atIdx;
+    while (lStart > 0 && /[A-Za-z0-9._%+-]/.test(s[lStart - 1])) lStart--;
+    const local = s.slice(lStart, atIdx);
+    if (!local) continue;
+
+    let rEnd = atIdx + 1;
+    while (rEnd < s.length && /[A-Za-z0-9.-]/.test(s[rEnd])) rEnd++;
+    const domain = s.slice(atIdx + 1, rEnd);
+    if (!domain) continue;
+
+    let semEnd = atIdx + 1;
+    while (semEnd < s.length && /[A-Za-z0-9.+-]/.test(s[semEnd])) semEnd++;
+    const semToken = s.slice(atIdx + 1, semEnd).replace(/\.+$/, "");
+    const cleanDomain = domain.replace(/\.+$/, "");
+    if (/\.(?:png|jpe?g|webp|svg|gif|avif|tar|tgz|zip)$/i.test(cleanDomain)) continue;
+    if (/^(?:example\.com|users\.noreply\.github\.com)$/i.test(cleanDomain)) continue;
+    if (
+      /^v?\d+\.\d+\.\d+(?:-(?:alpha|beta|rc|next|canary|dev|pre|preview|nightly|insiders|snapshot|experimental)(?:[.-](?:alpha|beta|rc|\d+))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/i.test(
+        semToken
+      )
+    ) {
+      continue;
+    }
+
+    const labels = domain.split(".");
+    for (let li = labels.length - 1; li >= 1; li--) {
+      const tm = /^[A-Za-z]{2,}/.exec(labels[li]);
+      const hostPrefix = labels.slice(0, li).join(".");
+      if (tm && hostPrefix.length > 0) {
+        return `${local}@${hostPrefix}.${tm[0]}`;
+      }
+    }
+  }
+  return null;
+}
 const EXTRA_TERMS = String(process.env.DSAF_PRIVATE_TERMS || "")
   .split(",")
   .map((s) => s.trim())
@@ -155,9 +210,9 @@ function main() {
     const rel = relative(SKILL_DIR, file).replace(/\\/g, "/");
     if (rel === "scripts/check-integrity.mjs") continue;
     const text = readFileSync(file, "utf8");
-    const m = CONTAM_RE.exec(text);
-    if (m) {
-      console.error(`ERROR: contamination '${m[0]}' detected inside skill/${rel}`);
+    const hit = findContamination(text);
+    if (hit) {
+      console.error(`ERROR: contamination '${hit}' detected inside skill/${rel}`);
       process.exit(1);
     }
     for (const term of EXTRA_TERMS) {

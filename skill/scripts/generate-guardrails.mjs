@@ -8449,6 +8449,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     if (!raw.includes("\\\\")) return raw;
     let out = "";
     let deferredNl = 0;
+    let inToken = false;
     const flushNl = () => {
       if (deferredNl > 0) {
         out += "\\n".repeat(deferredNl);
@@ -8458,29 +8459,56 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     for (let i = 0; i < raw.length; ) {
       if (raw[i] === "\\\\" && i + 1 < raw.length) {
         if (raw[i + 1] === "\\n") {
-          deferredNl++;
+          if (!inToken) {
+            flushNl();
+            out += "\\n";
+          } else {
+            deferredNl++;
+          }
           i += 2;
           continue;
         }
         if (raw[i + 1] === "\\r" && raw[i + 2] === "\\n") {
-          deferredNl++;
+          if (!inToken) {
+            flushNl();
+            out += "\\n";
+          } else {
+            deferredNl++;
+          }
           i += 3;
           continue;
         }
         const hexEsc = parseJsHexEscapeAt(raw, i);
         if (hexEsc) {
-          if (/\\s/.test(hexEsc.ch)) flushNl();
-          out += /\\s/.test(hexEsc.ch) ? " " : hexEsc.ch;
+          if (/\\s/.test(hexEsc.ch)) {
+            flushNl();
+            inToken = false;
+            out += " ";
+          } else {
+            inToken = true;
+            out += hexEsc.ch;
+          }
           i += hexEsc.len;
           continue;
         }
         const nc = raw[i + 1];
-        if (/[nrtfv]/.test(nc)) flushNl();
-        out += /[nrtfv]/.test(nc) ? " " : nc;
+        if (/[nrtfv]/.test(nc)) {
+          flushNl();
+          inToken = false;
+          out += " ";
+        } else {
+          inToken = true;
+          out += nc;
+        }
         i += 2;
         continue;
       }
-      if (raw[i] === " " || raw[i] === "\\t" || raw[i] === "\\n") flushNl();
+      if (raw[i] === " " || raw[i] === "\\t" || raw[i] === "\\n" || raw[i] === "\\r") {
+        flushNl();
+        inToken = false;
+      } else {
+        inToken = true;
+      }
       out += raw[i];
       i++;
     }
@@ -9618,6 +9646,17 @@ function countStyleColorsUnwaived(chunks, waivedByRule) {
     }
     return chars.join("");
   };
+  const maskVarCallsPreservingLines = (str) => {
+    const spans = collectBalancedVarSpans(str);
+    if (spans.length === 0) return str;
+    const chars = str.split("");
+    for (const [vs, ve] of spans) {
+      for (let k = vs; k < ve; k++) {
+        if (chars[k] !== "\\n") chars[k] = " ";
+      }
+    }
+    return chars.join("");
+  };
   let count = 0;
   for (const ch of chunks) {
     if (!ch || !ch.text) continue;
@@ -9630,62 +9669,73 @@ function countStyleColorsUnwaived(chunks, waivedByRule) {
       if (!waivedSet || !waivedSet.has(ln)) count++;
     }
     const fnText = /@supports\\b/i.test(ch.text) ? maskSupportsPreludesForFn(ch.text) : ch.text;
-    fnHeadRe.lastIndex = 0;
-    let cur = 0;
-    let fm;
-    while ((fm = fnHeadRe.exec(fnText)) !== null) {
-      if (fm.index < cur) continue;
-      const prev = fm.index > 0 ? fnText[fm.index - 1] : "";
-      if (prev === "." || prev === "$" || prev === "-") continue;
-      const fnName = fm[1].toLowerCase();
-      const openIdx = fm.index + fm[0].length - 1;
-      const closeIdx = findColorFnParenEnd(fnText, openIdx);
-      if (closeIdx === -1) {
+    const scanFnSlice = (sliceText, baseOff, depth = 0) => {
+      if (depth > 16 || !sliceText) return;
+      const localRe = new RegExp(fnHeadRe.source, fnHeadRe.flags);
+      let cur = 0;
+      let fm;
+      while ((fm = localRe.exec(sliceText)) !== null) {
+        if (fm.index < cur) continue;
+        const prev = fm.index > 0 ? sliceText[fm.index - 1] : "";
+        if (prev === "." || prev === "$" || prev === "-") continue;
+        const fnName = fm[1].toLowerCase();
+        const openIdx = fm.index + fm[0].length - 1;
+        const closeIdx = findColorFnParenEnd(sliceText, openIdx);
+        if (closeIdx === -1) {
+          cur = openIdx + 1;
+          localRe.lastIndex = cur;
+          continue;
+        }
+        const endPos = closeIdx + 1;
         cur = openIdx + 1;
-        fnHeadRe.lastIndex = cur;
-        continue;
+        localRe.lastIndex = cur;
+        const full = sliceText.slice(fm.index, endPos);
+        const innerFn = sliceText.slice(openIdx + 1, closeIdx).trim();
+        if (!innerFn || /^["']/.test(innerFn)) continue;
+        if (
+          fnName === "color" &&
+          !/^(?:srgb|srgb-linear|display-p3(?:-linear)?|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?|--[a-z0-9_-]+)\\s+(?=[\\d.+-]|none\\b|(?:calc|min|max|clamp|var)\\()/i.test(
+            innerFn
+          ) &&
+          !/^from\\s+\\S[\\s\\S]*\\s+(?:srgb|srgb-linear|display-p3(?:-linear)?|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?|--[a-z0-9_-]+)(?:\\s+|$)/i.test(
+            innerFn
+          )
+        ) {
+          continue;
+        }
+        if (fnName === "color-mix" && (!/^in\\s+[a-z0-9-]+\\b/i.test(innerFn) || !innerFn.includes(","))) continue;
+        if (
+          fnName === "light-dark" &&
+          (!innerFn.includes(",") ||
+            (!/(?:^|[\\s,:(/])#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{4}|[0-9a-f]{3})(?![0-9a-f_-])/i.test(innerFn) &&
+              !/\\b(?:rgba?|hsla?|hwb|lch|oklch|lab|oklab|color-mix|light-dark|color)\\(/i.test(innerFn)))
+        ) {
+          continue;
+        }
+        if (
+          fnName !== "color" &&
+          fnName !== "color-mix" &&
+          fnName !== "light-dark" &&
+          !/(?:\\d|from\\s+|none\\b|calc\\(|var\\()/i.test(innerFn)
+        ) {
+          continue;
+        }
+        cur = endPos;
+        localRe.lastIndex = cur;
+        if (isTokenizedColorFnExpr(full)) continue;
+        const absIdx = baseOff + fm.index;
+        const absEnd = baseOff + endPos;
+        if (hexSpans.some(([hs, he]) => hs >= absIdx && he <= absEnd)) {
+          if (fnName === "color-mix" || fnName === "light-dark") {
+            scanFnSlice(maskVarCallsPreservingLines(sliceText.slice(openIdx + 1, closeIdx)), absIdx + openIdx + 1, depth + 1);
+          }
+          continue;
+        }
+        const ln = (ch.baseLine || 1) + lineAtOff(fnText, absIdx) - 1;
+        if (!waivedSet || !waivedSet.has(ln)) count++;
       }
-      const endPos = closeIdx + 1;
-      cur = openIdx + 1;
-      fnHeadRe.lastIndex = cur;
-      const full = fnText.slice(fm.index, endPos);
-      const innerFn = fnText.slice(openIdx + 1, closeIdx).trim();
-      if (!innerFn || /^["']/.test(innerFn)) continue;
-      if (
-        fnName === "color" &&
-        !/^(?:srgb|srgb-linear|display-p3(?:-linear)?|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?|--[a-z0-9_-]+)\\s+(?=[\\d.+-]|none\\b|(?:calc|min|max|clamp|var)\\()/i.test(
-          innerFn
-        ) &&
-        !/^from\\s+\\S[\\s\\S]*\\s+(?:srgb|srgb-linear|display-p3(?:-linear)?|a98-rgb|prophoto-rgb|rec2020|xyz(?:-d50|-d65)?|--[a-z0-9_-]+)(?:\\s+|$)/i.test(
-          innerFn
-        )
-      ) {
-        continue;
-      }
-      if (fnName === "color-mix" && (!/^in\\s+[a-z0-9-]+\\b/i.test(innerFn) || !innerFn.includes(","))) continue;
-      if (
-        fnName === "light-dark" &&
-        (!innerFn.includes(",") ||
-          (!/(?:^|[\\s,:(/])#(?:[0-9a-f]{8}|[0-9a-f]{6}|[0-9a-f]{4}|[0-9a-f]{3})(?![0-9a-f_-])/i.test(innerFn) &&
-            !/\\b(?:rgba?|hsla?|hwb|lch|oklch|lab|oklab|color-mix|light-dark|color)\\(/i.test(innerFn)))
-      ) {
-        continue;
-      }
-      if (
-        fnName !== "color" &&
-        fnName !== "color-mix" &&
-        fnName !== "light-dark" &&
-        !/(?:\\d|from\\s+|none\\b|calc\\(|var\\()/i.test(innerFn)
-      ) {
-        continue;
-      }
-      cur = endPos;
-      fnHeadRe.lastIndex = cur;
-      if (isTokenizedColorFnExpr(full)) continue;
-      if (hexSpans.some(([hs, he]) => hs >= fm.index && he <= endPos)) continue;
-      const ln = (ch.baseLine || 1) + lineAtOff(fnText, fm.index) - 1;
-      if (!waivedSet || !waivedSet.has(ln)) count++;
-    }
+    };
+    scanFnSlice(fnText, 0, 0);
   }
   return count;
 }
@@ -14551,6 +14601,64 @@ export const Logo = () => (
         const res = runGate(checker, fp, env);
         assert.equal(res.status, expStatus, `R105 (${label}): ${res.stdout}`);
         assert.match(res.stdout, expRe, `R105 (${label}): expected ${expRe}, got ${res.stdout}`);
+      }
+
+      // Round 106 A3-5 (nested functional colors inside waived-hex color-mix/light-dark) & LineContinuation line number parity
+      for (const [label, fn, src, expStatus, env, expRe] of [
+        [
+          "color-mix waived hex + unwaived rgb",
+          "r106-cmix-rgb.css",
+          ".x {\n  color: color-mix(in srgb,\n    #111111, /* dsaf-ignore dsaf/hardcoded-color -- brand mix edge contrast */\n    rgb(1, 2, 3)\n  );\n}\n",
+          1,
+          { DSAF_MAX_HARDCODED_COLORS: "0" },
+          /styleColors=1\b/,
+        ],
+        [
+          "light-dark waived hex + unwaived rgb",
+          "r106-ld-rgb.css",
+          ".x {\n  color: light-dark(\n    #111111, /* dsaf-ignore dsaf/hardcoded-color -- brand mix edge contrast */\n    rgb(1, 2, 3)\n  );\n}\n",
+          1,
+          { DSAF_MAX_HARDCODED_COLORS: "0" },
+          /styleColors=1\b/,
+        ],
+        [
+          "color-mix waived hex + tokenized var fallback",
+          "r106-cmix-var-tok.css",
+          ".x {\n  color: color-mix(in srgb,\n    #111111, /* dsaf-ignore dsaf/hardcoded-color -- brand mix edge contrast */\n    var(--accent, rgb(1, 2, 3))\n  );\n}\n",
+          0,
+          { DSAF_MAX_HARDCODED_COLORS: "0" },
+          /styleColors=0\b/,
+        ],
+        [
+          "nested color-mix + light-dark waived hexes + unwaived oklch",
+          "r106-nested-oklch.css",
+          ".x {\n  color: color-mix(in srgb,\n    #111111, /* dsaf-ignore dsaf/hardcoded-color -- brand mix edge contrast */\n    light-dark(\n      #222222, /* dsaf-ignore dsaf/hardcoded-color -- secondary mix contrast */\n      oklch(0.6 0.2 250)\n    )\n  );\n}\n",
+          1,
+          { DSAF_MAX_HARDCODED_COLORS: "0" },
+          /styleColors=1\b/,
+        ],
+        [
+          "line-cont p-[12px] waived on line 2 passes",
+          "r106-lc-pass.tsx",
+          'export const A = () => (\n  <div className={"text-sm \\\n    p-[12px]"} /> // dsaf-ignore dsaf/tailwind-arbitrary -- approved legacy spacing override\n);\n',
+          0,
+          { DSAF_MAX_TW_ARBITRARY: "0" },
+          /twArbitrary=0\b/,
+        ],
+        [
+          "line-cont p-[12px] waived on line 1 fails",
+          "r106-lc-fail.tsx",
+          'export const A = () => (\n  // dsaf-ignore dsaf/tailwind-arbitrary -- approved legacy spacing override\n  <div className={"text-sm \\\n    p-[12px]"} />\n);\n',
+          1,
+          { DSAF_MAX_TW_ARBITRARY: "0" },
+          /twArbitrary=1\b/,
+        ],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, src);
+        const res = runGate(checker, fp, env);
+        assert.equal(res.status, expStatus, `R106 (${label}): ${res.stdout}`);
+        assert.match(res.stdout, expRe, `R106 (${label}): expected ${expRe}, got ${res.stdout}`);
       }
     }
 
