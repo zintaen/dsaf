@@ -175,13 +175,14 @@ export function hasDesignTokenEvidence(raw) {
  */
 function collectFiles(rootDir, maxFiles = 3500) {
   const files = [];
-  const queue = [rootDir];
   const ciFs = process.platform === "darwin" || process.platform === "win32";
   const safeReal = (p) => (realpathSync.native || realpathSync)(p);
   let rootReal = resolve(rootDir);
   try {
     rootReal = safeReal(rootDir);
   } catch {}
+  const queue = [{ full: rootDir, real: rootReal }];
+  const symQueue = [];
   const normCmp = (p) => (ciFs ? p.toLowerCase() : p);
   const isWithinRoot = (candReal) => {
     const r = relative(normCmp(rootReal), normCmp(candReal));
@@ -203,8 +204,20 @@ function collectFiles(rootDir, maxFiles = 3500) {
     return false;
   };
   const visitedDirs = new Set([normCmp(rootReal)]);
-  while (queue.length > 0 && files.length < maxFiles) {
-    const dir = queue.shift();
+  const visitedFiles = new Set();
+  const symFiles = [];
+  while ((queue.length > 0 || symQueue.length > 0) && files.length < maxFiles) {
+    let dir;
+    let dirReal;
+    if (queue.length > 0) {
+      ({ full: dir, real: dirReal } = queue.shift());
+    } else {
+      const symItem = symQueue.shift();
+      if (visitedDirs.has(symItem.realKey)) continue;
+      visitedDirs.add(symItem.realKey);
+      dir = symItem.full;
+      dirReal = symItem.real;
+    }
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
@@ -212,14 +225,16 @@ function collectFiles(rootDir, maxFiles = 3500) {
       continue;
     }
     const subDirs = [];
+    const symSubDirs = [];
     for (const entry of entries) {
       if (files.length >= maxFiles) break;
       if (SKIP_DIRS.has(entry.name)) continue;
       const full = join(dir, entry.name);
+      const isSym = entry.isSymbolicLink();
       let isFile = entry.isFile();
       let isDir = entry.isDirectory();
       let symReal = null;
-      if (entry.isSymbolicLink()) {
+      if (isSym) {
         try {
           symReal = safeReal(full);
           if (!isWithinRoot(symReal)) continue;
@@ -236,21 +251,39 @@ function collectFiles(rootDir, maxFiles = 3500) {
       const rel = relative(rootDir, full).replace(/\\/g, "/");
       if (isExcludedRelPath(rel, isDir)) continue;
       if (isFile) {
-        files.push(full);
+        if (isSym) {
+          symFiles.push({ full, realKey: normCmp(symReal) });
+        } else {
+          visitedFiles.add(normCmp(join(dirReal, entry.name)));
+          files.push(full);
+        }
       } else if (isDir) {
+        let real;
+        let realKey;
         try {
-          const real = symReal || safeReal(full);
+          real = symReal || safeReal(full);
           if (!isWithinRoot(real)) continue;
-          const realKey = normCmp(real);
+          realKey = normCmp(real);
           if (visitedDirs.has(realKey)) continue;
-          visitedDirs.add(realKey);
         } catch {
           continue;
         }
-        subDirs.push(full);
+        if (isSym) {
+          symSubDirs.push({ full, real, realKey });
+        } else {
+          visitedDirs.add(realKey);
+          subDirs.push({ full, real });
+        }
       }
     }
     for (const sub of subDirs) queue.push(sub);
+    for (const subSym of symSubDirs) symQueue.push(subSym);
+  }
+  for (const sf of symFiles) {
+    if (files.length >= maxFiles) break;
+    if (visitedFiles.has(sf.realKey)) continue;
+    visitedFiles.add(sf.realKey);
+    files.push(sf.full);
   }
   return files;
 }
@@ -1631,6 +1664,38 @@ function runSelfTest() {
       assert.ok(r96Res.counts.stories >= 1 && r96Res.samples.stories.some((f) => f.includes(".storybook/main.ts")), `R96 A3-L1: .storybook must remain included: ${JSON.stringify(r96Res)}`);
       assert.ok(r96Res.samples.envFiles.includes(".env.local"), `R96 A3-L1: root .env.local must remain discovered: ${JSON.stringify(r96Res.samples.envFiles)}`);
       assert.ok(!r96Res.samples.tokenFiles.some((f) => f.includes("leak") || f.includes("hidden")), `R96 A3-L1 sample leaks: ${JSON.stringify(r96Res.samples.tokenFiles)}`);
+    }
+
+    // R97 A3-M1: canonical directories and files must win over alphabetically earlier symlink aliases
+    {
+      const r97AliasDir = join(scratch, "r97-sym-priority");
+      mkdirSync(join(r97AliasDir, "packages/ds/src/components"), { recursive: true });
+      writeFileSync(
+        join(r97AliasDir, "package.json"),
+        JSON.stringify({ name: "root", private: true, workspaces: ["packages/*"] })
+      );
+      writeFileSync(
+        join(r97AliasDir, "packages/ds/package.json"),
+        JSON.stringify({ name: "@acme/ds", exports: { ".": "./src/index.ts" } })
+      );
+      for (const name of ["Button", "Input", "Card"]) {
+        writeFileSync(join(r97AliasDir, `packages/ds/src/components/${name}.tsx`), `export const ${name} = () => null;\n`);
+      }
+      writeFileSync(
+        join(r97AliasDir, "packages/ds/tokens.json"),
+        JSON.stringify({ color: { primary: { $value: "#112233", $type: "color" } } })
+      );
+      symlinkSync(join(r97AliasDir, "packages/ds"), join(r97AliasDir, "a-alias"), "dir");
+      symlinkSync(join(r97AliasDir, "packages/ds/src/components"), join(r97AliasDir, "a-comp-alias"), "dir");
+      symlinkSync(join(r97AliasDir, "packages/ds/tokens.json"), join(r97AliasDir, "a-tokens.json"), "file");
+
+      const r97Res = analyzeDirectory(r97AliasDir);
+      assert.equal(r97Res.counts.packages, 2, `R97 A3-M1 expected 2 packages: ${JSON.stringify(r97Res)}`);
+      assert.equal(r97Res.counts.components, 3, `R97 A3-M1 expected 3 components: ${JSON.stringify(r97Res)}`);
+      assert.equal(r97Res.counts.tokenJsonFiles, 1, `R97 A3-M1 expected 1 canonical token file: ${JSON.stringify(r97Res)}`);
+      assert.equal(r97Res.recommendedMode, "S", `R97 A3-M1 expected Mode S: ${JSON.stringify(r97Res)}`);
+      assert.ok(r97Res.samples.tokenFiles.includes("packages/ds/tokens.json"), `R97 A3-M1 expected canonical token path: ${JSON.stringify(r97Res.samples.tokenFiles)}`);
+      assert.ok(!r97Res.samples.tokenFiles.some((f) => f.startsWith("a-")), `R97 A3-M1 alias path leaked: ${JSON.stringify(r97Res.samples.tokenFiles)}`);
     }
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");

@@ -767,7 +767,12 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
             const trimOs = os.trim();
             if (collapseFocusFv(trimOs) !== tNorm) return false;
             const otherBorderSupp = isSelectorSafeForOutlineNone.getBorderSuppression
-              ? isSelectorSafeForOutlineNone.getBorderSuppression(trimOs, other, keepsPlainFocus ? blk : null)
+              ? isSelectorSafeForOutlineNone.getBorderSuppression(
+                  trimOs,
+                  other,
+                  keepsPlainFocus ? blk : null,
+                  keepsPlainFocus ? {} : { excludeCandBlk: blk }
+                )
               : {};
             const effOtherBody = getDirectPatchedBody(other) ?? other.body;
             const isVis = hasVisibleFocusIndicator(effOtherBody, trimOs, {
@@ -4221,6 +4226,28 @@ function runSelfTest() {
       const r96ChildFwTwTxt = readFileSync(r96ChildFwTsx, "utf8");
       assert.ok(r96ChildFwTwTxt.includes("*:focus-within:ring-2 *:focus-within:ring-offset-2"), `R96 A3-M2/M1 child-fw tsx: ${r96ChildFwTwTxt}`);
       assert.equal(r96ChildFwTwPlan.afterFloor, 0);
+
+      // R97: external !important outline:none must prevent reusing local outline-only .btn:focus-visible (while rewritten blk is excluded)
+      const r97ExtDs = join(r96Dir, "r97-ext-ds.css");
+      writeFileSync(r97ExtDs, ".btn:focus-visible { outline: none !important; }\n");
+      const r97ExtApp = join(r96Dir, "r97-ext-app.css");
+      const r97ExtOrig = ".btn:focus-visible { outline: 2px solid #2563eb; }\n.btn:focus { color: red; outline: none; }\n";
+      writeFileSync(r97ExtApp, r97ExtOrig);
+      const r97ExtRes = applyFloorFixes(r97ExtApp, { dryRun: false, dsCss: [r97ExtDs] });
+      assert.equal(r97ExtRes.beforeFloor, 1, `R97 F1 ext beforeFloor=1: ${JSON.stringify(r97ExtRes)}`);
+      assert.equal(r97ExtRes.patchesApplied, 0, `R97 F1 ext must not apply ineffective patch: ${JSON.stringify(r97ExtRes)}`);
+      assert.equal((r97ExtRes.manualSkipped || []).length, 1, `R97 F1 ext must report manual skip: ${JSON.stringify(r97ExtRes)}`);
+      assert.equal(readFileSync(r97ExtApp, "utf8"), r97ExtOrig);
+
+      const r97AppDs = join(r96Dir, "r97-app-ds.css");
+      writeFileSync(r97AppDs, ".btn:focus-visible { outline: none !important; }\n");
+      const r97AppCss = join(r96Dir, "r97-app.css");
+      writeFileSync(r97AppCss, ".btn:focus-visible { @apply outline-none focus-visible:outline-2; }\n");
+      const r97AppRes = applyFloorFixes(r97AppCss, { dryRun: false, dsCss: [r97AppDs] });
+      assert.equal(r97AppRes.beforeFloor, 1, `R97 F1 @apply beforeFloor=1: ${JSON.stringify(r97AppRes)}`);
+      assert.equal(r97AppRes.afterFloor, 0, `R97 F1 @apply afterFloor=0: ${JSON.stringify(r97AppRes)}`);
+      assert.equal(r97AppRes.patchesApplied, 1, `R97 F1 @apply patchesApplied=1: ${JSON.stringify(r97AppRes)}`);
+      assert.ok(readFileSync(r97AppCss, "utf8").includes("focus-visible:ring-2"), readFileSync(r97AppCss, "utf8"));
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

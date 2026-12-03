@@ -6182,7 +6182,7 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
     }
   }
 
-  if (options.outlineUnrecoverable) return false;
+  if (options.outlineUnrecoverable || options.extraOutlineUnrecoverable) return false;
   for (const m of cssDeclBody.matchAll(/(?<![a-zA-Z0-9_$@-])(outline|outline-style|outline-width|outline-color)\s*:\s*((?:[^#;{}]|#\{[^{}]*\}|#(?!\{))+)/gi)) {
     const prop = m[1].toLowerCase();
     const info = classifyOutlineDecl(prop, m[2]);
@@ -6243,10 +6243,15 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
   if (comps.some((c) => c.state === "invisible") || !comps.some((c) => c.state === "visible")) {
     return false;
   }
-  for (const req of options.suppressedProps || []) {
+  const effSupProps = [...(options.suppressedProps || []), ...(options.extraOutlineSuppressedProps || [])];
+  for (const req of effSupProps) {
     if (tuple[req] && tuple[req].state !== "visible") return false;
   }
-  for (const req of options.importantSuppressedProps || []) {
+  const effImpSupProps = [
+    ...(options.importantSuppressedProps || []),
+    ...(options.extraOutlineImportantSuppressedProps || []),
+  ];
+  for (const req of effImpSupProps) {
     if (tuple[req] && (!tuple[req].imp || tuple[req].state !== "visible")) return false;
   }
   if (options.requireImportantOnly || options.requireImportantOutlineOnly) {
@@ -6254,8 +6259,8 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
     const reqImpList =
       options.srcSuppressedProps && options.srcSuppressedProps.length > 0
         ? options.srcSuppressedProps
-        : options.suppressedProps && options.suppressedProps.length > 0
-        ? options.suppressedProps
+        : effSupProps.length > 0
+        ? effSupProps
         : ["style"];
     for (const req of reqImpList) {
       if (!tuple[req] || tuple[req].state !== "visible" || !tuple[req].imp) return false;
@@ -6413,23 +6418,26 @@ export function createCascadeLayerComparator(orderedBlocks = []) {
   };
   for (const b of orderedBlocks) {
     const lt = b?.layerTree;
+    let tid = 0;
     if (lt) {
       if (!treeIds.has(lt)) {
-        const tid = nextTreeId++;
+        tid = nextTreeId++;
         treeIds.set(lt, tid);
         mergeNode(lt, mergedTree, tid);
+      } else {
+        tid = treeIds.get(lt);
       }
-      continue;
     }
-    const lp = Array.isArray(b?.layerPath)
-      ? b.layerPath
-      : b?.layer
-      ? String(b.layer)
-          .split(".")
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : [];
-    if (lp.length > 0) ensurePath(lp, 0);
+    const lp =
+      Array.isArray(b?.layerPath) && b.layerPath.length > 0
+        ? b.layerPath
+        : b?.layer
+        ? String(b.layer)
+            .split(".")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+    if (lp.length > 0) ensurePath(lp, tid);
   }
   const assignTopoOrder = (node) => {
     const keys = [...node.children.keys()];
@@ -6470,14 +6478,15 @@ export function createCascadeLayerComparator(orderedBlocks = []) {
   };
   assignTopoOrder(mergedTree);
   const getTuple = (blk) => {
-    const lp = Array.isArray(blk?.layerPath)
-      ? blk.layerPath
-      : blk?.layer
-      ? String(blk.layer)
-          .split(".")
-          .map((s) => s.trim())
-          .filter(Boolean)
-      : [];
+    const lp =
+      Array.isArray(blk?.layerPath) && blk.layerPath.length > 0
+        ? blk.layerPath
+        : blk?.layer
+        ? String(blk.layer)
+            .split(".")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
     if (lp.length === 0) return [];
     const tid = blk?.layerTree ? treeIds.get(blk.layerTree) : 0;
     const tuple = [];
@@ -6986,7 +6995,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
       }
     }
   };
-  const getBorderSuppressionForRule = (selBranch, blk = null, srcBlk = null, isSubgroupCheck = false) => {
+  const getBorderSuppressionForRule = (selBranch, blk = null, srcBlk = null, isSubgroupCheck = false, opts = {}) => {
     const blkMeta = parseFocusMeta(selBranch);
     const base = blkMeta.base;
     const blkOrder = getBlockOrder(blk) ?? 0;
@@ -6994,12 +7003,14 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     const blkHasTwFocusApply = blkTwFocusKinds.size > 0;
     const effBlkSpec = blkHasTwFocusApply ? [blkMeta.spec[0], blkMeta.spec[1] + 1, blkMeta.spec[2]] : blkMeta.spec;
     const blkSubjHasPseudoEl = /(?<!\\)::[a-z-]/i.test(extractSubjectSelector(stripNotPseudo(selBranch)));
+    const excludeCandBlk = opts?.excludeCandBlk || null;
 
     const exactCands = [];
     const narrowerFocusCands = [];
     for (const cand of combinedFocusBlocks) {
       if (!conditionsCover(cand, blk)) continue;
       if (cand === blk || (blk?._origBlk && cand === blk._origBlk)) continue;
+      if (excludeCandBlk && (cand === excludeCandBlk || (excludeCandBlk._origBlk && cand === excludeCandBlk._origBlk))) continue;
       const isForcedSrc = Boolean(srcBlk && cand === srcBlk);
       const candOrder = getBlockOrder(cand) ?? 0;
       const layerCmp = compareCascadeLayerOrder(cand, blk);
@@ -7902,7 +7913,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
       return false;
     });
   };
-  checker.getBorderSuppression = (selStr, blk = null, srcBlk = null) => {
+  checker.getBorderSuppression = (selStr, blk = null, srcBlk = null, opts = {}) => {
     const parts = splitTopLevelCommas(selStr);
     if (parts.length === 0) {
       return {
@@ -7913,6 +7924,9 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
         boxShadowUnrecoverable: false,
         boxShadowSuppressedBySrc: false,
         borderSuppressedBySrc: false,
+        extraOutlineSuppressedProps: [],
+        extraOutlineImportantSuppressedProps: [],
+        extraOutlineUnrecoverable: false,
       };
     }
     const supSet = new Set();
@@ -7927,6 +7941,8 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     const insetRingSup = new Set();
     const insetRingImpSup = new Set();
     const insetRingUnrecov = new Set();
+    const extraOutlineSup = new Set();
+    const extraOutlineImpSup = new Set();
     let boxShadowImportantSuppressed = false;
     let boxShadowUnrecoverable = false;
     let boxShadowSuppressedBySrc = false;
@@ -7936,8 +7952,9 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     let borderSuppressedBySrc = false;
     let ringSuppressedBySrc = false;
     let insetRingSuppressedBySrc = false;
+    let extraOutlineUnrecoverable = false;
     for (const p of parts) {
-      const res = getBorderSuppressionForRule(p, blk, srcBlk);
+      const res = getBorderSuppressionForRule(p, blk, srcBlk, false, opts);
       for (const s of res.borderSuppressedProps) supSet.add(s);
       for (const s of res.borderImportantSuppressedProps) impSet.add(s);
       for (const s of res.borderUnrecoverableProps || []) unrecovSet.add(s);
@@ -7952,6 +7969,8 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
       for (const s of res.insetRingSuppressedProps || []) insetRingSup.add(s);
       for (const s of res.insetRingImportantSuppressedProps || []) insetRingImpSup.add(s);
       for (const s of res.insetRingUnrecoverableProps || []) insetRingUnrecov.add(s);
+      for (const s of res.extraOutlineSuppressedProps || []) extraOutlineSup.add(s);
+      for (const s of res.extraOutlineImportantSuppressedProps || []) extraOutlineImpSup.add(s);
       if (res.boxShadowImportantSuppressed) boxShadowImportantSuppressed = true;
       if (res.boxShadowUnrecoverable) boxShadowUnrecoverable = true;
       if (res.boxShadowSuppressedBySrc) boxShadowSuppressedBySrc = true;
@@ -7961,6 +7980,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
       if (res.borderSuppressedBySrc) borderSuppressedBySrc = true;
       if (res.ringSuppressedBySrc) ringSuppressedBySrc = true;
       if (res.insetRingSuppressedBySrc) insetRingSuppressedBySrc = true;
+      if (res.extraOutlineUnrecoverable) extraOutlineUnrecoverable = true;
     }
     return {
       borderSuppressedProps: [...supSet],
@@ -7984,6 +8004,9 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
       borderSuppressedBySrc,
       ringSuppressedBySrc,
       insetRingSuppressedBySrc,
+      extraOutlineSuppressedProps: [...extraOutlineSup],
+      extraOutlineImportantSuppressedProps: [...extraOutlineImpSup],
+      extraOutlineUnrecoverable,
     };
   };
   checker.compareLayerOrder = compareCascadeLayerOrder;
@@ -10405,6 +10428,39 @@ export function scanUiContent(raw, filePath, options = {}) {
         const grp = extractCssInJsObjectGroup(spanStart, spanEnd, rootInKeyframes);
         emitCssInJsObjectGroupFindings(grp, grp.objBlocks);
       };
+      const inheritEnclosingBlockContext = (b, parentBlk) => {
+        if (!parentBlk) return b;
+        const parentConds = Array.isArray(parentBlk.conditions) ? parentBlk.conditions : [];
+        const childConds = Array.isArray(b.conditions) ? b.conditions : [];
+        const parentLp =
+          Array.isArray(parentBlk.layerPath) && parentBlk.layerPath.length > 0
+            ? parentBlk.layerPath
+            : parentBlk.layer
+            ? String(parentBlk.layer).split(".").map((s) => s.trim()).filter(Boolean)
+            : [];
+        const childLp =
+          Array.isArray(b.layerPath) && b.layerPath.length > 0
+            ? b.layerPath
+            : b.layer
+            ? String(b.layer).split(".").map((s) => s.trim()).filter(Boolean)
+            : [];
+        const mergedLp = parentLp.length > 0 ? [...parentLp, ...childLp] : childLp;
+        const mergedLayer = mergedLp.length > 0 ? mergedLp.join(".") : b.layer ?? parentBlk.layer ?? null;
+        const childHasOwnLayers = childLp.length > 0 || (b.layerTree?.children?.size ?? 0) > 0;
+        const mergedLayerTree =
+          parentLp.length > 0 && !childHasOwnLayers && parentBlk.layerTree
+            ? parentBlk.layerTree
+            : b.layerTree || parentBlk.layerTree;
+        return {
+          ...b,
+          conditions: parentConds.length > 0 ? [...parentConds, ...childConds] : childConds,
+          inKeyframes: Boolean(b.inKeyframes || parentBlk.inKeyframes),
+          inStartingStyle: Boolean(b.inStartingStyle || parentBlk.inStartingStyle),
+          layer: mergedLayer,
+          layerPath: mergedLp,
+          layerTree: mergedLayerTree,
+        };
+      };
       const scanCssStringLiteralFloor = (strStart, strEnd, scanOpts = {}) => {
         if (strEnd <= strStart) return [];
         const allowExternal = scanOpts.allowExternalFocus !== false;
@@ -10413,12 +10469,15 @@ export function scanUiContent(raw, filePath, options = {}) {
         const rawLit = nonStyleClean.slice(strStart, strEnd);
         const normLit = scanOpts.isJsString ? normalizeJsCssQuoteEscapesPreservingOffsets(rawLit) : rawLit;
         const cleanLit = blankCssCustomPropDeclsPreservingLines(stripRawCssCommentsPreservingLines(normLit));
-        const WRAP_PRE = ".dsaf-styled-root{";
-        const cBlocks = extractCssRuleBlocks(`${WRAP_PRE}${cleanLit}}`);
+        const encBlk = scanOpts.enclosingBlock || null;
+        const rootSel = String(scanOpts.rootSelectorPrefix || encBlk?.resolvedSelector || encBlk?.selector || ".dsaf-styled-root").trim() || ".dsaf-styled-root";
+        const WRAP_PRE = `${rootSel}{`;
+        const rawCBlocks = extractCssRuleBlocks(`${WRAP_PRE}${cleanLit}}`);
+        for (const blk of rawCBlocks) blk.bodyStart += strStart - WRAP_PRE.length;
+        const cBlocks = encBlk ? rawCBlocks.map((blk) => inheritEnclosingBlockContext(blk, encBlk)) : rawCBlocks;
         if (scanOpts.inKeyframes) {
           for (const blk of cBlocks) blk.inKeyframes = true;
         }
-        for (const blk of cBlocks) blk.bodyStart += strStart - WRAP_PRE.length;
         if (scanOpts.emitFindings === false) return cBlocks;
         const safetyAll = extraSafety.length > 0 ? [...cBlocks, ...extraSafety.filter((b) => !cBlocks.includes(b))] : cBlocks;
         const safeFocus = createFocusSafetyChecker(safetyAll, extBlocks);
@@ -10430,24 +10489,13 @@ export function scanUiContent(raw, filePath, options = {}) {
       };
       const rebaseStyledBlocksOnto = (blocks, targetSel, parentBlk) => {
         const normTarget = String(targetSel || ".dsaf-styled-root").trim() || ".dsaf-styled-root";
-        const parentConds = Array.isArray(parentBlk?.conditions) ? parentBlk.conditions : [];
-        const parentInKf = Boolean(parentBlk?.inKeyframes);
-        const parentLayer = parentBlk?.layer ?? null;
         return (blocks || []).map((b) => {
           const origSel = String(b.resolvedSelector || b.selector || ".dsaf-styled-root");
           const rebasedSel =
             normTarget === ".dsaf-styled-root"
               ? origSel
               : origSel.replace(/\.dsaf-styled-root(?![a-zA-Z0-9_-])/g, normTarget);
-          const childConds = Array.isArray(b.conditions) ? b.conditions : [];
-          return {
-            ...b,
-            selector: rebasedSel,
-            resolvedSelector: rebasedSel,
-            conditions: parentConds.length > 0 ? [...parentConds, ...childConds] : childConds,
-            inKeyframes: Boolean(b.inKeyframes || parentInKf),
-            layer: b.layer ?? parentLayer,
-          };
+          return inheritEnclosingBlockContext({ ...b, selector: rebasedSel, resolvedSelector: rebasedSel }, parentBlk);
         });
       };
       const scanCssTemplateSpanFloor = (tr, scanOpts = {}) => {
@@ -10509,15 +10557,17 @@ export function scanUiContent(raw, filePath, options = {}) {
           }
           tplExprMeta.push({ es, ee, sRel, eRel, inDeclVal });
         }
-        const rootSel = String(scanOpts.rootSelectorPrefix || ".dsaf-styled-root").trim() || ".dsaf-styled-root";
+        const encBlk = scanOpts.enclosingBlock || tr.enclosingBlock || null;
+        const rootSel = String(scanOpts.rootSelectorPrefix || encBlk?.resolvedSelector || encBlk?.selector || ".dsaf-styled-root").trim() || ".dsaf-styled-root";
         const WRAP_PRE = `${rootSel}{`;
         const commentFreeTpl = normalizeJsCssQuoteEscapesPreservingOffsets(innerChars.join(""));
         const wrapped = `${WRAP_PRE}${commentFreeTpl}}`;
-        const cBlocks = extractCssRuleBlocks(wrapped);
+        const rawCBlocks = extractCssRuleBlocks(wrapped);
+        for (const blk of rawCBlocks) blk.bodyStart += tr.start - WRAP_PRE.length;
+        const cBlocks = encBlk ? rawCBlocks.map((blk) => inheritEnclosingBlockContext(blk, encBlk)) : rawCBlocks;
         if (tr.inKeyframes || scanOpts.inKeyframes) {
           for (const blk of cBlocks) blk.inKeyframes = true;
         }
-        for (const blk of cBlocks) blk.bodyStart += tr.start - WRAP_PRE.length;
         const findContainingTplBlock = (sRelPos) => {
           const absPos = tr.start + sRelPos;
           let best = null;
@@ -10527,7 +10577,7 @@ export function scanUiContent(raw, filePath, options = {}) {
               best = b;
             }
           }
-          return best || cBlocks[0] || { selector: rootSel, resolvedSelector: rootSel, body: "", bodyStart: tr.start, inKeyframes: Boolean(tr.inKeyframes || scanOpts.inKeyframes), inStartingStyle: false };
+          return best || cBlocks[0] || inheritEnclosingBlockContext({ selector: rootSel, resolvedSelector: rootSel, body: "", bodyStart: tr.start, inKeyframes: Boolean(tr.inKeyframes || scanOpts.inKeyframes), inStartingStyle: false }, encBlk);
         };
         const interpSafetyBlocks = [];
         for (const meta of tplExprMeta) {
@@ -10569,15 +10619,9 @@ export function scanUiContent(raw, filePath, options = {}) {
                 );
                 if (/\{/.test(cleanLit)) {
                   const subPre = `${effSel}{`;
-                  const subBlocks = extractCssRuleBlocks(`${subPre}${cleanLit}}`);
-                  const parentConds = Array.isArray(containingBlk.conditions) ? containingBlk.conditions : [];
-                  for (const sb of subBlocks) {
-                    sb.bodyStart += itemVal.offset - subPre.length;
-                    if (parentConds.length > 0) sb.conditions = [...parentConds, ...(sb.conditions || [])];
-                    if (containingBlk.inKeyframes) sb.inKeyframes = true;
-                    if (sb.layer == null && containingBlk.layer != null) sb.layer = containingBlk.layer;
-                  }
-                  interpSafetyBlocks.push(...subBlocks);
+                  const rawSubBlocks = extractCssRuleBlocks(`${subPre}${cleanLit}}`);
+                  for (const sb of rawSubBlocks) sb.bodyStart += itemVal.offset - subPre.length;
+                  interpSafetyBlocks.push(...rawSubBlocks.map((sb) => inheritEnclosingBlockContext(sb, containingBlk)));
                 } else {
                   interpSafetyBlocks.push({
                     ...containingBlk,
@@ -10705,8 +10749,9 @@ export function scanUiContent(raw, filePath, options = {}) {
                 );
                 if (/\{/.test(cleanLit)) {
                   const subPre = `${effSel}{`;
-                  const subBlocks = extractCssRuleBlocks(`${subPre}${cleanLit}}`);
-                  for (const sb of subBlocks) sb.bodyStart += item.offset - subPre.length;
+                  const rawSubBlocks = extractCssRuleBlocks(`${subPre}${cleanLit}}`);
+                  for (const sb of rawSubBlocks) sb.bodyStart += item.offset - subPre.length;
+                  const subBlocks = rawSubBlocks.map((sb) => inheritEnclosingBlockContext(sb, containingBlk));
                   const subSafeFocus = createFocusSafetyChecker(
                     [...safetyAll, ...subBlocks],
                     extBlocks
@@ -11053,16 +11098,28 @@ export function scanUiContent(raw, filePath, options = {}) {
           collectComposedItems(as, ae, true);
         }
 
+        const encBlk = scanOpts.enclosingBlock || null;
+        const encSel = encBlk
+          ? String(scanOpts.rootSelectorPrefix || encBlk.resolvedSelector || encBlk.selector || ".dsaf-styled-root").trim() || ".dsaf-styled-root"
+          : null;
+        const encForwardOpts = encBlk ? { enclosingBlock: encBlk, rootSelectorPrefix: encSel } : {};
         for (const item of items) {
           if (item.kind === "obj") {
             item.grp = extractCssInJsObjectGroup(item.start, item.end, inKeyframes);
+            if (encBlk) {
+              item.grp.objBlocks = rebaseStyledBlocksOnto(item.grp.objBlocks, encSel, encBlk);
+              for (let ni = 0; ni < item.grp.nodes.length; ni++) {
+                item.grp.nodes[ni].selector = item.grp.objBlocks[ni].resolvedSelector;
+                item.grp.nodes[ni].inKeyframes = item.grp.objBlocks[ni].inKeyframes;
+              }
+            }
             item.blocks = item.grp.objBlocks;
           } else if (item.kind === "cssStr") {
             item.blocks = item.isTemplate
-              ? scanCssTemplateSpanFloor(item, { emitFindings: false })
-              : scanCssStringLiteralFloor(item.start, item.end, { emitFindings: false, inKeyframes, isJsString: true });
+              ? scanCssTemplateSpanFloor(item, { emitFindings: false, ...encForwardOpts })
+              : scanCssStringLiteralFloor(item.start, item.end, { emitFindings: false, inKeyframes, isJsString: true, ...encForwardOpts });
           } else if (item.kind === "styledTpl") {
-            item.blocks = scanCssTemplateSpanFloor(item.tr, { emitFindings: false });
+            item.blocks = scanCssTemplateSpanFloor(item.tr, { emitFindings: false, ...encForwardOpts });
           } else if (item.kind === "styledCall") {
             item.blocks = scanCssInJsCallArgs(
               item.pc.argsStart,
@@ -11070,7 +11127,7 @@ export function scanUiContent(raw, filePath, options = {}) {
               inKeyframes || item.pc.isKeyframesCall,
               [],
               allowExternalFocus,
-              { emitFindings: false }
+              { emitFindings: false, ...encForwardOpts }
             );
           }
         }
@@ -11090,23 +11147,24 @@ export function scanUiContent(raw, filePath, options = {}) {
             for (const { pc: npc, inKeyframes: nKf } of item.grp.nestedStyledCalls || []) {
               if (!scannedStyledCalls.has(npc) && !isInsideTemplateStaticCss(npc.callStart, npc.callEnd)) {
                 scannedStyledCalls.add(npc);
-                scanCssInJsCallArgs(npc.argsStart, npc.argsEnd, nKf, itemSafeBlocks, allowExternalFocus);
+                scanCssInJsCallArgs(npc.argsStart, npc.argsEnd, nKf, itemSafeBlocks, allowExternalFocus, encForwardOpts);
                 styledObjCallRanges.push([npc.argsStart - 1, npc.callEnd]);
               }
             }
           } else if (item.kind === "cssStr") {
             if (item.isTemplate) {
-              scanCssTemplateSpanFloor(item, { allowExternalFocus, extraSafetyBlocks: itemSafeBlocks });
+              scanCssTemplateSpanFloor(item, { allowExternalFocus, extraSafetyBlocks: itemSafeBlocks, ...encForwardOpts });
             } else {
-              scanCssStringLiteralFloor(item.start, item.end, { allowExternalFocus, inKeyframes, isJsString: true, extraSafetyBlocks: itemSafeBlocks });
+              scanCssStringLiteralFloor(item.start, item.end, { allowExternalFocus, inKeyframes, isJsString: true, extraSafetyBlocks: itemSafeBlocks, ...encForwardOpts });
             }
           } else if (item.kind === "styledTpl") {
             if (!Array.isArray(item.tr.extraSafetyBlocks)) item.tr.extraSafetyBlocks = [];
             item.tr.extraSafetyBlocks.push(...sharedSafeBlocks);
+            if (encBlk && !item.tr.enclosingBlock) item.tr.enclosingBlock = encBlk;
           } else if (item.kind === "styledCall") {
             if (!scannedStyledCalls.has(item.pc) && !isInsideTemplateStaticCss(item.pc.callStart, item.pc.callEnd)) {
               scannedStyledCalls.add(item.pc);
-              scanCssInJsCallArgs(item.pc.argsStart, item.pc.argsEnd, inKeyframes || item.pc.isKeyframesCall, itemSafeBlocks, allowExternalFocus);
+              scanCssInJsCallArgs(item.pc.argsStart, item.pc.argsEnd, inKeyframes || item.pc.isKeyframesCall, itemSafeBlocks, allowExternalFocus, encForwardOpts);
               styledObjCallRanges.push([item.pc.argsStart - 1, item.pc.callEnd]);
             }
           }
@@ -11115,13 +11173,13 @@ export function scanUiContent(raw, filePath, options = {}) {
         for (const fpc of fallbackStyledCalls) {
           if (!scannedStyledCalls.has(fpc) && !isInsideTemplateStaticCss(fpc.callStart, fpc.callEnd)) {
             scannedStyledCalls.add(fpc);
-            scanCssInJsCallArgs(fpc.argsStart, fpc.argsEnd, inKeyframes || fpc.isKeyframesCall, sharedSafeBlocks, allowExternalFocus);
+            scanCssInJsCallArgs(fpc.argsStart, fpc.argsEnd, inKeyframes || fpc.isKeyframesCall, sharedSafeBlocks, allowExternalFocus, encForwardOpts);
             styledObjCallRanges.push([fpc.argsStart - 1, fpc.callEnd]);
           }
         }
 
         for (const [ss, se] of subScopes) {
-          scanCssInJsCallArgs(ss, se, inKeyframes, sharedSafeBlocks, allowExternalFocus, scanOpts);
+          scanCssInJsCallArgs(ss, se, inKeyframes, sharedSafeBlocks, allowExternalFocus, { ...scanOpts, ...encForwardOpts });
         }
       };
 
@@ -11310,14 +11368,34 @@ export function scanUiContent(raw, filePath, options = {}) {
         return best;
       };
 
+      const findContainingOuterBlock = (blocks, pos) => {
+        let best = null;
+        for (const b of blocks || []) {
+          if (pos >= b.bodyStart && pos <= b.bodyStart + b.body.length && (!best || b.body.length <= best.body.length)) {
+            best = b;
+          }
+        }
+        return best;
+      };
       for (const pc of pendingStyledCalls) {
         if (scannedStyledCalls.has(pc) || isInsideTemplateStaticCss(pc.callStart, pc.callEnd)) continue;
         const enclosingTpl = findInnermostEnclosingTpl(pc.callStart, pc.callEnd);
-        const tplSafety = enclosingTpl
-          ? [...(enclosingTpl.extraSafetyBlocks || []), ...scanCssTemplateSpanFloor(enclosingTpl, { emitFindings: false })]
-          : [];
+        let tplSafety = [];
+        let containingOuter = null;
+        if (enclosingTpl) {
+          const ownOuterBlocks = scanCssTemplateSpanFloor(enclosingTpl, { emitFindings: false });
+          tplSafety = [...(enclosingTpl.extraSafetyBlocks || []), ...ownOuterBlocks];
+          containingOuter = findContainingOuterBlock(ownOuterBlocks, pc.callStart) || enclosingTpl.enclosingBlock || null;
+        }
         scannedStyledCalls.add(pc);
-        scanCssInJsCallArgs(pc.argsStart, pc.argsEnd, pc.isKeyframesCall || Boolean(enclosingTpl?.inKeyframes), tplSafety);
+        scanCssInJsCallArgs(
+          pc.argsStart,
+          pc.argsEnd,
+          pc.isKeyframesCall || Boolean(enclosingTpl?.inKeyframes || containingOuter?.inKeyframes),
+          tplSafety,
+          true,
+          containingOuter ? { enclosingBlock: containingOuter, rootSelectorPrefix: containingOuter.resolvedSelector || containingOuter.selector } : {}
+        );
         styledObjCallRanges.push([pc.argsStart - 1, pc.callEnd]);
       }
       const seenAttrsStarts = new Set();
@@ -11332,16 +11410,10 @@ export function scanUiContent(raw, filePath, options = {}) {
       for (const tr of styledTemplateRanges) {
         const enclosingTpl = findInnermostEnclosingTpl(tr.outerStart, tr.end + 1, tr);
         if (enclosingTpl) {
-          const outerBlocks = [
-            ...(enclosingTpl.extraSafetyBlocks || []),
-            ...scanCssTemplateSpanFloor(enclosingTpl, { emitFindings: false, _skipTpl: tr }),
-          ];
-          let containingOuter = null;
-          for (const b of outerBlocks) {
-            if (tr.outerStart >= b.bodyStart && tr.outerStart <= b.bodyStart + b.body.length && (!containingOuter || b.body.length <= containingOuter.body.length)) {
-              containingOuter = b;
-            }
-          }
+          const ownOuterBlocks = scanCssTemplateSpanFloor(enclosingTpl, { emitFindings: false, _skipTpl: tr });
+          const outerBlocks = [...(enclosingTpl.extraSafetyBlocks || []), ...ownOuterBlocks];
+          const containingOuter = findContainingOuterBlock(ownOuterBlocks, tr.outerStart) || tr.enclosingBlock || enclosingTpl.enclosingBlock || null;
+          if (containingOuter && !tr.enclosingBlock) tr.enclosingBlock = containingOuter;
           const rootSelectorPrefix = containingOuter ? containingOuter.resolvedSelector || containingOuter.selector : ".dsaf-styled-root";
           const outerInKeyframes = Boolean(enclosingTpl.inKeyframes || containingOuter?.inKeyframes);
           scanCssTemplateSpanFloor(tr, {
@@ -11349,6 +11421,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             extraSafetyBlocks: [...(tr.extraSafetyBlocks || []), ...outerBlocks],
             rootSelectorPrefix,
             inKeyframes: outerInKeyframes,
+            ...(containingOuter ? { enclosingBlock: containingOuter } : {}),
           });
         } else {
           scanCssTemplateSpanFloor(tr, { allowExternalFocus: true });
@@ -17932,6 +18005,97 @@ function runSelfTest() {
       ]) {
         const res = scanUiContent(`<div className="${cls}"><input /></div>\n`, `r96-m1-${label}.tsx`, { tier: "floor" });
         assert.equal(res.counts.floor, expFloor, `R96 A3-M1 (${label}): ${JSON.stringify(res.active)}`);
+      }
+
+      // R97 A3-M1..M4: extraOutline* propagation + CSS-in-JS interpolation/nested template/object @layer/@media/@keyframes context
+      {
+        const r97ExtImp = extractCssRuleBlocks(".btn:focus-visible { outline: none !important; }\n");
+        assert.equal(
+          scanUiContent(
+            ".btn:focus-visible { outline: none; outline: 2px solid #2563eb; }\n.btn:focus { outline: none; }\n",
+            "r97-f1a.css",
+            { tier: "floor", externalCssBlocks: r97ExtImp }
+          ).counts.floor,
+          2,
+          "R97 F1a: external !important outline:none must block local outline:2px recovery on both :focus-visible and :focus"
+        );
+        assert.equal(
+          scanUiContent(".btn:focus-visible { @apply outline-none focus-visible:outline-2; }\n", "r97-f1b.css", {
+            tier: "floor",
+            externalCssBlocks: r97ExtImp,
+          }).counts.floor,
+          1,
+          "R97 F1b: external !important outline:none must block @apply focus-visible:outline-2 recovery"
+        );
+        assert.equal(
+          scanUiContent(".btn:focus-visible { outline: none; box-shadow: 0 0 0 2px #2563eb; }\n", "r97-f1c.css", {
+            tier: "floor",
+            externalCssBlocks: r97ExtImp,
+          }).counts.floor,
+          0,
+          "R97 F1c: box-shadow replacement must remain valid despite external !important outline:none"
+        );
+
+        for (const [label, src, expFloor] of [
+          [
+            "F2 interp @keyframes",
+            'const Pulse = styled.div`\n  @keyframes pulse {\n    ${() => "from { outline: none; } to { outline: none; }"}\n  }\n`;\n',
+            0,
+          ],
+          [
+            "F2 interp @media ok",
+            'const Box = styled.button`\n  @media (min-width: 640px) {\n    ${() => "&:focus { outline: none; }"}\n    &:focus-visible { outline: 2px solid blue; }\n  }\n`;\n',
+            0,
+          ],
+          [
+            "F2 interp @media order-after bad",
+            'const Box = styled.button`\n  @media (min-width: 640px) {\n    &:focus-visible { outline: 2px solid blue; }\n    ${() => "&:focus { outline: none; }"}\n  }\n`;\n',
+            1,
+          ],
+          [
+            "F2 interp @layer ok",
+            'const Box = styled.button`\n  @layer base, ov;\n  @layer ov { &:focus-visible { outline: 2px solid blue; } }\n  @layer base {\n    ${() => "&:focus { outline: none; }"}\n  }\n`;\n',
+            0,
+          ],
+          [
+            "F2 interp @layer bad",
+            'const Box = styled.button`\n  @layer base, ov;\n  @layer base { &:focus-visible { outline: 2px solid blue; } }\n  @layer ov {\n    ${() => "&:focus { outline: none; }"}\n  }\n`;\n',
+            1,
+          ],
+          [
+            "F3 interpSafety @layer",
+            'const Box = styled.button`\n  @layer base, ov;\n  @layer base {\n    ${() => "&:focus-visible { outline: 2px solid blue; }"}\n  }\n  @layer ov {\n    &:focus { outline: none; }\n  }\n`;\n',
+            1,
+          ],
+          [
+            "F3 rebaseStyled @layer",
+            'const Box = styled.button`\n  @layer base, ov;\n  @layer base {\n    ${css`&:focus-visible { outline: 2px solid blue; }`}\n  }\n  @layer ov {\n    &:focus { outline: none; }\n  }\n`;\n',
+            1,
+          ],
+          [
+            "F4 nested tpl @layer ok",
+            'const Box = styled.button`\n  @layer base, ov;\n  @layer ov { &:focus-visible { outline: 2px solid blue; } }\n  @layer base {\n    ${css`&:focus { outline: none; }`}\n  }\n`;\n',
+            0,
+          ],
+          [
+            "F4 nested tpl @media ok",
+            'const Box = styled.button`\n  @media (min-width: 640px) {\n    ${css`&:focus { outline: none; }`}\n    &:focus-visible { outline: 2px solid blue; }\n  }\n`;\n',
+            0,
+          ],
+          [
+            "F4 nested obj @media ok",
+            'const Box = styled.button`\n  @media (min-width: 640px) {\n    ${css({ "&:focus": { outline: "none" } })}\n    &:focus-visible { outline: 2px solid blue; }\n  }\n`;\n',
+            0,
+          ],
+          [
+            "F4 nested tpl @layer bad",
+            'const Box = styled.button`\n  @layer base, ov;\n  @layer base { &:focus-visible { outline: 2px solid blue; } }\n  @layer ov {\n    ${css`&:focus { outline: none; }`}\n  }\n`;\n',
+            1,
+          ],
+        ]) {
+          const res = scanUiContent(src, `r97-${label.replace(/[^a-z0-9]+/gi, "-")}.tsx`, { tier: "floor" });
+          assert.equal(res.counts.floor, expFloor, `R97 ${label}: ${JSON.stringify(res.active)}`);
+        }
       }
     }
 
