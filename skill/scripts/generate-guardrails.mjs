@@ -3605,20 +3605,46 @@ function skipOptionalTsGeneric(str, idx) {
   if (str[i] !== "<") return i;
   let angle = 1;
   let quote = null;
-  let esc = false;
+  let gParen = 0;
+  let gBrack = 0;
+  let gBrace = 0;
+  const limit = Math.min(str.length, i + 2000);
   i++;
-  while (i < str.length && angle > 0) {
+  while (i < limit && angle > 0) {
     const ch = str[i];
     if (quote) {
-      if (esc) esc = false;
-      else if (ch === "\\\\") esc = true;
-      else if (ch === quote) quote = null;
+      if (ch === "\\\\" && i + 1 < limit) {
+        i += i + 2 < limit && str[i + 1] === "\\r" && str[i + 2] === "\\n" ? 3 : 2;
+        continue;
+      }
+      if (ch === quote || (quote !== BT && ch === "\\n")) quote = null;
       i++;
       continue;
     }
+    if (ch === "/" && str[i + 1] === "*") {
+      const ce = str.indexOf("*/", i + 2);
+      if (ce === -1 || ce + 2 > limit) return -1;
+      i = ce + 2;
+      continue;
+    }
+    if (ch === "/" && str[i + 1] === "/") {
+      const nl = str.indexOf("\\n", i + 2);
+      if (nl === -1 || nl >= limit) return -1;
+      i = nl + 1;
+      continue;
+    }
     if (ch === '"' || ch === "'" || ch === BT) quote = ch;
-    else if (ch === "<") angle++;
-    else if (ch === ">" && str[i - 1] !== "=") angle--;
+    else if (ch === "(") gParen++;
+    else if (ch === ")") gParen = Math.max(0, gParen - 1);
+    else if (ch === "[") gBrack++;
+    else if (ch === "]") gBrack = Math.max(0, gBrack - 1);
+    else if (ch === "{") gBrace++;
+    else if (ch === "}") gBrace = Math.max(0, gBrace - 1);
+    else if (gParen === 0 && gBrack === 0 && gBrace === 0) {
+      if (ch === "<") angle++;
+      else if (ch === ">" && str[i - 1] !== "=") angle--;
+      else if (ch === ";") return -1;
+    }
     i++;
   }
   if (angle !== 0) return -1;
@@ -8771,7 +8797,9 @@ if (isStyle) {
       const twChars = nonVarsNoQ.split("");
       for (const st of cssApplies) {
         const seg = nonVarsNoQ.slice(st.start, st.bodyEnd);
-        const cleanSeg = seg.replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) || isTokenizedTwArbitraryColor(t) ? t.replace(/[^\\n]/g, " ") : t));
+        const cleanSeg = seg
+          .replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) || isTokenizedTwArbitraryColor(t) ? t.replace(/[^\\n]/g, " ") : t))
+          .replace(/(?<=^|[\\s"'\`:!])[a-z0-9_-]*\\[(?:[^\\]\\s\\[]|\\[[^\\]\\s]*\\])*#(?:[^\\]\\s\\[]|\\[[^\\]\\s]*\\])*\\]:/gi, (v) => v.replace(/[^\\n]/g, " "));
         for (let k = 0; k < cleanSeg.length && st.start + k < twChars.length; k++) twChars[st.start + k] = cleanSeg[k];
       }
       nonTwCss = twChars.join("");
@@ -8826,7 +8854,9 @@ if (isStyle) {
           const chChars = ch.text.split("");
           for (const st of aps) {
             const seg = ch.text.slice(st.start, st.bodyEnd);
-            const cleanSeg = seg.replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) || isTokenizedTwArbitraryColor(t) ? t.replace(/[^\\n]/g, " ") : t));
+            const cleanSeg = seg
+              .replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) || isTokenizedTwArbitraryColor(t) ? t.replace(/[^\\n]/g, " ") : t))
+              .replace(/(?<=^|[\\s"'\`:!])[a-z0-9_-]*\\[(?:[^\\]\\s\\[]|\\[[^\\]\\s]*\\])*#(?:[^\\]\\s\\[]|\\[[^\\]\\s]*\\])*\\]:/gi, (v) => v.replace(/[^\\n]/g, " "));
             for (let k = 0; k < cleanSeg.length && st.start + k < chChars.length; k++) chChars[st.start + k] = cleanSeg[k];
           }
           return { text: chChars.join(""), baseLine: ch.baseLine };
@@ -13463,6 +13493,23 @@ export const Logo = () => (
         const res = runGate(checker, fp, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_TW_ARBITRARY: "0", DSAF_MAX_IMPORTANT: "0" });
         assert.equal(res.status, expStatus, `R100 A3-M3 (${label}): ${res.stdout}`);
         assert.match(res.stdout, expRe, `R100 A3-M3 (${label}): expected ${expRe}, got ${res.stdout}`);
+      }
+
+      // Round 101 A3-H2 (skipOptionalTsGeneric brace/semicolon boundaries) & A3-M1 (@apply #id variant masking)
+      for (const [label, fn, src, expStatus, expRe] of [
+        ["css<{1>0}>", "r101-gen-css.tsx", "const Box = css<{ ok: 1 > 0 }>`color: #123456;`;\n", 1, /styleColors=1\b/],
+        ["cn<{1>0}>", "r101-gen-cn.tsx", 'const cls = cn<{ ok: 1 > 0 }>("bg-[#123456]");\n', 1, /twArbitrary=1\b/],
+        ["css < cmp ;", "r101-cmp-css.tsx", "const a = css < 1;\nconst b = x > (`color: #123456;`);\n", 0, /styleColors=0\b/],
+        ["cn < cmp ;", "r101-cmp-cn.tsx", 'const c = cn < 1;\nconst d = y > ("bg-[#123456]");\n', 0, /twArbitrary=0\b/],
+        ["css @apply #id variant", "r101-apply-id.css", ".card { @apply [&>#bad]:p-4 has-[#bad]:flex [&>#dad]:block; }\n", 0, /styleColors=0\b/],
+        ["vue style @apply #id", "r101-apply-id.vue", "<template><div/></template>\n<style>.card { @apply [&>#bad]:p-4; }</style>\n", 0, /styleColors=0\b/],
+        ["css real #bad + @apply #id", "r101-apply-real.css", ".card { color: #bad; @apply [&>#bad]:p-4; }\n", 1, /styleColors=1\b/],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, src);
+        const res = runGate(checker, fp, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_TW_ARBITRARY: "0", DSAF_MAX_IMPORTANT: "0" });
+        assert.equal(res.status, expStatus, `R101 (${label}): ${res.stdout}`);
+        assert.match(res.stdout, expRe, `R101 (${label}): expected ${expRe}, got ${res.stdout}`);
       }
     }
 

@@ -850,7 +850,7 @@ export function parseArgs(argv) {
     if (values[flag] === undefined) return null;
     const raw = String(values[flag]);
     const trimmed = raw.trim();
-    if (!trimmed || trimmed.startsWith("--")) {
+    if (!trimmed || trimmed.startsWith("--") || trimmed === "-h") {
       throw new Error(`Option '--${flag}' requires a non-empty value (got '${raw}').`);
     }
     return trimmed;
@@ -5013,6 +5013,22 @@ async function runSelfTest() {
       assert.equal(formatRuntimeTargetLabel(`${fileIndexHref}#tab/1`), "index.html");
       assert.equal(formatRuntimeTargetLabel(`${filePageHref}?v=1`), "page.html");
       assert.equal(formatRuntimeTargetLabel("https://example.com/a?x=1/2"), "https://example.com/a?x=1/2");
+    }
+
+    // R101 A2-L1: reqVal must reject '-h' flag-like option values across equals-form flags
+    {
+      for (const flag of ["--out=-h", "--screenshot=-h", "--routes=-h", "--cdp=-h"]) {
+        assert.throws(
+          () => parseArgs([flag, "https://example.com"]),
+          /requires a non-empty value/i,
+          `R101 A2-L1: '${flag}' must be rejected as flag-like value`
+        );
+      }
+      const rtSelfPath = fileURLToPath(import.meta.url);
+      const res = spawnSync(process.execPath, [rtSelfPath, "--out=-h", "https://example.com"], { encoding: "utf8" });
+      assert.equal(res.status, 2, `R101 A2-L1 CLI --out=-h must exit 2: ${res.stderr}`);
+      assert.match(res.stderr, /requires a non-empty value/i);
+      assert.equal(existsSync(resolve("-h")), false, "R101 A2-L1: --out=-h must not create literal '-h' file");
     }
   } finally {
     rmSync(scratch, { recursive: true, force: true });

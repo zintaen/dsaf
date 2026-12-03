@@ -2936,9 +2936,8 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
     const evsAll = rbEvents.filter(sameMetaAnyCond);
     const beatsCond = (a, b) => {
       if (a.isImportant !== b.isImportant) return a.isImportant;
-      const focusRank = (fk) => (fk === "focus-visible" ? 2 : fk === "focus" ? 1 : 0);
-      const ra = focusRank(a.focusKind);
-      const rbRank = focusRank(b.focusKind);
+      const ra = twFocusVariantRank(a.focusKind);
+      const rbRank = twFocusVariantRank(b.focusKind);
       if (ra !== rbRank) return ra > rbRank;
       const bMoreSpec = condSubset(a.condPrefixes, b.condPrefixes) && b.condPrefixes.size > a.condPrefixes.size;
       if (bMoreSpec) return false;
@@ -3018,11 +3017,10 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
       if (ev.focusKind === null) return true;
       return false;
     };
-    const focusRank = (fk) => (fk === "focus-visible" ? 2 : fk === "focus" ? 1 : 0);
     const beats = (a, b) => {
       if (a.isImportant !== b.isImportant) return a.isImportant;
-      const ra = focusRank(a.focusKind);
-      const rbRank = focusRank(b.focusKind);
+      const ra = twFocusVariantRank(a.focusKind);
+      const rbRank = twFocusVariantRank(b.focusKind);
       if (ra !== rbRank) return ra > rbRank;
       const bMoreSpec = condSubset(a.condPrefixes, b.condPrefixes) && b.condPrefixes.size > a.condPrefixes.size;
       if (bMoreSpec) return false;
@@ -5423,46 +5421,71 @@ function isBoxShadowLayerVisible(layer) {
   const isStaticNumLen = (t) => /^[-+]?(?:\d+(?:\.\d+)?|\.\d+)(?:px|rem|em|vw|vh|vmin|vmax|pt|pc|in|cm|mm|ch|ex|%)?$/i.test(t);
   let maxZeroRun = 0;
   let curZeroRun = 0;
+  let lenIdx = 0;
   let sawNonZeroLen = false;
   let sawDynamicLen = false;
-  for (const t of nonColorTokens) {
-    if (isStaticZeroLen(t)) {
+  const applyShadowLenValue = (v) => {
+    if (v === 0) {
       curZeroRun++;
       if (curZeroRun > maxZeroRun) maxZeroRun = curZeroRun;
+      lenIdx++;
+      return true;
+    }
+    if (lenIdx === 2 && v < 0) return false;
+    if (lenIdx === 3 && v <= 0) {
+      curZeroRun++;
+      if (curZeroRun > maxZeroRun) maxZeroRun = curZeroRun;
+      lenIdx++;
+      return true;
+    }
+    curZeroRun = 0;
+    sawNonZeroLen = true;
+    lenIdx++;
+    return true;
+  };
+  for (const t of nonColorTokens) {
+    if (isStaticZeroLen(t)) {
+      if (!applyShadowLenValue(0)) return false;
     } else if (isStaticNumLen(t)) {
-      curZeroRun = 0;
-      sawNonZeroLen = true;
+      if (!applyShadowLenValue(Number.parseFloat(t))) return false;
     } else if (/^(?:calc|min|max|clamp)\s*\(/i.test(t)) {
       const ev = evalConstCssLengthExpr(t);
-      if (ev && ev.v === 0) {
-        curZeroRun++;
-        if (curZeroRun > maxZeroRun) maxZeroRun = curZeroRun;
-      } else if (ev && ev.v !== 0) {
-        curZeroRun = 0;
-        sawNonZeroLen = true;
+      if (ev) {
+        if (!applyShadowLenValue(ev.v)) return false;
       } else {
         curZeroRun = 0;
         sawDynamicLen = true;
+        lenIdx++;
       }
     } else if (t === "$_l") {
       if (curZeroRun < 4) sawDynamicLen = true;
       curZeroRun = 0;
+      lenIdx++;
     } else if (t === "var(--_)" || t === "$_") {
       if (curZeroRun < 4 && (layerHasExplicitColor || otherVarCount > 0)) {
         sawDynamicLen = true;
       }
       curZeroRun = 0;
+      lenIdx++;
     } else if (/^var\s*\(/i.test(t)) {
       if (curZeroRun < 4 && /--[a-z0-9_-]*(?:width|size|spread|blur|radius|offset)\b/i.test(t)) {
         sawDynamicLen = true;
       }
       curZeroRun = 0;
+      lenIdx++;
     } else {
       curZeroRun = 0;
+      lenIdx = 0;
     }
   }
   if (!sawNonZeroLen && !sawDynamicLen && maxZeroRun >= 2) return false;
   return true;
+}
+
+function twFocusVariantRank(fk) {
+  if (fk === "focus-visible") return 2;
+  if (fk === "focus" || fk === "focus-within" || fk === "has-focus") return 1;
+  return 0;
 }
 
 function computeSelectorSpecificity(sel) {
@@ -5804,7 +5827,7 @@ function collectRuleBorderAndShadowFromRawBody(rawBody, options = {}) {
       if (impFilter === "normal-only" && tokImp) continue;
       if (impFilter === "important-only" && !tokImp) continue;
       const off = baseOffset + appStart + tokIdx;
-      const evSpec = treatFocusMatch ? 2 : info.focusKind === "focus-visible" ? 2 : info.focusKind === "focus" ? 1 : 0;
+      const evSpec = treatFocusMatch ? 2 : twFocusVariantRank(info.focusKind);
       if (rb.family === "border") {
         const isKiller = rb.killsWidth || rb.killsStyle || rb.killsColor;
         const isSetter = rb.setsWidth || rb.setsStyle || rb.setsColor;
@@ -6015,14 +6038,7 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
         const isRingFamily = rb ? rb.family === "ring" : /^ring(?:-|$)/i.test(util);
         const isInsetRingFamily = rb ? rb.family === "inset-ring" : /^inset-ring(?:-|$)/i.test(util);
         const isShadowFamily = rb ? rb.family === "shadow" : /^shadow(?:-|$)/i.test(util);
-        const tokSpec =
-          isFocusSelector && !info.focusKind
-            ? 2
-            : info.focusKind === "focus-visible"
-            ? 2
-            : info.focusKind === "focus"
-            ? 1
-            : 0;
+        const tokSpec = isFocusSelector && !info.focusKind ? 2 : twFocusVariantRank(info.focusKind);
         const tokNeedsImp =
           Boolean(options.requireImportantOnly) ||
           (Boolean(options.requireImportantOutlineOnly) &&
@@ -6087,7 +6103,7 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
             kind: "apply-outline",
             state: "invisible",
             isImportant: stmtImp || /(?:^|:)!|!$/.test(tok),
-            spec: info.focusKind === "focus-visible" ? 2 : info.focusKind === "focus" ? 1 : 0,
+            spec: twFocusVariantRank(info.focusKind),
             rb: classifyTwRingOrBorder(tok),
           });
         }
@@ -6105,7 +6121,7 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
               kind: "apply-outline",
               state: "visible",
               isImportant: stmtImp || /(?:^|:)!|!$/.test(tok),
-              spec: info.focusKind === "focus-visible" ? 2 : info.focusKind === "focus" ? 1 : 0,
+              spec: twFocusVariantRank(info.focusKind),
               rb: classifyTwRingOrBorder(tok),
             });
           }
@@ -8144,7 +8160,10 @@ export function scanUiContent(raw, filePath, options = {}) {
     while (cur < limit) {
       const c = srcStr[cur];
       if (q) {
-        if (c === "\\" && cur + 1 < limit) { cur += 2; continue; }
+        if (c === "\\" && cur + 1 < limit) {
+          cur += cur + 2 < limit && srcStr[cur + 1] === "\r" && srcStr[cur + 2] === "\n" ? 3 : 2;
+          continue;
+        }
         if (c === q || (q !== "`" && c === "\n")) q = null;
         cur++;
         continue;
@@ -8156,7 +8175,7 @@ export function scanUiContent(raw, filePath, options = {}) {
       else if (c === ">" && srcStr[cur - 1] !== "=" && brace === 0) {
         angle--;
         if (angle === 0) { cur++; break; }
-      } else if (c === ";" && brace === 0 && angle <= 0) break;
+      } else if (c === ";" && brace === 0) break;
       cur++;
     }
     if (angle !== 0) return { cur: startCur, ok: false };
@@ -18259,6 +18278,31 @@ function runSelfTest() {
       ]) {
         const res = scanUiContent(src, fn, { tier: "reflex" });
         assert.equal(res.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 1, `R100 A3-M2 bad (${label}): ${JSON.stringify(res.active)}`);
+      }
+
+      // R101 A3-M2 (focus-within / has-[:focus] specificity rank > base utilities), A3-M3 (skipTsGen ';'), A3-L1 (zero/negative spread & blur box-shadow)
+      for (const [label, fname, src] of [
+        ["tsx focus-within before ring-0", "r101-fw.tsx", '<div className="focus-within:outline-none focus-within:ring-2 ring-0" />\n'],
+        ["tsx has-[:focus] before ring-0", "r101-hf.tsx", '<div className="has-[:focus]:outline-none has-[:focus]:ring-2 ring-0" />\n'],
+        ["css @apply focus-within before ring-0", "r101-fw.css", ".a { @apply focus-within:outline-none focus-within:ring-2 ring-0; }\n"],
+        ["skipTsGen semicolon comparison", "r101-cmp.tsx", 'const ok = css < 1;\nconst y = z > `outline: none; color: #123456;`;\n'],
+        ["visible blur > 0 negative spread", "r101-blur.css", "button:focus { outline: none; box-shadow: 0 0 4px -2px var(--c); }\n"],
+        ["visible negative offset-x", "r101-offx.css", "button:focus { outline: none; box-shadow: -2px 0 0 0 var(--c); }\n"],
+        ["visible positive spread", "r101-pos.css", "button:focus { outline: none; box-shadow: 0 0 0 2px var(--c); }\n"],
+      ]) {
+        const res = scanUiContent(src, fname, { tier: "floor" });
+        assert.equal(res.counts.floor, 0, `R101 safe (${label}): ${JSON.stringify(res.active)}`);
+      }
+      for (const [label, fname, src] of [
+        ["tsx focus-within overridden by !ring-0", "r101-fw-imp.tsx", '<div className="focus-within:outline-none focus-within:ring-2 !ring-0" />\n'],
+        ["tsx focus-within overridden by focus-within:ring-0", "r101-fw-same.tsx", '<div className="focus-within:outline-none focus-within:ring-2 focus-within:ring-0" />\n'],
+        ["negative spread 0 blur 0 offset", "r101-neg-spr.css", "button:focus { outline: none; box-shadow: 0 0 0 -2px var(--c); }\n"],
+        ["inset negative spread 0 blur 0 offset", "r101-inset-neg.css", "button:focus { outline: none; box-shadow: inset 0 0 0 -2px var(--c); }\n"],
+        ["calc negative spread 0 blur 0 offset", "r101-calc-neg.css", "button:focus { outline: none; box-shadow: 0 0 0 calc(-2px) var(--c); }\n"],
+        ["negative blur box-shadow invalid", "r101-neg-blur.css", "button:focus { outline: none; box-shadow: 0 0 -2px 2px var(--c); }\n"],
+      ]) {
+        const res = scanUiContent(src, fname, { tier: "floor" });
+        assert.equal(res.counts.floor, 1, `R101 floor (${label}): ${JSON.stringify(res.active)}`);
       }
     }
 

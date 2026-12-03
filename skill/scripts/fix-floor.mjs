@@ -890,6 +890,18 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       }
       return false;
     };
+    const isBlockPersistentOutlineOverride = (other) => {
+      if (!other || other.inKeyframes || hasDirectPatched(other)) return false;
+      const oRem = findOutlineRemovals(other.body);
+      const oApp = findAtApplyOutlineRemovals(other.body);
+      if (oRem.length === 0 && oApp.length === 0) return false;
+      const oEff = other.resolvedSelector || other.selector || "";
+      const oSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(oEff, other) : {};
+      if (hasVisibleFocusIndicator(other.body, oEff, oSupp) || isSelectorSafeForOutlineNone(oEff, other)) {
+        return true;
+      }
+      return isBlockUnfixableOutlineRemoval(other);
+    };
     const isBlockedByCascadeImportant =
       !canRewriteSelector &&
       missingFv.some((fvSel) => {
@@ -912,7 +924,7 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
     }
     const isFvBlockedByUnfixableOverride = (fvSel) =>
       allCandidateBlocks.some((other) => {
-        if (other === blk || !conditionsCover(other, blk) || !isBlockUnfixableOutlineRemoval(other)) return false;
+        if (other === blk || !conditionsCover(other, blk) || !isBlockPersistentOutlineOverride(other)) return false;
         const layerCmp = compareCascadeLayerOrder(other, blk);
         const otherOrder = getBlockOrder(other);
         const otherHasImp = hasAnyImportantOutlineRemoval(other.body);
@@ -928,7 +940,7 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
         return splitTopLevelCommas(other.resolvedSelector || other.selector || "").some((ob) => {
           if (/(?<!\\):not\([^)]*:focus-visible[^)]*\)/i.test(ob)) return false;
           if (!fvBases.has(normBaseKeyWithWrappers(ob, includeWhere))) return false;
-          return otherHasImp || layerCmp > 0 || /(?<!\\):focus(?:-visible)?(?![a-z-])/i.test(stripNotPseudo(ob));
+          return otherHasImp || layerCmp > 0 || /(?<!\\):focus(?:-visible|-within)?(?![a-z-])/i.test(stripNotPseudo(ob));
         });
       });
     const unblockedMissingFv = missingFv.filter((fvSel) => !isFvBlockedByUnfixableOverride(fvSel));
@@ -4248,6 +4260,59 @@ function runSelfTest() {
       assert.equal(r97AppRes.afterFloor, 0, `R97 F1 @apply afterFloor=0: ${JSON.stringify(r97AppRes)}`);
       assert.equal(r97AppRes.patchesApplied, 1, `R97 F1 @apply patchesApplied=1: ${JSON.stringify(r97AppRes)}`);
       assert.ok(readFileSync(r97AppCss, "utf8").includes("focus-visible:ring-2"), readFileSync(r97AppCss, "utf8"));
+
+      // R101 A3-H1: later outline-removing rules with box-shadow/border must prevent repeated non-idempotent :focus-visible insertions
+      for (const [label, fname, cssBody, expPatches, expSkipped, expAfter] of [
+        [
+          "box-shadow later rule unrewritable",
+          "r101-boxshadow-skip.css",
+          ".btn:focus { outline: none; color: red; }\n.btn:focus { outline: 0; box-shadow: 0 0 0 2px var(--ring); }\n",
+          0,
+          1,
+          1,
+        ],
+        [
+          "border-color later rule unrewritable",
+          "r101-border-skip.css",
+          ".btn { outline: none; color: red; }\n.btn:focus { outline: 0; border: 2px solid var(--ring); }\n",
+          0,
+          1,
+          1,
+        ],
+        [
+          "broader later rule after @media unrewritable",
+          "r101-media-skip.css",
+          "@media (min-width: 768px) { .btn:focus { outline: none; color: red; } }\n.btn:focus { outline: 0; box-shadow: 0 0 0 2px var(--ring); }\n",
+          0,
+          1,
+          1,
+        ],
+        [
+          "canRewriteSelector with later box-shadow rule",
+          "r101-rewrite-only.css",
+          ".btn:focus { outline: none; }\n.btn:focus { outline: 0; box-shadow: 0 0 0 2px var(--ring); }\n",
+          1,
+          0,
+          0,
+        ],
+        [
+          "narrower @media after does not block",
+          "r101-narrower-ok.css",
+          ".btn:focus { outline: none; color: red; }\n@media (min-width: 768px) { .btn:focus { outline: 0; box-shadow: 0 0 0 2px var(--ring); } }\n",
+          1,
+          0,
+          0,
+        ],
+      ]) {
+        const r101Css = join(scratch, fname);
+        writeFileSync(r101Css, cssBody);
+        const pass1 = applyFloorFixes(r101Css, { dryRun: false });
+        assert.equal(pass1.patchesApplied, expPatches, `R101 A3-H1 (${label}) pass1 patches: ${JSON.stringify(pass1)}`);
+        assert.equal(pass1.manualSkipped.length, expSkipped, `R101 A3-H1 (${label}) pass1 skipped: ${JSON.stringify(pass1)}`);
+        assert.equal(pass1.afterFloor, expAfter, `R101 A3-H1 (${label}) pass1 afterFloor: ${JSON.stringify(pass1)}`);
+        const pass2 = applyFloorFixes(r101Css, { dryRun: false });
+        assert.equal(pass2.patchesApplied, 0, `R101 A3-H1 (${label}) pass2 must be idempotent (0 patches): ${readFileSync(r101Css, "utf8")}`);
+      }
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

@@ -442,9 +442,22 @@ export function resolveDtcgExtends(root, issuesOut = null) {
   return resolveGroup(root, new Set(), []);
 }
 
+const DANGEROUS_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+function cloneSafeDtcgValue(val) {
+  if (!val || typeof val !== "object") return val;
+  if (Array.isArray(val)) return val.map(cloneSafeDtcgValue);
+  const out = {};
+  for (const [k, v] of Object.entries(val)) {
+    if (DANGEROUS_OBJ_KEYS.has(k)) continue;
+    out[k] = cloneSafeDtcgValue(v);
+  }
+  return out;
+}
+
 function prepareFileTreeForMerge(json) {
   if (!json || typeof json !== "object" || Array.isArray(json)) return json;
-  const cloned = structuredClone(json);
+  const cloned = cloneSafeDtcgValue(json);
   const getOwnType = (n) =>
     Object.prototype.hasOwnProperty.call(n, "$type") && typeof n.$type === "string"
       ? n.$type
@@ -460,7 +473,7 @@ function prepareFileTreeForMerge(json) {
       if (!ownType && nextType != null) node.$type = nextType;
       return;
     }
-    const hasExtends = typeof node.$extends === "string";
+    const hasExtends = Object.prototype.hasOwnProperty.call(node, "$extends") && typeof node.$extends === "string";
     if (!isRoot && !ownType && !hasExtends && nextType != null) {
       node.$type = nextType;
     }
@@ -469,6 +482,7 @@ function prepareFileTreeForMerge(json) {
     }
     const childType = hasExtends ? ownType : nextType;
     for (const [k, v] of Object.entries(node)) {
+      if (DANGEROUS_OBJ_KEYS.has(k)) continue;
       if (k === "$root" && v && typeof v === "object" && !Array.isArray(v)) {
         materialize(v, childType, false);
         continue;
@@ -489,7 +503,9 @@ function prepareFileTreeForMerge(json) {
 function mergeRawDtcgTrees(target, incoming) {
   if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) return target;
   for (const [k, v] of Object.entries(incoming)) {
-    const existing = target[k];
+    if (DANGEROUS_OBJ_KEYS.has(k)) continue;
+    const hasOwn = Object.prototype.hasOwnProperty.call(target, k);
+    const existing = hasOwn ? target[k] : undefined;
     if (
       existing &&
       typeof existing === "object" &&
@@ -515,15 +531,15 @@ function mergeRawDtcgTrees(target, incoming) {
       if (exType !== inType) {
         delete existing.$type;
         if (typeof existing.type === "string") delete existing.type;
-        const cleanV = { ...v };
+        const cleanV = cloneSafeDtcgValue(v);
         delete cleanV.$type;
         if (typeof cleanV.type === "string") delete cleanV.type;
         mergeRawDtcgTrees(existing, cleanV);
       } else {
         mergeRawDtcgTrees(existing, v);
       }
-    } else if (!Object.prototype.hasOwnProperty.call(target, k)) {
-      target[k] = v && typeof v === "object" && !Array.isArray(v) ? structuredClone(v) : v;
+    } else if (!hasOwn) {
+      target[k] = v && typeof v === "object" && !Array.isArray(v) ? cloneSafeDtcgValue(v) : v;
     }
   }
   return target;
@@ -11268,6 +11284,23 @@ function runSelfTest() {
       }
       assert.equal(existsSync(resolve("--json")), false, "R100 A2-L1: --out=--json must not create literal '--json' file");
       assert.equal(existsSync(resolve("-h")), false, "R100 A2-L1: --out=-h must not create literal '-h' file");
+    }
+
+    // R101 A2-M1: DTCG __proto__ / constructor / prototype keys must never pollute Object.prototype
+    {
+      const r101ProtoDir = join(scratch, "r101-proto");
+      mkdirSync(r101ProtoDir, { recursive: true });
+      writeFileSync(
+        join(r101ProtoDir, "tokens.json"),
+        '{"__proto__": {"dsafPolluted": "pwned", "$extends": "#/nonexistent"}, "color": {"__proto__": {"nestedPolluted": 1}, "brand": {"$type": "color", "$value": "#112233"}}}\n',
+        "utf8"
+      );
+      const r101ProtoRes = scanTarget(r101ProtoDir);
+      assert.equal(({}).dsafPolluted, undefined, "R101 A2-M1: top-level __proto__ must not pollute Object.prototype");
+      assert.equal(({}).nestedPolluted, undefined, "R101 A2-M1: nested __proto__ must not pollute Object.prototype");
+      assert.equal(Object.prototype.hasOwnProperty.call(Object.prototype, "dsafPolluted"), false);
+      assert.equal(Object.prototype.hasOwnProperty.call(Object.prototype, "$extends"), false);
+      assert.equal(r101ProtoRes.dtcg.blockingIssues.length, 0, `R101 A2-M1: expected 0 blockingIssues, got ${JSON.stringify(r101ProtoRes.dtcg.blockingIssues)}`);
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");
