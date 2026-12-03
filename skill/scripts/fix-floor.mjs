@@ -1317,12 +1317,15 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             const appUncovered = appOut.uncovered || (appOut.firstRemoval ? [appOut.firstRemoval] : []);
             const appRelStart = appBase - bodyOffset;
             const appRelEnd = appRelStart + sanAppText.length;
-            const testCandidateRepl = (remItem, replStr) => {
+            const testCandidateRepl = (remItem, replStr, { checkParentCss = true } = {}) => {
               const insOff = remItem.tokIdx + remItem.tokStr.length;
               const maskedReplStr = slice.isJsxStyle
                 ? maskTailwindQuotedContentPreservingLines(replStr, "_", true)
                 : maskAtApplyQuotedStringsPreservingLines(replStr, "_");
               const candAppText = cleanAppText.slice(0, insOff) + maskedReplStr + cleanAppText.slice(insOff);
+              const candOut = analyzeTailwindOutline(candAppText, afterApplyText, prevApplyText, { forceMainImportant: stmtImp });
+              if (candOut.uncovered.some((u) => u.tokIdx === remItem.tokIdx)) return false;
+              if (!checkParentCss) return true;
               const candStmt =
                 sanAppText.slice(0, insOff) +
                 maskAtApplyQuotedStringsPreservingLines(
@@ -1330,8 +1333,6 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                   "_"
                 ) +
                 sanAppText.slice(insOff);
-              const candOut = analyzeTailwindOutline(candAppText, afterApplyText, prevApplyText, { forceMainImportant: stmtImp });
-              if (candOut.uncovered.some((u) => u.tokIdx === remItem.tokIdx)) return false;
               const candBody = String(blk.body || "").slice(0, appRelStart) + candStmt + String(blk.body || "").slice(appRelEnd);
               const candBlk = { ...blk, body: candBody, _origBlk: blk };
               const candBorderSupp = isSelectorSafeForOutlineNone.getBorderSuppression
@@ -1467,20 +1468,25 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                   const ringRepl = ` ${ringDesc}`;
                   let chosenDesc = ringDesc;
                   let chosenRepl = ringRepl;
-                  if (!targetPref && !testCandidateRepl(rem, ringRepl)) {
+                  if (!testCandidateRepl(rem, ringRepl, { checkParentCss: !targetPref })) {
                     const usesV4TrailingImp = !stmtImp && rem.isImportant && /!$/.test(rawTokStr);
                     const impBefore = !stmtImp && rem.isImportant && !usesV4TrailingImp ? "!" : "";
                     const impAfter = usesV4TrailingImp ? "!" : "";
-                    const outlineDesc = `${condPref}${focusSeg}:${impBefore}outline-2${impAfter} ${condPref}${focusSeg}:${impBefore}outline-offset-2${impAfter}`;
+                    const outlineDesc =
+                      remInfo.focusTargetOrder === "before" && targetPref
+                        ? `${condPref}${focusSeg}:${targetPref}${impBefore}outline-2${impAfter} ${condPref}${focusSeg}:${targetPref}${impBefore}outline-offset-2${impAfter}`
+                        : `${condPref}${targetPref}${focusSeg}:${impBefore}outline-2${impAfter} ${condPref}${targetPref}${focusSeg}:${impBefore}outline-offset-2${impAfter}`;
                     const outlineRepl = ` ${outlineDesc}`;
-                    if (testCandidateRepl(rem, outlineRepl)) {
+                    if (testCandidateRepl(rem, outlineRepl, { checkParentCss: !targetPref })) {
                       chosenDesc = outlineDesc;
                       chosenRepl = outlineRepl;
                     } else {
                       skipped.push({
                         line: uLn,
                         ruleId: "dsaf/no-outline-none-naked",
-                        reason: `@apply ${rawTokStr} focus indicator is suppressed by CSS declarations — review focus ring manually`,
+                        reason: targetPref
+                          ? `@apply ${rawTokStr} focus indicator would remain suppressed — review focus ring manually`
+                          : `@apply ${rawTokStr} focus indicator is suppressed by CSS declarations — review focus ring manually`,
                       });
                       continue;
                     }
@@ -4171,6 +4177,50 @@ function runSelfTest() {
       const r91ValidOkTw = join(r72Dir, "r91-valid-ok.tsx");
       writeFileSync(r91ValidOkTw, 'export const Ok = () => <button className="data-[focus-visible]:outline-none data-[focus-visible]:ring-2" />;\n');
       assert.equal(planFloorFixes(r91ValidOkTw).filesPlanned, 0);
+
+      // R96 A3-M2: targetPref @apply candidates must still pass analyzeTailwindOutline (fallback to outline-2 or skip)
+      const r96Dir = join(scratch, "r96");
+      mkdirSync(r96Dir, { recursive: true });
+
+      const r96FallbackAfterCss = join(r96Dir, "r96-fallback-after.css");
+      writeFileSync(r96FallbackAfterCss, ".card { @apply *:outline-none *:focus-visible:[ring-color:transparent]; }\n");
+      const r96AfterPlan = applyFloorFixes(r96FallbackAfterCss, { dryRun: false });
+      assert.equal(r96AfterPlan.patchesApplied, 1, `R96 A3-M2 fallback-after edits: ${JSON.stringify(r96AfterPlan)}`);
+      const r96AfterTxt = readFileSync(r96FallbackAfterCss, "utf8");
+      assert.ok(r96AfterTxt.includes("*:focus-visible:outline-2 *:focus-visible:outline-offset-2"), `R96 A3-M2 fallback-after text: ${r96AfterTxt}`);
+      assert.equal(r96AfterPlan.afterFloor, 0, `R96 A3-M2 post-fix clean: ${r96AfterTxt}`);
+
+      const r96FallbackBeforeCss = join(r96Dir, "r96-fallback-before.css");
+      writeFileSync(r96FallbackBeforeCss, ".card { @apply focus-visible:*:outline-none focus-visible:*:[ring-color:transparent]; }\n");
+      const r96BeforePlan = applyFloorFixes(r96FallbackBeforeCss, { dryRun: false });
+      assert.equal(r96BeforePlan.patchesApplied, 1, `R96 A3-M2 fallback-before edits: ${JSON.stringify(r96BeforePlan)}`);
+      const r96BeforeTxt = readFileSync(r96FallbackBeforeCss, "utf8");
+      assert.ok(r96BeforeTxt.includes("focus-visible:*:outline-2 focus-visible:*:outline-offset-2"), `R96 A3-M2 fallback-before text: ${r96BeforeTxt}`);
+      assert.equal(r96BeforePlan.afterFloor, 0, `R96 A3-M2 before post-fix clean: ${r96BeforeTxt}`);
+
+      const r96SkipBothCss = join(r96Dir, "r96-skip-both.css");
+      const r96SkipBothOrig = ".card { @apply *:outline-none *:focus-visible:[ring-color:transparent] *:focus-visible:outline-transparent; }\n";
+      writeFileSync(r96SkipBothCss, r96SkipBothOrig);
+      const r96SkipPlan = applyFloorFixes(r96SkipBothCss, { dryRun: false });
+      assert.equal(r96SkipPlan.patchesApplied, 0, `R96 A3-M2 skip-both must not apply ineffective edit: ${JSON.stringify(r96SkipPlan)}`);
+      assert.ok((r96SkipPlan.manualSkipped || []).length >= 1, `R96 A3-M2 skip-both must report skipped: ${JSON.stringify(r96SkipPlan)}`);
+      assert.equal(readFileSync(r96SkipBothCss, "utf8"), r96SkipBothOrig);
+
+      const r96ChildFwCss = join(r96Dir, "r96-child-fw.css");
+      writeFileSync(r96ChildFwCss, ".card { @apply *:focus-within:outline-none; }\n");
+      const r96ChildFwPlan = applyFloorFixes(r96ChildFwCss, { dryRun: false });
+      assert.equal(r96ChildFwPlan.patchesApplied, 1);
+      const r96ChildFwTxt = readFileSync(r96ChildFwCss, "utf8");
+      assert.ok(r96ChildFwTxt.includes("*:focus-within:ring-2 *:focus-within:ring-offset-2"), `R96 A3-M2/M1 child-fw css: ${r96ChildFwTxt}`);
+      assert.equal(r96ChildFwPlan.afterFloor, 0);
+
+      const r96ChildFwTsx = join(r96Dir, "r96-child-fw.tsx");
+      writeFileSync(r96ChildFwTsx, 'export const Card = () => <div className="*:focus-within:outline-none"><input /></div>;\n');
+      const r96ChildFwTwPlan = applyFloorFixes(r96ChildFwTsx, { dryRun: false });
+      assert.equal(r96ChildFwTwPlan.patchesApplied, 1);
+      const r96ChildFwTwTxt = readFileSync(r96ChildFwTsx, "utf8");
+      assert.ok(r96ChildFwTwTxt.includes("*:focus-within:ring-2 *:focus-within:ring-offset-2"), `R96 A3-M2/M1 child-fw tsx: ${r96ChildFwTwTxt}`);
+      assert.equal(r96ChildFwTwPlan.afterFloor, 0);
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

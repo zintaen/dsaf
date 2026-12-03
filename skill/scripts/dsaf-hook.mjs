@@ -1668,6 +1668,8 @@ export function splitTailwindVariants(token) {
   const DATA_SELF_FOCUS_RE = /^data-(?:\[\s*(focus-visible|focused)(?:\s*=\s*(?:["']?true["']?))?\s*\]|(focus-visible|focused))$/i;
   let partIdx = -1;
   let selfFocusIdx = -1;
+  let fwFocusIdx = -1;
+  let hasFocusIdx = -1;
   let targetIdx = -1;
   let embeddedTargetFocus = false;
   let hasRawPrefix = null;
@@ -1676,6 +1678,7 @@ export function splitTailwindVariants(token) {
       condPrefixes.add(hasRawPrefix);
       hasInner = null;
       hasRawPrefix = null;
+      hasFocusIdx = -1;
       focusKind = null;
     }
   };
@@ -1708,6 +1711,7 @@ export function splitTailwindVariants(token) {
         demoteHasFocusToCond();
         if (!selfFocusKind) selfFocusKind = lv;
         if (!focusKind) focusKind = "focus-within";
+        if (fwFocusIdx === -1) fwFocusIdx = partIdx;
       }
     } else if (DATA_SELF_FOCUS_RE.test(v)) {
       const dfKind = lv.includes("focus-visible") ? "focus-visible" : "focus";
@@ -1753,6 +1757,7 @@ export function splitTailwindVariants(token) {
           focusKind = "has-focus";
           hasInner = hasM ? (hasM[1] ?? hasM[2]) : `:${hasShorthandM[1].toLowerCase()}`;
           hasRawPrefix = lv;
+          hasFocusIdx = partIdx;
         } else {
           condPrefixes.add(lv);
         }
@@ -1868,6 +1873,7 @@ export function splitTailwindVariants(token) {
             focusKind = "has-focus";
             hasInner = hasExt.hasFocusArgs.join(",");
             hasRawPrefix = lv;
+            hasFocusIdx = partIdx;
           } else {
             condPrefixes.add(lv);
           }
@@ -1887,6 +1893,7 @@ export function splitTailwindVariants(token) {
             if (innerHasFv) focusKind = "focus-visible";
             else if (!focusKind) focusKind = innerHasF ? "focus" : "focus-within";
             if ((innerHasFv || innerHasF) && relScope === null && selfFocusIdx === -1) selfFocusIdx = partIdx;
+            if (innerHasFw && relScope === null && fwFocusIdx === -1) fwFocusIdx = partIdx;
             const hasPureFocusBranch = splitTopLevelCommas(inner).some((br) => {
               const brNoAmp = br.trim().replace(/^&+/, "").trim();
               const unwrapped = unwrapOuterIsWhereLoop(brNoAmp);
@@ -1916,10 +1923,18 @@ export function splitTailwindVariants(token) {
       }
     }
   }
+  const effectiveFocusIdx =
+    selfFocusIdx !== -1
+      ? selfFocusIdx
+      : focusKind === "focus-within"
+      ? fwFocusIdx
+      : focusKind === "has-focus"
+      ? hasFocusIdx
+      : -1;
   const focusTargetOrder = embeddedTargetFocus
     ? "after"
-    : selfFocusIdx !== -1 && targetIdx !== -1
-    ? selfFocusIdx < targetIdx
+    : effectiveFocusIdx !== -1 && targetIdx !== -1
+    ? effectiveFocusIdx < targetIdx
       ? "before"
       : "after"
     : null;
@@ -3071,9 +3086,16 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
       wrapperMatch =
         rep.targetPrefixes.size === 0 &&
         (rep.focusKind === "focus-within" || (rep.focusKind === "has-focus" && hasArgCoversTargets(rep.hasInner, rem.targetPrefixes)));
+      const sameTargetFocusOk =
+        rem.focusKind === "has-focus"
+          ? rep.focusKind === "focus-within" || (rep.focusKind === "has-focus" && hasInnerCoversHasInner(rep.hasInner, rem.hasInner))
+          : rem.focusKind === "focus-within"
+          ? rem.focusTargetOrder === "before" || rem.relScope !== null
+            ? rep.focusKind === "focus-within"
+            : rep.focusKind !== "has-focus"
+          : rep.focusKind !== "has-focus";
       const sameTargetMatch =
-        rep.focusKind !== "focus-within" &&
-        rep.focusKind !== "has-focus" &&
+        sameTargetFocusOk &&
         sameSet(rep.targetPrefixes, rem.targetPrefixes) &&
         (rem.focusTargetOrder ? rep.focusTargetOrder === rem.focusTargetOrder : rep.focusTargetOrder !== "before");
       if (!wrapperMatch && !sameTargetMatch) return false;
@@ -17885,6 +17907,31 @@ function runSelfTest() {
       ]) {
         const res = scanUiContent(`<button className="${cls}">x</button>\n`, `r95-m2-${label}.tsx`, { tier: "floor" });
         assert.equal(res.counts.floor, expFloor, `R95 A3-M2 (${label}): ${JSON.stringify(res.active)}`);
+      }
+
+      // R96 A3-M1: target-prefixed focus-within and has-[...focus...] pairing & order
+      for (const [label, cls, expFloor] of [
+        ["child focus-within ok", "*:focus-within:outline-none *:focus-within:ring-2", 0],
+        ["before focus-within ok", "focus-within:*:outline-none focus-within:*:ring-2", 0],
+        ["child has-focus ok", "*:has-[input:focus]:outline-none *:has-[input:focus]:ring-2", 0],
+        ["child has-focus-visible ok", "*:has-[input:focus]:outline-none *:has-[input:focus-visible]:ring-2", 0],
+        ["child has-focus -> focus-within ok", "*:has-[input:focus]:outline-none *:focus-within:ring-2", 0],
+        ["before has-focus ok", "has-[input:focus]:*:outline-none has-[input:focus]:*:ring-2", 0],
+        ["before has-focus -> focus-within ok", "has-[input:focus]:*:outline-none focus-within:*:ring-2", 0],
+        ["child outline-none -> child focus-within ok", "*:outline-none *:focus-within:ring-2", 0],
+        ["group focus-within target ok", "group-focus-within:*:outline-none group-focus-within:*:ring-2", 0],
+        ["group has-focus -> group focus-within target ok", "group-has-[input:focus]:*:outline-none group-focus-within:*:ring-2", 0],
+        ["child outline-none -> before focus-within bad", "*:outline-none focus-within:*:ring-2", 1],
+        ["child outline-none -> narrower child has-focus bad", "*:outline-none *:has-[input:focus]:ring-2", 1],
+        ["mismatched focusTargetOrder focus-within bad", "focus-within:*:outline-none *:focus-within:ring-2", 1],
+        ["before focus-within -> before focus-visible bad", "focus-within:*:outline-none focus-visible:*:ring-2", 1],
+        ["group focus-within -> group focus-visible bad", "group-focus-within:*:outline-none group-focus-visible:*:ring-2", 1],
+        ["narrower has inner target bad", "*:has-[:focus]:outline-none *:has-[input:focus-visible]:ring-2", 1],
+        ["child has-focus -> child focus-visible bad", "*:has-[input:focus]:outline-none *:focus-visible:ring-2", 1],
+        ["mismatched focusTargetOrder has-focus bad", "has-[input:focus]:*:outline-none *:has-[input:focus]:ring-2", 1],
+      ]) {
+        const res = scanUiContent(`<div className="${cls}"><input /></div>\n`, `r96-m1-${label}.tsx`, { tier: "floor" });
+        assert.equal(res.counts.floor, expFloor, `R96 A3-M1 (${label}): ${JSON.stringify(res.active)}`);
       }
     }
 

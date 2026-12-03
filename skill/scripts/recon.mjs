@@ -187,6 +187,21 @@ function collectFiles(rootDir, maxFiles = 3500) {
     const r = relative(normCmp(rootReal), normCmp(candReal));
     return r === "" || (r !== ".." && !r.startsWith(`..${sep}`) && !isAbsolute(r));
   };
+  const isExcludedRelPath = (relPosix, targetIsDir, { isSymlinkTarget = false } = {}) => {
+    if (!relPosix) return false;
+    if (/(^|\/)(ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)(\/|$)/i.test(relPosix)) return true;
+    const segs = relPosix.split("/").filter(Boolean);
+    for (let i = 0; i < segs.length; i++) {
+      const seg = segs[i];
+      if (SKIP_DIRS.has(seg)) return true;
+      const segIsDir = i < segs.length - 1 || targetIsDir;
+      if (segIsDir && seg.startsWith(".") && seg !== ".storybook") {
+        if (isSymlinkTarget && (seg === ".pnpm-store" || seg === ".pnpm")) continue;
+        return true;
+      }
+    }
+    return false;
+  };
   const visitedDirs = new Set([normCmp(rootReal)]);
   while (queue.length > 0 && files.length < maxFiles) {
     const dir = queue.shift();
@@ -211,13 +226,15 @@ function collectFiles(rootDir, maxFiles = 3500) {
           const st = statSync(full);
           isFile = st.isFile();
           isDir = st.isDirectory();
+          const realRel = relative(rootReal, symReal).replace(/\\/g, "/");
+          if (isExcludedRelPath(realRel, isDir, { isSymlinkTarget: true })) continue;
         } catch {
           continue;
         }
       }
       if (isDir && entry.name.startsWith(".") && entry.name !== ".storybook") continue;
       const rel = relative(rootDir, full).replace(/\\/g, "/");
-      if (/(^|\/)(ios\/App\/App\/public|android\/app\/src\/main\/assets\/public)\//i.test(rel)) continue;
+      if (isExcludedRelPath(rel, isDir)) continue;
       if (isFile) {
         files.push(full);
       } else if (isDir) {
@@ -1582,6 +1599,38 @@ function runSelfTest() {
         { dtcg: true, valid: true },
         "R91 A2-M1: real DTCG token file with local $schema and 'properties' token group must still be detected"
       );
+    }
+
+    // R96 A3-L1: symlinks resolving into SKIP_DIRS, hidden dot-dirs (except .storybook), or mobile public dirs must be excluded
+    {
+      const r96SymDir = join(scratch, "r96-symlinks");
+      mkdirSync(join(r96SymDir, "node_modules/fake-pkg"), { recursive: true });
+      mkdirSync(join(r96SymDir, ".git"), { recursive: true });
+      mkdirSync(join(r96SymDir, ".secret-dir"), { recursive: true });
+      mkdirSync(join(r96SymDir, "ios/App/App/public"), { recursive: true });
+      mkdirSync(join(r96SymDir, ".storybook"), { recursive: true });
+      mkdirSync(join(r96SymDir, "src"), { recursive: true });
+      writeFileSync(join(r96SymDir, "node_modules/fake-pkg/tokens.json"), JSON.stringify({ color: { bg: { $value: "#fff" } } }));
+      writeFileSync(join(r96SymDir, ".git/tokens.json"), JSON.stringify({ color: { git: { $value: "#000" } } }));
+      writeFileSync(join(r96SymDir, ".secret-dir/hidden.css"), ":root { --secret: #123; }\n");
+      writeFileSync(join(r96SymDir, "ios/App/App/public/bundle.css"), ".a { color: red; }\n");
+      writeFileSync(join(r96SymDir, ".storybook/main.ts"), "export default {};\n");
+      writeFileSync(join(r96SymDir, ".env.local"), "STRIPE_KEY=test\n");
+      writeFileSync(join(r96SymDir, "src/App.tsx"), "export function App() { return <main />; }\n");
+      symlinkSync(join(r96SymDir, "node_modules"), join(r96SymDir, "vendor-nm"), "dir");
+      symlinkSync(join(r96SymDir, "node_modules/fake-pkg/tokens.json"), join(r96SymDir, "src/leak.json"), "file");
+      symlinkSync(join(r96SymDir, ".git"), join(r96SymDir, "git-alias"), "dir");
+      symlinkSync(join(r96SymDir, ".secret-dir"), join(r96SymDir, "hidden-alias"), "dir");
+      symlinkSync(join(r96SymDir, ".secret-dir/hidden.css"), join(r96SymDir, "src/hidden-file.css"), "file");
+      symlinkSync(join(r96SymDir, "ios/App/App/public"), join(r96SymDir, "mob-alias"), "dir");
+      symlinkSync(join(r96SymDir, ".storybook"), join(r96SymDir, "sb-alias"), "dir");
+
+      const r96Res = analyzeDirectory(r96SymDir);
+      assert.equal(r96Res.counts.tokenJsonFiles, 0, `R96 A3-L1: symlinked node_modules/.git tokens must be excluded: ${JSON.stringify(r96Res)}`);
+      assert.equal(r96Res.counts.styleFiles, 0, `R96 A3-L1: symlinked hidden/mobile css must be excluded: ${JSON.stringify(r96Res)}`);
+      assert.ok(r96Res.counts.stories >= 1 && r96Res.samples.stories.some((f) => f.includes(".storybook/main.ts")), `R96 A3-L1: .storybook must remain included: ${JSON.stringify(r96Res)}`);
+      assert.ok(r96Res.samples.envFiles.includes(".env.local"), `R96 A3-L1: root .env.local must remain discovered: ${JSON.stringify(r96Res.samples.envFiles)}`);
+      assert.ok(!r96Res.samples.tokenFiles.some((f) => f.includes("leak") || f.includes("hidden")), `R96 A3-L1 sample leaks: ${JSON.stringify(r96Res.samples.tokenFiles)}`);
     }
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");
