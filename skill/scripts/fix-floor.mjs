@@ -979,6 +979,8 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       );
     const normBaseKeyWithWrappers = (sel, includeWhere = false) => normBaseKey(stripFocusWrappers(sel, includeWhere));
     const sliceBlkSet = new Set(blocks);
+    const unfixedAtApplySet = opts.unfixedAtApplyBlocks instanceof Set ? opts.unfixedAtApplyBlocks : null;
+    const blockSliceMeta = opts.blockSliceMeta instanceof Map ? opts.blockSliceMeta : null;
     const isBlockUnfixableOutlineRemoval = (other) => {
       if (!other || other.inKeyframes || hasDirectPatched(other)) return false;
       const oRem = findOutlineRemovals(other.body);
@@ -988,23 +990,39 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       const oSupp = isSelectorSafeForOutlineNone.getBorderSuppression ? isSelectorSafeForOutlineNone.getBorderSuppression(oEff, other) : {};
       if (hasVisibleFocusIndicator(other.body, oEff, oSupp) || isSelectorSafeForOutlineNone(oEff, other)) return false;
       if (externalBlockSet.has(other)) return true;
+      if (unfixedAtApplySet?.has(other)) return true;
       if (oRem.length === 0 && oApp.length > 0) {
         return oApp.some((o) => o.isImportant) || !sliceBlkSet.has(other);
       }
+      const oMeta = sliceBlkSet.has(other)
+        ? { sliceText, baseOffset, isJsxStyle: Boolean(opts.isJsxStyle), jsStringSpans: opts.jsStringSpans || [] }
+        : blockSliceMeta?.get(other) || null;
       const oRawBrs = splitTopLevelCommas(
-        sliceBlkSet.has(other) ? sliceText.slice(other.selectorStart, other.bodyStart - 1).trim() : String(other.selector || "").trim()
+        oMeta ? oMeta.sliceText.slice(other.selectorStart, other.bodyStart - 1).trim() : String(other.selector || "").trim()
       )
         .map((rb) => rb.trim())
         .filter(Boolean);
       if (oRawBrs.length === 0 || oRawBrs.some((b) => !isSimpleFocusSelector(b))) return true;
-      if (!sliceBlkSet.has(other)) return oRem.some((o) => o.isImportant);
-      const oBodyStartAbs = baseOffset + other.bodyStart;
-      const oBodyEndAbs = baseOffset + other.bodyEnd;
-      const oCleanSpan = sliceText.slice(other.selectorStart, other.bodyStart - 1);
+      if (!oMeta) return oRem.some((o) => o.isImportant);
+      const oBodyStartAbs = oMeta.baseOffset + other.bodyStart;
+      const oBodyEndAbs = oMeta.baseOffset + other.bodyEnd;
+      const oCleanSpan = oMeta.sliceText.slice(other.selectorStart, other.bodyStart - 1);
       const oLead = oCleanSpan.length - oCleanSpan.trimStart().length;
       const oTrail = oCleanSpan.length - oCleanSpan.trimEnd().length;
-      if (/\/\*|\/\//.test(raw.slice(baseOffset + other.selectorStart + oLead, oBodyStartAbs - 1 - oTrail))) return true;
+      const oRawSel = raw.slice(oMeta.baseOffset + other.selectorStart + oLead, oBodyStartAbs - 1 - oTrail);
+      if (/\/\*|\/\//.test(oRawSel)) return true;
+      if (
+        oMeta.isJsxStyle &&
+        (hasJsxSelectorDynamicInterp(raw, oMeta.baseOffset, other, oLead, oMeta.jsStringSpans) || /\\["']/.test(oRawSel))
+      ) {
+        return true;
+      }
       const oResBrs = splitTopLevelCommas(oEff).map((rb) => rb.trim()).filter(Boolean);
+      if (oResBrs.length > 0 && oResBrs.every(isDirectFocusVisibleBranch)) {
+        // Fixable direct :focus-visible rules are already recorded in directPatchedFvBody
+        // by preScanDirectPatchedFvBlocks (and return false above via hasDirectPatched(other)).
+        return true;
+      }
       const oSumRes = oResBrs.reduce((acc, rb) => acc + countFocusOutsideNot(rb), 0);
       const oSumRaw = oRawBrs.reduce((acc, rb) => acc + countFocusOutsideNot(rb), 0);
       if (
@@ -1014,7 +1032,7 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       ) {
         return true;
       }
-      if (oRawBrs.some((br) => !isGuardedFocusBranch(br) && hasFocusOutsideNot(br) && /(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(br)))) {
+      if (oRawBrs.some((br) => /(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(br))) || oRawBrs.every(isGuardedFocusBranch)) {
         return true;
       }
       const oBodyChars = other.body.split("");
@@ -1025,7 +1043,7 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
           if (oBodyChars[k] !== "\n") oBodyChars[k] = " ";
         }
       }
-      const oHasDyn = Boolean(opts.isJsxStyle) && /\$\{/.test(raw.slice(oBodyStartAbs, oBodyEndAbs));
+      const oHasDyn = oMeta.isJsxStyle && /\$\{/.test(raw.slice(oBodyStartAbs, oBodyEndAbs));
       const oHasOther =
         oBodyChars.join("").trim().length > 0 || (typeof other.fullBody === "string" && other.fullBody !== other.body) || oHasDyn;
       if ((oRem.some((o) => o.isImportant) || oApp.some((o) => o.isImportant)) && (oHasOther || oRawBrs.some((b) => !hasFocusOutsideNot(b)))) {
@@ -1065,27 +1083,51 @@ function buildFocusReplacementEdits(sliceText, raw, baseOffset, activeOutlineLin
       });
       continue;
     }
-    const isFvBlockedByUnfixableOverride = (fvSel) =>
-      allCandidateBlocks.some((other) => {
-        if (other === blk || !conditionsCover(other, blk) || !isBlockPersistentOutlineOverride(other)) return false;
-        const layerCmp = compareCascadeLayerOrder(other, blk);
-        const otherOrder = getBlockOrder(other);
-        const otherHasImp = hasAnyImportantOutlineRemoval(other.body);
-        const isLaterSameLayer =
-          layerCmp === 0 &&
-          !externalBlockSet.has(other) &&
-          otherOrder !== null &&
-          blkOrder !== null &&
-          otherOrder > blkOrder;
-        if (!otherHasImp && layerCmp <= 0 && !isLaterSameLayer) return false;
-        const includeWhere = layerCmp > 0 || otherHasImp;
-        const fvBases = new Set(resolvedTargetsForFv(fvSel).map((t) => normBaseKeyWithWrappers(t, includeWhere)).filter(Boolean));
-        return splitTopLevelCommas(other.resolvedSelector || other.selector || "").some((ob) => {
-          if (/(?<!\\):not\([^)]*:focus-visible[^)]*\)/i.test(ob)) return false;
-          if (!fvBases.has(normBaseKeyWithWrappers(ob, includeWhere))) return false;
-          return otherHasImp || layerCmp > 0 || /(?<!\\):focus(?:-visible|-within)?(?![a-z-])/i.test(stripNotPseudo(ob));
-        });
+    const persistentOverrideSet = new Set(
+      allCandidateBlocks.filter(
+        (other) => other !== blk && conditionsCover(other, blk) && isBlockPersistentOutlineOverride(other)
+      )
+    );
+    const getSynthOverrideChecker = (synthBlk) => {
+      const mappedDoc = docCandidateBlocks.map((b) => {
+        if (b === blk) return b;
+        if (hasDirectPatched(b)) return { ...b, body: getDirectPatchedBody(b) };
+        if (persistentOverrideSet.has(b)) return b;
+        const bEff = b.resolvedSelector || b.selector || "";
+        return hasVisibleFocusIndicator(b.body, bEff) ? b : { ...b, body: "" };
       });
+      mappedDoc.push(synthBlk);
+      return createFocusSafetyChecker(mappedDoc, extBlocksArr);
+    };
+    const isFvBlockedByUnfixableOverride = (fvSel) => {
+      if (persistentOverrideSet.size === 0) return false;
+      const synthOrder = blkOrder !== null ? blkOrder + 0.5 : 0.5;
+      const synthBody = "outline: 2px solid var(--focus, currentColor); outline-offset: 2px;";
+      for (const fvTarget of resolvedTargetsForFv(fvSel)) {
+        const synthBlk = {
+          ...blk,
+          selector: fvTarget,
+          resolvedSelector: fvTarget,
+          body: synthBody,
+          fullBody: synthBody,
+          docBodyStart: synthOrder,
+          bodyStart: synthOrder,
+        };
+        delete synthBlk._origBlk;
+        const synthChecker = getSynthOverrideChecker(synthBlk);
+        const synthSupp = synthChecker.getBorderSuppression
+          ? synthChecker.getBorderSuppression(fvTarget, synthBlk, blk)
+          : {};
+        const synthVis = hasVisibleFocusIndicator(synthBody, fvTarget, {
+          ...synthSupp,
+          suppressedProps: synthSupp.extraOutlineSuppressedProps || [],
+          importantSuppressedProps: synthSupp.extraOutlineImportantSuppressedProps || [],
+          outlineUnrecoverable: Boolean(synthSupp.extraOutlineUnrecoverable),
+        });
+        if (!synthVis) return true;
+      }
+      return false;
+    };
     const unblockedMissingFv = missingFv.filter((fvSel) => !isFvBlockedByUnfixableOverride(fvSel));
     if (!canRewriteSelector && missingFv.length > 0 && unblockedMissingFv.length < missingFv.length) {
       skipped.push({
@@ -1256,6 +1298,16 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   const scopedFocusState = createFocusReplacementState(edits, unscopedFocusState);
   unscopedFocusState.preScanned = true;
   scopedFocusState.preScanned = true;
+  const blockSliceMeta = new Map();
+  for (const { slice, cssBlocks } of parsedSlices) {
+    const meta = {
+      sliceText: slice.text,
+      baseOffset: slice.baseOffset,
+      isJsxStyle: Boolean(slice.isJsxStyle),
+      jsStringSpans: slice.jsStringSpans || [],
+    };
+    for (const b of cssBlocks) blockSliceMeta.set(b, meta);
+  }
   if (outLines.size > 0) {
     for (const { slice, cssBlocks } of parsedSlices) {
       const targetState = slice.isScoped ? scopedFocusState : unscopedFocusState;
@@ -1281,6 +1333,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
 
   for (const { slice, cssBlocks } of parsedSlices) {
     const isSelectorSafeForOutlineNone = slice.isScoped ? scopedChecker : unscopedChecker;
+    const unfixedAtApplyBlocks = new Set();
 
     for (const blk of cssBlocks) {
       const effSel = blk.resolvedSelector || blk.selector;
@@ -1537,6 +1590,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                   const rawTokStr = rawAppText.slice(rem.tokIdx, rem.tokIdx + rem.tokStr.length);
                   const remInfo = splitTailwindVariants(rem.tokStr);
                   if (remInfo.targetPrefixes.size > 0 && [...remInfo.targetPrefixes].some((tp) => tp.startsWith("["))) {
+                    unfixedAtApplyBlocks.add(blk);
                     skipped.push({
                       line: uLn,
                       ruleId: "dsaf/no-outline-none-naked",
@@ -1609,6 +1663,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                   });
                   if (conflictingRingTok) {
                     const conflictingIsShadow = /^(?:shadow-none|shadow-\[|\[box-shadow:)/i.test(getTwUtilityPart(conflictingRingTok));
+                    unfixedAtApplyBlocks.add(blk);
                     skipped.push({
                       line: uLn,
                       ruleId: "dsaf/no-outline-none-naked",
@@ -1630,6 +1685,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                       chosenDesc = outlineDesc;
                       chosenRepl = outlineRepl;
                     } else {
+                      unfixedAtApplyBlocks.add(blk);
                       skipped.push({
                         line: uLn,
                         ruleId: "dsaf/no-outline-none-naked",
@@ -1694,6 +1750,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                     summary: `Pair @apply ${rawTokStr} with ${winningDesc}`,
                   });
                 } else {
+                  unfixedAtApplyBlocks.add(blk);
                   skipped.push({
                     line: firstLn,
                     ruleId: "dsaf/no-outline-none-naked",
@@ -1716,6 +1773,8 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
         isSingleLineJsString: Boolean(slice.isSingleLineJsString),
         jsStringSpans: slice.jsStringSpans || [],
         isJsxStyle: Boolean(slice.isJsxStyle),
+        unfixedAtApplyBlocks,
+        blockSliceMeta,
       });
       edits.push(...fPlan.edits);
       skipped.push(...fPlan.skipped);
@@ -4649,6 +4708,36 @@ function runSelfTest() {
         r107CombOut.trim(),
         '<div className="[&.open:has(+input:focus)]:outline-none [&.open:has(+input:focus)]:ring-2 [&.open:has(+input:focus)]:ring-offset-2" />'
       );
+    }
+
+    // R109 A3-1 (isBlockUnfixableOutlineRemoval alignment with unfixable @apply, split :focus/:focus-visible, and JSX dynamic/escaped selectors & bodies)
+    {
+      for (const [fn, src] of [
+        ["r109-apply-conflict.css", ".btn { color: red; outline: none; }\n.btn:focus-visible { @apply outline-none ring-0; }\n"],
+        ["r109-split-focus-fv.css", ".btn { color: red; outline: none; }\n.btn:focus, .btn:focus-visible { outline: none; }\n"],
+        ["r109-dyn-outline.tsx", 'export const C = ({ w }) => <style jsx>{`\n  .btn { color: red; outline: none; }\n  .btn:focus-visible { outline: ${w} solid transparent; }\n`}</style>;\n'],
+        ["r109-dyn-sel.tsx", 'export const C = ({ c }) => <style jsx>{`\n  .btn { color: red; outline: none; }\n  .btn:focus-visible, .${c}:focus-visible { outline: none; }\n`}</style>;\n'],
+        ["r109-escaped-sel.tsx", 'export const C = () => <style jsx>{`\n  .btn { color: red; outline: none; }\n  .btn[data-x=\\"a\\"]:focus-visible { outline: none; }\n`}</style>;\n'],
+        ["r109-escaped-sel-comma.tsx", 'export const C = () => <style jsx>{`\n  .btn { color: red; outline: none; }\n  .btn:focus-visible, .other[data-x=\\"a\\"]:focus-visible { outline: none; }\n`}</style>;\n'],
+      ]) {
+        const fp = join(scratch, fn);
+        writeFileSync(fp, src);
+        const r1 = applyFloorFixes(fp, { dryRun: false, dsCss: false });
+        assert.equal(r1.patchesApplied, 0, `R109 (${fn}) must not emit dead fallback rule`);
+        assert.equal(r1.beforeFloor, 2, `R109 (${fn}) beforeFloor must be 2`);
+        assert.equal(r1.afterFloor, 2, `R109 (${fn}) afterFloor must stay 2`);
+        assert.equal(r1.manualSkipped.length, 2, `R109 (${fn}) must skip both rules manually`);
+        assert.equal(readFileSync(fp, "utf8"), src, `R109 (${fn}) file contents must remain unchanged`);
+        const r2 = applyFloorFixes(fp, { dryRun: false, dsCss: false });
+        assert.equal(r2.patchesApplied, 0, `R109 (${fn}) second run must stay idempotent`);
+      }
+
+      const r109FixableApply = join(scratch, "r109-apply-fixable.css");
+      writeFileSync(r109FixableApply, ".btn { color: red; outline: none; }\n.btn:focus-visible { @apply outline-none; }\n");
+      const r109FixRes = applyFloorFixes(r109FixableApply, { dryRun: false, dsCss: false });
+      assert.equal(r109FixRes.beforeFloor, 2, "R109 positive control beforeFloor must be 2");
+      assert.equal(r109FixRes.afterFloor, 0, "R109 positive control afterFloor must drop to 0");
+      assert.equal(r109FixRes.manualSkipped.length, 0, "R109 positive control must have no manual skips");
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

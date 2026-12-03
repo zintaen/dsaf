@@ -250,7 +250,6 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
     while (j < limit) {
       const c = src[j];
       if (attrQ) {
-        if (c === "\\" && j + 1 < limit) { j += quotedEscLen(src, j, limit); continue; }
         if (c === attrQ) attrQ = null;
         j++;
         continue;
@@ -1590,7 +1589,7 @@ function findOpenHtmlAttrQuote(candBody) {
   for (let k = 0; k < candBody.length; k++) {
     const c = candBody[k];
     if (attrQ) {
-      if (c === "\\" && k + 1 < candBody.length) {
+      if (brace > 0 && c === "\\" && k + 1 < candBody.length) {
         k++;
         continue;
       }
@@ -3110,13 +3109,29 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
               hasUnclosedJsInCand = true;
             }
           }
-          const openAttrQ = findOpenHtmlAttrQuote(candBody);
+          const openAttrQ = !isUnambiguousJsRegexStart ? findOpenHtmlAttrQuote(candBody) : null;
           const attrQClose = openAttrQ ? restAfterSlash.indexOf(openAttrQ) : -1;
-          const isHtmlAttrUrlSlash =
+          let isHtmlAttrUrlSlash = false;
+          if (
             openAttrQ !== null &&
             attrQClose !== -1 &&
             (restAfterSlash.indexOf(">", attrQClose + 1) !== -1 ||
-              /^\s*\}?(?:\s+[A-Za-z_:]|\s*$)/.test(restAfterSlash.slice(attrQClose + 1)));
+              /^\s*\}?(?:\s+[A-Za-z_:]|\s*$)/.test(restAfterSlash.slice(attrQClose + 1)))
+          ) {
+            const afterFlagsAttr = restAfterSlash.replace(/^[dgimsuvy]+(?![A-Za-z0-9_$])/, "");
+            const looksLikeJsRegexTail = /^\s*(?:\.[A-Za-z_$]|&&|\|\||\?\?|[;,)\]}]|\/\/|\/\*|$)/.test(afterFlagsAttr);
+            let aqCount = 0;
+            for (let ri = 0; ri < afterFlagsAttr.length; ri++) {
+              const rc2 = afterFlagsAttr[ri];
+              if (rc2 === "\\" && ri + 1 < afterFlagsAttr.length) {
+                ri++;
+                continue;
+              }
+              if (aqCount % 2 === 0 && rc2 === "/" && (afterFlagsAttr[ri + 1] === "/" || afterFlagsAttr[ri + 1] === "*")) break;
+              if (rc2 === openAttrQ) aqCount++;
+            }
+            isHtmlAttrUrlSlash = !(looksLikeJsRegexTail && aqCount % 2 === 0);
+          }
           const allHtmlComments = sawHtmlCommentStart && sawHtmlCommentEnd ? [...candBody.matchAll(/<!--([\s\S]*?)-->/g)] : [];
           const looksLikeHtmlCommentRegex =
             allHtmlComments.length > 0 &&
@@ -14086,6 +14101,66 @@ function runSelfTest() {
         assert.ok(line.startsWith("::error "), `R108 A4-3: GitHub Floor annotation must use ::error (${line})`);
         assert.match(line, /\[FLOOR\]/, `R108 A4-3: GitHub Floor annotation must include [FLOOR] (${line})`);
       }
+    }
+
+    // R109 regression tests (Area 4: HTML-attr slash regex gating + literal backslash in scanSimpleJsxTagEnd attrs)
+    {
+      const r109RegexIgSrc =
+        'const ok = /<div\\s+class="/.test(html) ? "<a>" : "<b>"; // dsaf-ignore dsaf/hardcoded-color -- valid brand fallback\nconst c = "#ff00aa";\n';
+      assert.doesNotMatch(
+        stripCommentsPreservingLines(r109RegexIgSrc, { filePath: "a.ts" }),
+        /valid brand fallback/,
+        "R109 A4-1: unambiguous JS regex matching HTML attr prefix must not suppress trailing comment"
+      );
+      const r109RegexIg = parseInlineIgnores(r109RegexIgSrc, { filePath: "a.ts" });
+      assert.equal(r109RegexIg.length, 1, "R109 A4-1: trailing dsaf-ignore after /<div\\s+class=\"/ must be parsed");
+
+      const r109RegexTruncSrc = 'const re = /<div\\s+class="/; const hint = "/* >";\nexport const c = "#ff00aa";\n';
+      assert.match(
+        stripCommentsPreservingLines(r109RegexTruncSrc, { filePath: "a.ts" }),
+        /export const c = "#ff00aa";/,
+        "R109 A4-1: /<div\\s+class=\"/ before string containing /* > must not swallow remainder of file"
+      );
+
+      assert.doesNotMatch(
+        stripCommentsPreservingLines(
+          'function f() { /<div\\s+class="/.test(html) ? "<a>" : "<b>"; // strip-me\n}\n',
+          { filePath: "a.ts" }
+        ),
+        /strip-me/,
+        "R109 A4-1: statement-start regex /<div\\s+class=\"/.test(...) must still strip trailing comment"
+      );
+
+      const r109HtmlLinkOut = stripCommentsPreservingLines(
+        'export const L = ({ a }: { a: number }) => <div>{a} / <a href="/.well-known">W</a></div>; // strip-me\n',
+        { filePath: "A.tsx" }
+      );
+      assert.doesNotMatch(r109HtmlLinkOut, /strip-me/, "R109 A4-1 negative: real JSX <a href=\"/.well-known\"> must strip trailing comment");
+      assert.match(r109HtmlLinkOut, /\/\.well-known/, "R109 A4-1 negative: real JSX <a href=\"/.well-known\"> path must stay intact");
+
+      const r109BalInput = '{(<span title="\\" />)! // c\n / fn("a / b")}';
+      assert.equal(
+        findBalancedDelimEndSimple(r109BalInput, 0, "{", "}", true),
+        r109BalInput.length - 1,
+        "R109 A4-2: trailing backslash in JSX string attr must not escape closing quote in findBalancedDelimEndSimple"
+      );
+      const r109BsIgSrc =
+        'export const A = () => <div>{(<span title="\\" />)! // dsaf-ignore dsaf/hardcoded-color -- valid brand fallback\n  / fn("a / b")}</div>;\n';
+      assert.doesNotMatch(
+        stripCommentsPreservingLines(r109BsIgSrc, { filePath: "A.tsx" }),
+        /valid brand fallback/,
+        "R109 A4-2: comment after (<span title=\"\\\" />)! must still be stripped"
+      );
+      assert.equal(
+        parseInlineIgnores(r109BsIgSrc, { filePath: "A.tsx" }).length,
+        1,
+        "R109 A4-2: dsaf-ignore after (<span title=\"\\\" />)! must be parsed"
+      );
+      const r109BsSvgSrc =
+        'const x = (<span title="\\" />)! // comment\n  / fn(`a / b`);\nexport const Icon = () => <svg><path fill="#ff00aa" /></svg>;\n';
+      const r109Tags = scanMarkupContexts(r109BsSvgSrc, { filePath: "A.tsx" }).openTags.map((t) => t.tag);
+      assert.ok(r109Tags.includes("svg") && r109Tags.includes("path"), `R109 A4-2: expected svg & path tags, got ${r109Tags}`);
+      assert.equal(findSvgBlockRanges(r109BsSvgSrc, { filePath: "A.tsx" }).length, 1, "R109 A4-2: trailing <svg> must be preserved");
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");
