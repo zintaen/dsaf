@@ -5004,12 +5004,32 @@ async function runSelfTest() {
         "R71 #5: auditShellContract pins cleanup must compare boolean 'on' state so init.pins===null does not toggle pins on"
       );
     }
+    // R100 A2-L6: formatRuntimeTargetLabel must strip ?query and #hash before taking file:// basename
+    {
+      const fileIndexHref = pathToFileURL(join(scratch, "app/index.html")).href;
+      const filePageHref = pathToFileURL(join(scratch, "app/page.html")).href;
+      assert.equal(formatRuntimeTargetLabel(fileIndexHref), "index.html");
+      assert.equal(formatRuntimeTargetLabel(`${fileIndexHref}?next=https://a/b`), "index.html");
+      assert.equal(formatRuntimeTargetLabel(`${fileIndexHref}#tab/1`), "index.html");
+      assert.equal(formatRuntimeTargetLabel(`${filePageHref}?v=1`), "page.html");
+      assert.equal(formatRuntimeTargetLabel("https://example.com/a?x=1/2"), "https://example.com/a?x=1/2");
+    }
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
 
   console.log("AUDIT_RUNTIME_SELF_TEST_PASSED (APCA-W3 0.1.9 + WCAG 2.2 + keyboard map + Storybook + routes + CDP/RTL/320-1920 + N-of-1)");
   return 0;
+}
+
+function formatRuntimeTargetLabel(target, isCdpAttached = false, pageUrl = "") {
+  if (isCdpAttached) return pageUrl || "cdp-attached";
+  const s = String(target || "");
+  if (/^data:/i.test(s)) return s.length > 64 ? `${s.slice(0, 61)}...` : s;
+  const pathOnly = s.split(/[?#]/)[0];
+  if (/^file:\/\//i.test(s)) return basename(pathOnly);
+  if (/^https?:\/\//i.test(s)) return s;
+  return basename(pathOnly);
 }
 
 async function hideConsentOverlays(page) {
@@ -5413,15 +5433,9 @@ async function main() {
         }
         const hiddenOverlaysCount = (args.live || isCdpAttached) && !args.noHideOverlays ? await hideConsentOverlays(page) : 0;
 
-        const targetPathOnly = String(target || "").split("?")[0];
+        const targetPathOnly = String(target || "").split(/[?#]/)[0];
         const fileRes = {
-          file: isCdpAttached
-            ? page.url() || "cdp-attached"
-            : /^data:/i.test(target)
-            ? (target.length > 64 ? `${target.slice(0, 61)}...` : target)
-            : /^(?:https?|file):\/\//i.test(target)
-            ? target.replace(new RegExp(`^${"file"}:\\/\\/\\/.*\\/`), "")
-            : basename(targetPathOnly),
+          file: formatRuntimeTargetLabel(target, isCdpAttached, page.url()),
           sourcePath: !isCdpAttached && !/^(?:https?|data|file):/i.test(target) ? resolve(targetPathOnly) : null,
           pageErrors,
           hiddenOverlaysCount,

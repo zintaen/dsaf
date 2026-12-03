@@ -5297,6 +5297,83 @@ export function isDynamicColorFnMatchTokenized(m, rawSource, options = {}) {
         continue;
       }
     }
+    if ((ch === '"' || ch === "'") && !/\S/.test(m.text[i])) {
+      let pd = 0;
+      let bd = 0;
+      let cd = 0;
+      let innerQ = null;
+      let reopenIdx = -1;
+      let k = i + 1;
+      while (k < rawSlice.length && !/\S/.test(m.text[k])) {
+        const rc = rawSlice[k];
+        if (innerQ) {
+          if (rc === "\\" && k + 1 < rawSlice.length) {
+            k += 2;
+            continue;
+          }
+          if (rc === innerQ || (innerQ !== "`" && rc === "\n")) innerQ = null;
+          k++;
+          continue;
+        }
+        if (rc === "/" && rawSlice[k + 1] === "*") {
+          const ce = rawSlice.indexOf("*/", k + 2);
+          if (ce === -1) break;
+          k = ce + 2;
+          continue;
+        }
+        if (rc === "/" && rawSlice[k + 1] === "/") {
+          const nl = rawSlice.indexOf("\n", k + 2);
+          if (nl === -1) break;
+          k = nl + 1;
+          continue;
+        }
+        if (pd === 0 && bd === 0 && cd === 0 && (rc === '"' || rc === "'" || rc === "`")) {
+          reopenIdx = k;
+          break;
+        }
+        if (rc === '"' || rc === "'" || rc === "`") {
+          innerQ = rc;
+        } else if (rc === "(") {
+          pd++;
+        } else if (rc === ")") {
+          if (pd === 0) break;
+          pd--;
+        } else if (rc === "[") {
+          bd++;
+        } else if (rc === "]") {
+          if (bd === 0) break;
+          bd--;
+        } else if (rc === "{") {
+          cd++;
+        } else if (rc === "}") {
+          if (cd === 0) break;
+          cd--;
+        }
+        k++;
+      }
+      if (reopenIdx > i) {
+        const between = rawSlice.slice(i + 1, reopenIdx).trim();
+        const pm = /^\+(?!\+)([\s\S]+?)(?<!\+)\+$/.exec(between);
+        if (pm) {
+          const rawExprBody = pm[1].trim();
+          let exprStripped = rawExprBody;
+          while (exprStripped.startsWith("(") && findBalancedDelimEndSimple(exprStripped, 0, "(", ")", allowJsx) === exprStripped.length - 1) {
+            exprStripped = exprStripped.slice(1, -1).trim();
+          }
+          if (!exprStripped) {
+            hydrated += m.text.slice(i, reopenIdx + 1);
+          } else if (/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)%?$/.test(exprStripped)) {
+            hydrated += ` ${exprStripped} `;
+          } else {
+            hydrated += " var(--_) ";
+            changed = true;
+          }
+          display += rawSlice.slice(i, reopenIdx + 1);
+          i = reopenIdx + 1;
+          continue;
+        }
+      }
+    }
     hydrated += m.text[i];
     display += m.text[i];
     i++;
@@ -18161,6 +18238,27 @@ function runSelfTest() {
         "outline-none focus-visible:outline-[var(--focus-color)]",
       ]) {
         assert.equal(analyzeTailwindOutline(badCls).naked, true, `R99 A3-M1 negative: '${badCls}' must still flag naked`);
+      }
+
+      // R100 A3-M2: '+'-concatenated dynamic color functions in JS/TSX/Vue must match template-literal parity
+      for (const [label, fn, src] of [
+        ["tsx rgb var", "r100-a.tsx", 'export const X = ({ r }: any) => <div style={{ color: "rgb(" + r + ", 0, 0)" }} />;'],
+        ["vue hsl var", "r100-b.vue", '<template><div :style="{ color: \'hsl(\' + h + \', 50%, 50%)\' }"></div></template>'],
+        ["tsx oklch var", "r100-c.tsx", 'export const X = ({ l }: any) => <div style={{ color: "oklch(" + l + " 0.2 240)" }} />;'],
+        ["tsx multi-var oklch", "r100-d.tsx", 'export const X = ({ l, c }: any) => <div style={{ color: "oklch(" + l + " " + c + " 240)" }} />;'],
+        ["tsx color-mix var", "r100-e.tsx", 'export const X = ({ tok }: any) => <div style={{ color: "color-mix(in srgb, " + tok + ", transparent)" }} />;'],
+      ]) {
+        const res = scanUiContent(src, fn, { tier: "reflex" });
+        assert.equal(res.active.length, 0, `R100 A3-M2 safe (${label}): ${JSON.stringify(res.active)}`);
+      }
+      for (const [label, fn, src] of [
+        ["static split rgb", "r100-bad1.tsx", 'export const Bad = () => <div style={{ color: "rgb(255, " + "0, 0)" }} />;'],
+        ["static numeric hsl", "r100-bad2.tsx", 'export const Bad = () => <div style={{ color: "hsl(" + 210 + ", 50%, 50%)" }} />;'],
+        ["static alpha rgba", "r100-bad3.tsx", 'export const Bad = ({ alpha }: any) => <div style={{ color: "rgba(255, 0, 0, " + alpha + ")" }} />;'],
+        ["static branch color-mix", "r100-bad4.tsx", 'export const Bad = ({ tok }: any) => <div style={{ color: "color-mix(in srgb, " + tok + ", rgb(255, 0, 0))" }} />;'],
+      ]) {
+        const res = scanUiContent(src, fn, { tier: "reflex" });
+        assert.equal(res.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 1, `R100 A3-M2 bad (${label}): ${JSON.stringify(res.active)}`);
       }
     }
 

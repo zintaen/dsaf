@@ -5946,7 +5946,7 @@ export function scanTarget(targetPath, options = {}) {
           rawCssAttrAndCallRanges.push({ start: valStart, end: valStart + val.length, isTemplate: false, isJsString: false });
         }
       }
-      for (const sm of linePreservingNonVar.matchAll(/(?<![a-zA-Z0-9_-])(style|sx|css)\s*=\s*\{/gi)) {
+      for (const sm of linePreservingNonVar.matchAll(/(?<![a-zA-Z0-9_:-])(style|sx|css)\s*=\s*\{/gi)) {
         const attrName = sm[1];
         if (/^(?:style|sx|css)$/i.test(attrName) && attrName !== attrName.toLowerCase()) continue;
         if (!isRealOpenTagAttrPos(nvCtxForRanges, sm.index)) continue;
@@ -6328,7 +6328,7 @@ export function scanTarget(targetPath, options = {}) {
       }
       const jsSpacingSurface = jsChars.join("");
       const styleSpans = [];
-      for (const sm of jsSpacingSurface.matchAll(/(?<![a-zA-Z0-9_-])(?:style|sx|css)\s*=\s*\{/g)) {
+      for (const sm of jsSpacingSurface.matchAll(/(?<![a-zA-Z0-9_:-])(?:style|sx|css)\s*=\s*\{/g)) {
         if (!isRealOpenTagAttrPos(spacingMarkupCtx, sm.index)) continue;
         const openB = jsSpacingSurface.indexOf("{", sm.index);
         const closeB = findBalIdx(jsSpacingSurface, openB, "{", "}", jsSpacingSurface.length, allowJsxFile);
@@ -11201,10 +11201,98 @@ function runSelfTest() {
       assert.equal(r99Res.drift.hardcodedColorHits, 1, `R99 A2-L2: expected 1 hardcodedColorHits for template style, got ${JSON.stringify(r99Res.drift)}`);
     }
 
+    // R100 A2-M1/M2/L1 & A3-M2 parity: Svelte use:style/use:css exclusion, --out/--sarif collision, CLI flag-value/conflict validation, '+'-concat parity
+    {
+      const r100Dir = join(scratch, "r100-parity");
+      mkdirSync(r100Dir, { recursive: true });
+      writeFileSync(
+        join(r100Dir, "UseDirective.svelte"),
+        '<div use:style={{ padding: "13px" }} use:css={{ margin: "13px" }}>hi</div>\n',
+        "utf8"
+      );
+      const r100UseRes = scanTarget(r100Dir);
+      assert.equal(r100UseRes.drift.offGridSpacingHits, 0, `R100 A2-M1: use:style/use:css must not trigger offGridSpacingHits: ${JSON.stringify(r100UseRes.ciFindings.active)}`);
+
+      writeFileSync(join(r100Dir, "RealStyle.svelte"), '<div style={{ padding: "13px" }}>hi</div>\n', "utf8");
+      const r100RealRes = scanTarget(r100Dir);
+      assert.equal(r100RealRes.drift.offGridSpacingHits, 1, `R100 A2-M1: real braced style={{ padding: "13px" }} must flag: ${JSON.stringify(r100RealRes.drift)}`);
+
+      const r100ConcatDir = join(scratch, "r100-concat");
+      mkdirSync(r100ConcatDir, { recursive: true });
+      writeFileSync(
+        join(r100ConcatDir, "Concat.tsx"),
+        [
+          'export const Ok = ({ r }: any) => <div style={{ color: "rgb(" + r + ", 0, 0)" }} />;',
+          'export const Bad1 = () => <div style={{ color: "rgb(255, " + "0, 0)" }} />;',
+          'export const Bad2 = ({ alpha }: any) => <div style={{ color: "rgba(255, 0, 0, " + alpha + ")" }} />;',
+          "",
+        ].join("\n"),
+        "utf8"
+      );
+      const r100ConcatRes = scanTarget(r100ConcatDir);
+      assert.equal(
+        r100ConcatRes.drift.hardcodedColorHits,
+        2,
+        `R100 concat parity: expected 2 hardcodedColorHits, got ${JSON.stringify(r100ConcatRes.ciFindings.active)}`
+      );
+
+      const tokSelfPath = fileURLToPath(import.meta.url);
+      const colFile = join(r100Dir, "collision.json");
+      const colRes = spawnSync(process.execPath, [tokSelfPath, r100Dir, "--out", colFile, "--sarif", colFile], { encoding: "utf8" });
+      assert.equal(colRes.status, 2, `R100 A2-M2: --out/--sarif same path must exit 2: ${colRes.stderr}`);
+      assert.equal(existsSync(colFile), false, "R100 A2-M2: failing collision check must not write output");
+
+      const colAlias = join(r100Dir, "sub/../collision.json");
+      const colAliasRes = spawnSync(process.execPath, [tokSelfPath, r100Dir, "--out", colFile, "--sarif", colAlias], { encoding: "utf8" });
+      assert.equal(colAliasRes.status, 2, "R100 A2-M2: normalized --out/--sarif alias must exit 2");
+
+      if (process.platform === "darwin" || process.platform === "win32") {
+        const colCase = join(r100Dir, "COLLISION.JSON");
+        const colCaseRes = spawnSync(process.execPath, [tokSelfPath, r100Dir, "--out", colFile, "--sarif", colCase], { encoding: "utf8" });
+        assert.equal(colCaseRes.status, 2, "R100 A2-M2: case-variant --out/--sarif collision must exit 2");
+      }
+
+      for (const badCliArgs of [
+        [r100Dir, "--out=--json"],
+        [r100Dir, "--out=-h"],
+        [r100Dir, "--sarif=--json"],
+        [r100Dir, "--scope=--json"],
+        [r100Dir, "--format=--json"],
+        ["--json"],
+        [r100Dir, "--json", "--github"],
+        [r100Dir, "--format", "sarif", "--json"],
+        [r100Dir, "--format", "json", "--github"],
+      ]) {
+        const res = spawnSync(process.execPath, [tokSelfPath, ...badCliArgs], { encoding: "utf8" });
+        assert.equal(res.status, 2, `R100 A2-L1: '${badCliArgs.join(" ")}' must exit 2`);
+      }
+      assert.equal(existsSync(resolve("--json")), false, "R100 A2-L1: --out=--json must not create literal '--json' file");
+      assert.equal(existsSync(resolve("-h")), false, "R100 A2-L1: --out=-h must not create literal '-h' file");
+    }
+
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");
     return 0;
   } finally {
     rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+function canonOutputPath(rawPath) {
+  const ci = process.platform === "darwin" || process.platform === "win32";
+  const normCase = (p) => (ci ? p.toLowerCase() : p);
+  const abs = resolve(rawPath);
+  const tail = [];
+  let probe = abs;
+  while (true) {
+    try {
+      const rp = (realpathSync.native || realpathSync)(probe);
+      return normCase(tail.length > 0 ? join(rp, ...tail) : rp);
+    } catch {
+      const parent = dirname(probe);
+      if (parent === probe) return normCase(abs);
+      tail.unshift(basename(probe));
+      probe = parent;
+    }
   }
 }
 
@@ -11241,6 +11329,14 @@ function main() {
   if (values["self-test"]) {
     process.exit(runSelfTest());
   }
+  const selectedOutputs = [];
+  if (values.format !== undefined) selectedOutputs.push(`--format=${values.format}`);
+  if (values.json) selectedOutputs.push("--json");
+  if (values.github) selectedOutputs.push("--github");
+  if (selectedOutputs.length > 1) {
+    console.error(`Error: conflicting output format flags (${selectedOutputs.join(", ")}). Choose only one stdout format.`);
+    process.exit(2);
+  }
   const cleanFmt = values.format !== undefined ? String(values.format).toLowerCase() : null;
   if (cleanFmt !== null && cleanFmt !== "json" && cleanFmt !== "sarif") {
     console.error(`Error: invalid --format '${values.format}'. Expected json|sarif.`);
@@ -11255,6 +11351,22 @@ function main() {
     console.error("Error: non-empty <dir-or-tokens-json> is required unless --self-test is passed.");
     process.exit(2);
   }
+  const assertNotFlagValue = (val, flagName) => {
+    const trimmed = String(val ?? "").trim();
+    if (trimmed.startsWith("--") || trimmed === "-h") {
+      console.error(`Error: invalid value '${val}' for ${flagName} (looks like a CLI flag; provide an explicit value instead).`);
+      process.exit(2);
+    }
+  };
+  for (const [k, flag] of [
+    ["out", "--out"],
+    ["sarif", "--sarif"],
+    ["scope", "--scope"],
+    ["format", "--format"],
+  ]) {
+    if (values[k] !== undefined) assertNotFlagValue(values[k], flag);
+  }
+  assertNotFlagValue(target, "<target>");
   const absCliTarget = resolve(target);
   if (!existsSync(absCliTarget)) {
     console.error(`Error: Path not found: ${absCliTarget}`);
@@ -11272,6 +11384,10 @@ function main() {
       console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
       process.exit(2);
     }
+  }
+  if (values.out && values.sarif && canonOutputPath(values.out) === canonOutputPath(values.sarif)) {
+    console.error("Error: --out and --sarif cannot resolve to the same file.");
+    process.exit(2);
   }
   if (values.scope !== undefined) {
     if (!values.scope.trim()) {

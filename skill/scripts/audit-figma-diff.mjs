@@ -1495,6 +1495,13 @@ function propagateModeAffectedTokens(out, aliases, composites) {
     }
     return null;
   };
+  const containsLightDarkFn = (val, seen = new Set()) => {
+    if (typeof val === "string") return /\blight-dark\s*\(/i.test(val);
+    if (!val || typeof val !== "object" || seen.has(val)) return false;
+    seen.add(val);
+    if (Array.isArray(val)) return val.some((item) => containsLightDarkFn(item, seen));
+    return Object.values(val).some((item) => containsLightDarkFn(item, seen));
+  };
   const modeAffectedCanons = new Map();
   for (const mp of allModePrefixes) {
     const set = new Set();
@@ -1511,7 +1518,7 @@ function propagateModeAffectedTokens(out, aliases, composites) {
         }
       }
       for (const [k, rawComp] of composites.entries()) {
-        if (!hasExplicitModeKey(k) && typeof rawComp === "string" && /\blight-dark\s*\(/i.test(rawComp)) {
+        if (!hasExplicitModeKey(k) && containsLightDarkFn(rawComp)) {
           set.add(canonKey(k));
         }
       }
@@ -2331,7 +2338,11 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
 }
 
 export function loadFigmaVariables(figmaPath) {
-  const raw = JSON.parse(readFileSync(resolve(figmaPath), "utf8"));
+  const absFigma = resolve(figmaPath);
+  const raw = JSON.parse(readFileSync(absFigma, "utf8"));
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error(`Invalid Figma variables JSON '${absFigma}': must be a JSON object.`);
+  }
   const out = new Map();
   const aliases = new Map();
   const composites = new Map();
@@ -3196,36 +3207,37 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
       throw new Error(`Invalid tokens JSON '${abs}': must be a JSON object.`);
     }
     if (json.schema && String(json.schema).startsWith("dsaf-tokens/")) {
+      const targetStr = typeof json.target === "string" && json.target.trim() ? json.target : null;
       let targetStat = null;
-      if (json.target && existsSync(json.target)) {
+      if (targetStr && existsSync(targetStr)) {
         try {
-          targetStat = statSync(json.target);
+          targetStat = statSync(targetStr);
         } catch {
           targetStat = null;
         }
       }
       if (targetStat?.isDirectory()) {
-        scanDir(json.target);
-      } else if (targetStat?.isFile() && !canonExcludes.has(canonFsPath(json.target))) {
-        const tLow = String(json.target).toLowerCase();
+        scanDir(targetStr);
+      } else if (targetStat?.isFile() && !canonExcludes.has(canonFsPath(targetStr))) {
+        const tLow = targetStr.toLowerCase();
         if (tLow.endsWith(".json")) {
           try {
-            const parsedTarget = JSON.parse(readFileSync(json.target, "utf8"));
+            const parsedTarget = JSON.parse(readFileSync(targetStr, "utf8"));
             if (!(typeof parsedTarget?.schema === "string" && parsedTarget.schema.startsWith("dsaf-"))) {
-              queueTokenJson(parsedTarget, basename(json.target), json.target);
+              queueTokenJson(parsedTarget, basename(targetStr), targetStr);
             }
           } catch {}
         } else if (tLow.endsWith(".css") || tLow.endsWith(".scss")) {
           try {
-            cssTexts.push(readFileSync(json.target, "utf8"));
+            cssTexts.push(readFileSync(targetStr, "utf8"));
           } catch {}
         }
       }
       if (Array.isArray(json.dtcgFiles)) {
         const manifestBase = targetStat?.isDirectory()
-          ? json.target
+          ? targetStr
           : targetStat?.isFile()
-          ? dirname(json.target)
+          ? dirname(targetStr)
           : dirname(abs);
         let manifestBaseReal = null;
         try {
@@ -3234,8 +3246,8 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
           manifestBaseReal = null;
         }
         for (const df of json.dtcgFiles) {
-          if (!manifestBaseReal) continue;
-          const p = resolve(manifestBase, String(df.file || ""));
+          if (!manifestBaseReal || !df || typeof df !== "object" || typeof df.file !== "string" || !df.file.trim()) continue;
+          const p = resolve(manifestBase, df.file);
           if (!existsSync(p)) continue;
           let realP;
           try {
@@ -4831,7 +4843,7 @@ export function renderMarkdown(res) {
   const isTwoVertexFigma = statusStr.startsWith("2-vertex") && !isDefinedToShipped;
   const mdCodeSpan = (raw, inTable = false) => {
     let text = String(raw ?? "").replace(/\r?\n+/g, " ");
-    if (inTable) text = text.replace(/\|/g, "\\|");
+    if (inTable) text = text.replace(/\\/g, "\\\\").replace(/\|/g, "\\|");
     const runs = text.match(/`+/g);
     const fence = "`".repeat(runs ? Math.max(...runs.map((r) => r.length)) + 1 : 1);
     const pad = text.startsWith("`") || text.endsWith("`") || (text.startsWith(" ") && text.endsWith(" ") && text.trim().length > 0);
@@ -8526,6 +8538,97 @@ function runSelfTest() {
       assert.equal(r98OkCmp.shippedSummary.shippedDriftCount, 0);
     }
 
+    // R100 A2-L2/L3/L4/L5: mdCodeSpan escaping, malformed JSON/manifest guards, composite light-dark mode propagation, and CLI validation
+    {
+      const r100Dir = join(scratch, "r100-diff-checks");
+      mkdirSync(r100Dir, { recursive: true });
+      const mdOut = renderMarkdown({
+        triangulationStatus: "2-vertex",
+        summary: { figmaVariables: 1, matchedCount: 0, valueDriftCount: 1, designOnlyCount: 0, codeOnlyCount: 0, triangulationCoveragePct: 0 },
+        valueDrift: [{ key: "foo", figmaValue: "a\\|b", definedValue: "c" }],
+        designOnlyTokens: [],
+      });
+      assert.ok(mdOut.includes("`a\\\\\\|b`"), `R100 A2-L3: expected escaped backslash+pipe in GFM table: ${mdOut}`);
+
+      for (const [label, payload] of [
+        ["null", "null"],
+        ["array", "[]"],
+        ["string", '"str"'],
+      ]) {
+        const badFig = join(r100Dir, `bad-fig-${label}.json`);
+        writeFileSync(badFig, payload);
+        assert.throws(() => loadFigmaVariables(badFig), /must be a JSON object/i, `R100 A2-L4: ${label} root must reject cleanly`);
+      }
+
+      const badManifest = join(r100Dir, "bad-manifest.json");
+      writeFileSync(
+        badManifest,
+        JSON.stringify({
+          schema: "dsaf-tokens/2",
+          target: 123,
+          dtcgFiles: [null, 42, { file: "" }],
+        })
+      );
+      const manifestLoaded = loadDefinedTokens(badManifest);
+      assert.equal(manifestLoaded.size, 0, "R100 A2-L4: malformed manifest fields must not throw TypeError/ERR_INVALID_ARG_TYPE");
+
+      const r100CompTok = join(r100Dir, "comp-tokens.json");
+      writeFileSync(
+        r100CompTok,
+        JSON.stringify({
+          spacing: { px: { $type: "dimension", $value: "1px" } },
+          border: {
+            base: {
+              $type: "border",
+              $value: { color: "light-dark(#ffffff, #000000)", width: "{spacing.px}", style: "solid" },
+            },
+          },
+          card: { border: { $value: "{border.base}" } },
+        })
+      );
+      const r100CompRt = join(r100Dir, "comp-rt.json");
+      writeFileSync(
+        r100CompRt,
+        JSON.stringify({
+          files: [{ computedVars: { "--light-card-border": "1px solid #ffffff" } }],
+        })
+      );
+      const r100CompCmp = compareDefinedToShipped({ tokensArg: r100CompTok, runtimePath: r100CompRt });
+      assert.equal(
+        (r100CompCmp.definedNotShipped || []).some((k) => k === "card.border"),
+        false,
+        `R100 A2-L5: light-dark() inside composite border must propagate to card.border: ${JSON.stringify(r100CompCmp)}`
+      );
+
+      const r100OkFig = join(r100Dir, "ok-fig.json");
+      writeFileSync(r100OkFig, JSON.stringify({ "color/primary": "#1d4ed8" }));
+      const r100OkCss = join(r100Dir, "ok-tokens.css");
+      writeFileSync(r100OkCss, ":root { --ds-color-primary: #1d4ed8; }\n");
+      const fdSelfPath = fileURLToPath(import.meta.url);
+      const okPrefRes = spawnSync(
+        process.execPath,
+        [fdSelfPath, "--tokens", r100OkCss, "--figma", r100OkFig, "--prefix=--ds-", "--json"],
+        { encoding: "utf8" }
+      );
+      assert.equal(okPrefRes.status, 0, `R100 A2-L2: --prefix=--ds- must succeed: ${okPrefRes.stderr}`);
+      assert.equal(JSON.parse(okPrefRes.stdout).summary.matchedCount, 1);
+
+      for (const badCliArgs of [
+        ["--tokens", r100OkCss, "--figma", r100OkFig, "--out=--json"],
+        ["--tokens", r100OkCss, "--figma", r100OkFig, "--out=-h"],
+        ["--tokens", r100OkCss, "--figma", r100OkFig, "--prefix=-h"],
+        ["--tokens", r100OkCss, "--figma", r100OkFig, "--prefix=--json"],
+        ["--tokens", r100OkCss, "--figma", r100OkFig, "--prefix=--format"],
+        ["--tokens", r100OkCss, "--figma", r100OkFig, "--json", "--format", "markdown"],
+        ["--tokens", r100OkCss, "--figma", r100OkFig, "--json", "--format", "json"],
+      ]) {
+        const res = spawnSync(process.execPath, [fdSelfPath, ...badCliArgs], { encoding: "utf8" });
+        assert.equal(res.status, 2, `R100 A2-L2: '${badCliArgs.join(" ")}' must exit 2: ${res.stderr}`);
+      }
+      assert.equal(existsSync(resolve("--json")), false, "R100 A2-L2: --out=--json must not create literal '--json' file");
+      assert.equal(existsSync(resolve("-h")), false, "R100 A2-L2: --out=-h must not create literal '-h' file");
+    }
+
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");
     return 0;
   } finally {
@@ -8533,22 +8636,25 @@ function runSelfTest() {
   }
 }
 
+const FIGMA_DIFF_CLI_OPTIONS = {
+  figma: { type: "string" },
+  tokens: { type: "string" },
+  prefix: { type: "string" },
+  "code-connect": { type: "string" },
+  runtime: { type: "string" },
+  format: { type: "string" },
+  json: { type: "boolean", default: false },
+  out: { type: "string" },
+  "self-test": { type: "boolean", default: false },
+  help: { type: "boolean", short: "h", default: false },
+};
+const FIGMA_DIFF_CLI_FLAGS = new Set(["-h", ...Object.keys(FIGMA_DIFF_CLI_OPTIONS).map((k) => `--${k}`)]);
+
 function main() {
   let values;
   try {
     ({ values } = parseArgs({
-      options: {
-        figma: { type: "string" },
-        tokens: { type: "string" },
-        prefix: { type: "string" },
-        "code-connect": { type: "string" },
-        runtime: { type: "string" },
-        format: { type: "string", default: "json" },
-        json: { type: "boolean", default: false },
-        out: { type: "string" },
-        "self-test": { type: "boolean", default: false },
-        help: { type: "boolean", short: "h", default: false },
-      },
+      options: FIGMA_DIFF_CLI_OPTIONS,
     }));
   } catch (err) {
     console.error(`ERROR: ${err.message || err}`);
@@ -8563,10 +8669,31 @@ function main() {
   }
   if (values["self-test"]) process.exit(runSelfTest());
 
-  const cleanFmt = String(values.format || "").toLowerCase();
+  if (values.format !== undefined && values.json) {
+    console.error(`Error: conflicting output format flags (--format=${values.format}, --json). Choose only one output format.`);
+    process.exit(2);
+  }
+  const cleanFmt = String(values.format ?? "json").toLowerCase();
   if (cleanFmt !== "json" && cleanFmt !== "markdown") {
     console.error(`Error: invalid --format '${values.format}'. Expected json|markdown.`);
     process.exit(2);
+  }
+  const assertNotFlagValue = (val, flagName) => {
+    const trimmed = String(val ?? "").trim();
+    if (trimmed.startsWith("--") || trimmed === "-h") {
+      console.error(`Error: invalid value '${val}' for ${flagName} (looks like a CLI flag; provide an explicit value instead).`);
+      process.exit(2);
+    }
+  };
+  for (const [k, flag] of [
+    ["figma", "--figma"],
+    ["tokens", "--tokens"],
+    ["code-connect", "--code-connect"],
+    ["runtime", "--runtime"],
+    ["format", "--format"],
+    ["out", "--out"],
+  ]) {
+    if (values[k] !== undefined) assertNotFlagValue(values[k], flag);
   }
   if (!values.tokens || !values.tokens.trim()) {
     console.error("Error: non-empty --tokens is required unless --self-test is passed.");
@@ -8584,9 +8711,17 @@ function main() {
     console.error("Error: --code-connect <dir> cannot be empty or whitespace-only.");
     process.exit(2);
   }
-  if (values.prefix !== undefined && !values.prefix.trim()) {
-    console.error("Error: --prefix <str> cannot be empty or whitespace-only.");
-    process.exit(2);
+  if (values.prefix !== undefined) {
+    const trimmedPrefix = values.prefix.trim();
+    if (!trimmedPrefix) {
+      console.error("Error: --prefix <str> cannot be empty or whitespace-only.");
+      process.exit(2);
+    }
+    const flagHead = trimmedPrefix.split("=")[0];
+    if (FIGMA_DIFF_CLI_FLAGS.has(flagHead) || trimmedPrefix === "--" || trimmedPrefix === "-h") {
+      console.error(`Error: invalid value '${values.prefix}' for --prefix (looks like a CLI flag; provide an explicit value instead).`);
+      process.exit(2);
+    }
   }
   if (!values.figma && !values.runtime) {
     console.error("Error: --tokens together with --figma or --runtime is required unless --self-test is passed.");

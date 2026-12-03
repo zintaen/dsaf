@@ -2079,6 +2079,7 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
   let lastSig = "";
   const parenStack = [];
   let inRawTag = null;
+  let rawTagCloseStart = -1;
   let rawTagCloseEnd = -1;
   let i = 0;
   let fmFenceEnd = -1;
@@ -2120,6 +2121,7 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
       tagRes.tag === "script"
         ? findScriptCloseRaw(rawSrc, bodyStartPos)
         : findStyleCloseRaw(rawSrc, bodyStartPos, isScssRaw, allowJsxStyle);
+    rawTagCloseStart = closeInfo ? closeInfo.closeStart : -1;
     rawTagCloseEnd = closeInfo ? closeInfo.closeEnd : -1;
     return false;
   };
@@ -2146,6 +2148,7 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
         }
         i = rawTagCloseEnd;
         inRawTag = null;
+        rawTagCloseStart = -1;
         rawTagCloseEnd = -1;
         lastSig = ">";
         continue;
@@ -2415,6 +2418,13 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
   isInOpenMarkup.inStyleTag = (pos) => {
     getPartialAt(pos);
     return inRawTag === "style";
+  };
+  isInOpenMarkup.rawTagCloseStartAt = (pos) => {
+    getPartialAt(pos);
+    if (inRawTag && rawTagCloseStart !== -1 && pos < rawTagCloseStart) return rawTagCloseStart;
+    const sjInfo = activeScriptJsx();
+    if (sjInfo && sjInfo.frame.closeStart !== -1 && pos < sjInfo.frame.closeStart) return sjInfo.frame.closeStart;
+    return -1;
   };
   isInOpenMarkup.allowJsxAt = (pos) => {
     getPartialAt(pos);
@@ -2816,7 +2826,11 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
           continue;
         }
         const end = s.indexOf("\n", i + 2);
-        const stop = end === -1 ? s.length : end;
+        let stop = end === -1 ? s.length : end;
+        const rawCloseStart = isInOpenMarkupAt.rawTagCloseStartAt?.(i) ?? -1;
+        if (rawCloseStart !== -1 && rawCloseStart < stop) {
+          stop = rawCloseStart;
+        }
         if (collectTokens) {
           tokens.push({ kind: "line", text: s.slice(i, stop).replace(/\r$/, ""), start: i, end: stop });
         }
@@ -5171,11 +5185,29 @@ export function maskCssUrlsPreservingLines(src, options = {}) {
  * JSX `style={{ ... }}` / Vue `:style="..."` string literals, and `styled`/`css` template literals
  * excluding `${...}` JS expressions) while preserving exact character offsets and newlines.
  */
+function matchInlineRawCloseInLineComment(s, slashIdx, closeRe) {
+  const eol = s.indexOf("\n", slashIdx + 2);
+  const lineEnd = eol === -1 ? s.length : eol;
+  const closeInLine = closeRe.exec(s.slice(slashIdx + 2, lineEnd));
+  let immediate = null;
+  let fallback = null;
+  if (closeInLine) {
+    const closeStart = slashIdx + 2 + closeInLine.index;
+    const closeEnd = closeStart + closeInLine[0].length;
+    const afterClose = s.slice(closeEnd, lineEnd);
+    const hit = { closeStart, closeEnd };
+    if (/^\s*(?:$|<!--|<[A-Za-z/!])/.test(afterClose)) immediate = hit;
+    else fallback = hit;
+  }
+  return { immediate, fallback, eol };
+}
+
 export function findScriptCloseRaw(src, bodyStart, allowJsx = false) {
   const s = String(src || "");
   let i = bodyStart;
   let q = null;
   let lastSig = "";
+  let fallbackClose = null;
   const ctxStack = [];
   const parenStack = [];
   const topFrame = () => (ctxStack.length > 0 ? ctxStack[ctxStack.length - 1] : null);
@@ -5227,7 +5259,7 @@ export function findScriptCloseRaw(src, bodyStart, allowJsx = false) {
       }
       if (ch === "<" && s.startsWith("<!--", i)) {
         const ce = s.indexOf("-->", i + 4);
-        if (ce === -1) return null;
+        if (ce === -1) return fallbackClose;
         i = ce + 3;
         lastSig = ">";
         continue;
@@ -5261,14 +5293,16 @@ export function findScriptCloseRaw(src, bodyStart, allowJsx = false) {
     }
     if (ch === "/" && next === "*") {
       const ce = s.indexOf("*/", i + 2);
-      if (ce === -1) return null;
+      if (ce === -1) return fallbackClose;
       i = ce + 2;
       continue;
     }
     if (ch === "/" && next === "/") {
-      const eol = s.indexOf("\n", i + 2);
-      if (eol === -1) return null;
-      i = eol + 1;
+      const lcHit = matchInlineRawCloseInLineComment(s, i, /<\/script\s*>/i);
+      if (lcHit.immediate) return lcHit.immediate;
+      if (lcHit.fallback && !fallbackClose) fallbackClose = lcHit.fallback;
+      if (lcHit.eol === -1) return fallbackClose;
+      i = lcHit.eol + 1;
       continue;
     }
     if (ch === "/") {
@@ -5347,7 +5381,7 @@ export function findScriptCloseRaw(src, bodyStart, allowJsx = false) {
     }
     i++;
   }
-  return null;
+  return fallbackClose;
 }
 
 export function findStyleCloseRaw(src, bodyStart, isScss = false, isJsxStyle = undefined) {
@@ -5357,6 +5391,7 @@ export function findStyleCloseRaw(src, bodyStart, isScss = false, isJsxStyle = u
   const effJsxStyle = (isJsxStyle === undefined || Boolean(isJsxStyle)) && s[firstNonWs] === "{";
   let i = bodyStart;
   let q = null;
+  let fallbackClose = null;
   while (i < s.length) {
     const ch = s[i];
     const next = s[i + 1];
@@ -5378,7 +5413,7 @@ export function findStyleCloseRaw(src, bodyStart, isScss = false, isJsxStyle = u
     }
     if (ch === "/" && next === "*") {
       const ce = s.indexOf("*/", i + 2);
-      if (ce === -1) return null;
+      if (ce === -1) return fallbackClose;
       i = ce + 2;
       continue;
     }
@@ -5448,9 +5483,11 @@ export function findStyleCloseRaw(src, bodyStart, isScss = false, isJsxStyle = u
         i += 2;
         continue;
       }
-      const eol = s.indexOf("\n", i + 2);
-      if (eol === -1) return null;
-      i = eol + 1;
+      const lcHit = matchInlineRawCloseInLineComment(s, i, /<\/style\s*>/i);
+      if (lcHit.immediate) return lcHit.immediate;
+      if (lcHit.fallback && !fallbackClose) fallbackClose = lcHit.fallback;
+      if (lcHit.eol === -1) return fallbackClose;
+      i = lcHit.eol + 1;
       continue;
     }
     if (ch === "\\") {
@@ -5468,7 +5505,7 @@ export function findStyleCloseRaw(src, bodyStart, isScss = false, isJsxStyle = u
     }
     i++;
   }
-  return null;
+  return fallbackClose;
 }
 
 function collectHtmlPropValSpansFromObj(objBody, baseOff) {
@@ -9234,10 +9271,8 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
     const severity = tier === "floor" ? "error" : rawSev || meta?.defaultLevel || "warning";
     const norm = { ...f, ruleId, file: f.file || filePath, tier, severity };
 
-    const matchingDir = directives.find((d) =>
-      d.isInline
-        ? d.ruleId === norm.ruleId && (d.line === norm.line || d.targetLine === norm.line)
-        : d.ruleId === norm.ruleId && ((norm.line >= d.line && norm.line <= d.endLine) || d.targetLine === norm.line)
+    const matchingDir = directives.find(
+      (d) => d.ruleId === norm.ruleId && ((norm.line >= d.line && norm.line <= d.endLine) || d.targetLine === norm.line)
     );
 
     if (!matchingDir) {
@@ -9291,6 +9326,10 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
       if (evaluatedRules && Object.prototype.hasOwnProperty.call(RULE_CATALOG, d.ruleId) && !evaluatedRules.has(d.ruleId)) {
         continue;
       }
+      const rangeStr =
+        d.isInline && d.line === d.endLine
+          ? String(d.line)
+          : `${d.line}..${d.isInline ? d.endLine : d.targetLine}`;
       const stale = {
         file: filePath,
         line: d.line,
@@ -9298,7 +9337,7 @@ export function applyIgnores(findings, rawContent, filePath, options = {}) {
         tier: "finish",
         severity: "warning",
         targetRuleId: d.ruleId,
-        message: `Unused dsaf-ignore directive for '${d.ruleId}' (no matching finding on line ${d.isInline ? d.line : `${d.line}..${d.targetLine}`}).`,
+        message: `Unused dsaf-ignore directive for '${d.ruleId}' (no matching finding on line ${rangeStr}).`,
       };
       unusedIgnores.push(stale);
       if (options.reportUnusedIgnores) {
@@ -13354,6 +13393,82 @@ function runSelfTest() {
       const r99UnclosedStyleTop = scanMarkupContexts('const a = <style>.a { content: "hi"; }', { filePath: "A.tsx" });
       assert.equal(r99UnclosedStyleTop.jsStringSpans.length, 0, "R99 A4-M1: unclosed top-level <style> must not scan CSS strings as JS");
       assert.equal(r99UnclosedStyleTop.proseSpans.length, 0);
+
+      // R100 A4-M1: // line comments inside <script> and <style lang="scss"> must stop before </script> / </style>
+      const r100Html = [
+        "<script>window.__BOOT__ = true; // inline boot flag</script>",
+        "<style>",
+        "  .btn { color: #ff00aa !important; }",
+        "</style>",
+        '<div style="color: #dead00 !important">Bad</div>',
+        "",
+      ].join("\n");
+      const r100HtmlOpts = { filePath: "index.html", isMarkupSfc: true, braceExprs: false };
+      const r100Stripped = stripCommentsPreservingLines(r100Html, r100HtmlOpts);
+      assert.match(r100Stripped, /<\/script>/, "R100 A4-M1: // before </script> must preserve closing tag");
+      assert.equal(
+        (extractImportantStyleSurfacePreservingLines(r100Html, false, r100HtmlOpts).match(/!important\b/g) || []).length,
+        2,
+        "R100 A4-M1: downstream <style> and style= must keep both !important overrides"
+      );
+      assert.deepEqual(
+        scanMarkupContexts(r100Html, r100HtmlOpts).openTags.map((t) => t.tag),
+        ["script", "style", "div"],
+        "R100 A4-M1: raw <script> scan must close at inline </script>"
+      );
+      assert.equal(extractRealStyleBlocks(r100Html, null, r100HtmlOpts).length, 1);
+      assert.equal(
+        parseInlineIgnores("<script>init();// boot</script><!-- dsaf-ignore dsaf/important-override -- intentional widget fallback -->", {
+          filePath: "index.html",
+        }).length,
+        1,
+        "R100 A4-M1: same-line HTML comment waiver after </script> must be preserved"
+      );
+      const r100VueScss = '<style lang="scss">.a { color: red !important; } // inline note</style>';
+      const r100VueOpts = { filePath: "Comp.vue", isMarkupSfc: true, braceExprs: false, mustacheExprs: true };
+      assert.equal(extractRealStyleBlocks(r100VueScss, null, r100VueOpts).length, 1);
+      assert.match(extractImportantStyleSurfacePreservingLines(r100VueScss, false, r100VueOpts), /!important\b/);
+      const r100Svelte = "<script>\nlet x = 1; // init</script>\n<div>Text {/* dsaf-ignore dsaf/hardcoded-color -- valid brand chart override */}</div>";
+      assert.ok(scanMarkupContexts(r100Svelte, { isMarkupSfc: true, braceExprs: true, filePath: "Comp.svelte" }).jsxChildBraceStarts.size >= 1);
+      assert.equal(parseInlineIgnores(r100Svelte, { filePath: "Comp.svelte" }).length, 1);
+
+      const r100FallbackHtml = "<script>init(); // boot</script>Hello";
+      assert.deepEqual(
+        scanMarkupContexts(r100FallbackHtml, r100HtmlOpts).openTags.map((t) => t.tag),
+        ["script"],
+        "R100 A4-M1 fallbackClose: <script>init(); // boot</script>Hello must close cleanly when no later </script> follows"
+      );
+      const r100TwoScripts = "<script>a(); // note</script>\n<script>b();</script>";
+      assert.equal(
+        findScriptCloseRaw(r100TwoScripts, r100TwoScripts.indexOf(">") + 1, false)?.closeStart,
+        r100TwoScripts.indexOf("</script>"),
+        "R100 A4-M1: inline // note</script> must close at the first </script>, not a subsequent <script>"
+      );
+
+      // R100 A4-L1: multiline inline /* dsaf-ignore ... */ with code on both start and end lines must match findings on endLine
+      const r100MultiInline = [
+        "const ok = 1; /* dsaf-ignore dsaf/hardcoded-color -- brand palette",
+        '   exception for legacy chart */ const bad = "#ff00aa";',
+        'const line3 = "#112233";',
+      ].join("\n");
+      const r100Line2Res = applyIgnores(
+        [{ file: "a.tsx", line: 2, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", message: "#ff00aa" }],
+        r100MultiInline,
+        "a.tsx",
+        { reportUnusedIgnores: true }
+      );
+      assert.equal(r100Line2Res.waived.length, 1, "R100 A4-L1: multiline inline waiver must waive finding on closing endLine");
+      assert.equal(r100Line2Res.active.length, 0);
+      assert.equal(r100Line2Res.unusedIgnores.length, 0);
+      const r100Line3Res = applyIgnores(
+        [{ file: "a.tsx", line: 3, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "warning", message: "#112233" }],
+        r100MultiInline,
+        "a.tsx",
+        { reportUnusedIgnores: true }
+      );
+      assert.equal(r100Line3Res.waived.length, 0, "R100 A4-L1 negative: multiline inline waiver must not spill to line 3");
+      assert.equal(r100Line3Res.unusedIgnores.length, 1);
+      assert.match(r100Line3Res.unusedIgnores[0].message, /line 1\.\.2/);
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

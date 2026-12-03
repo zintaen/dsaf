@@ -788,16 +788,7 @@ export function analyzeUrlTarget(targetUrl) {
     safeUrl.hash = "";
     safeTarget = safeUrl.href;
   } catch {
-    let cleanErr = String(targetUrl || "");
-    try {
-      const p = new URL(targetUrl);
-      p.username = "";
-      p.password = "";
-      p.search = "";
-      p.hash = "";
-      cleanErr = p.href;
-    } catch {}
-    throw new Error(`Invalid URL: ${cleanErr}`);
+    throw new Error(`Invalid URL: ${sanitizeUrlForError(targetUrl)}`);
   }
   const cleanHost = hostname.replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   const hostLabels = cleanHost.split(".");
@@ -1698,10 +1689,51 @@ function runSelfTest() {
       assert.ok(!r97Res.samples.tokenFiles.some((f) => f.startsWith("a-")), `R97 A3-M1 alias path leaked: ${JSON.stringify(r97Res.samples.tokenFiles)}`);
     }
 
+    // R100 A3-M1: malformed URLs with userinfo, ?query, or #hash must be sanitized in error messages
+    {
+      const reconSelfPath = fileURLToPath(import.meta.url);
+      for (const badUrl of [
+        "https://user:s3cr3t@bad host/app?token=abc#frag",
+        "https://user:s3cr3t@[::1/app?token=abc#frag",
+        "https://user:s3cr3t@127.0.0.1:99999/app?token=abc#frag",
+        "https://user:p@ss@bad host/app?token=abc#frag",
+      ]) {
+        assert.throws(
+          () => analyzeUrlTarget(badUrl),
+          (err) => {
+            const msg = String(err?.message || "");
+            return msg.includes("Invalid URL:") && !msg.includes("s3cr3t") && !msg.includes("p@ss") && !msg.includes("token=abc") && !msg.includes("#frag");
+          },
+          `R100 A3-M1 analyzeUrlTarget must redact credentials/query/hash for ${badUrl}`
+        );
+        const cliRes = spawnSync(process.execPath, [reconSelfPath, badUrl], { encoding: "utf8" });
+        assert.equal(cliRes.status, 2, `R100 A3-M1 CLI malformed URL must exit 2: ${cliRes.stderr}`);
+        assert.ok(
+          !cliRes.stderr.includes("s3cr3t") && !cliRes.stderr.includes("p@ss") && !cliRes.stderr.includes("token=abc") && !cliRes.stderr.includes("#frag"),
+          `R100 A3-M1 CLI stderr leaked secret for ${badUrl}: ${cliRes.stderr}`
+        );
+      }
+    }
+
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");
     return 0;
   } finally {
     rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+function sanitizeUrlForError(rawUrl) {
+  const s = String(rawUrl ?? "");
+  try {
+    const p = new URL(s);
+    p.username = "";
+    p.password = "";
+    p.search = "";
+    p.hash = "";
+    return p.href;
+  } catch {
+    const noQueryHash = s.split(/[?#]/)[0];
+    return noQueryHash.replace(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)[^/]*@/, "$1");
   }
 }
 
@@ -1743,11 +1775,11 @@ function main() {
     try {
       parsedUrl = new URL(target);
     } catch {
-      console.error(`Error: Invalid URL target: ${target}`);
+      console.error(`Error: Invalid URL target: ${sanitizeUrlForError(target)}`);
       process.exit(2);
     }
     if (!parsedUrl.hostname) {
-      console.error(`Error: URL target must include a hostname: ${target}`);
+      console.error(`Error: URL target must include a hostname: ${sanitizeUrlForError(target)}`);
       process.exit(2);
     }
   } else {

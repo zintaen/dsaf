@@ -4404,27 +4404,107 @@ function extractJsStringChunks(jsSrc, decodeJsEscapes = false, onCssChunk = null
       }
     }
     if (ch === "'" || ch === '"') {
-      const q = ch;
-      let k = i + 1;
-      let buf = "";
-      while (k < s.length) {
-        const c = s[k];
-        if (c === "\\\\" && k + 1 < s.length) {
-          const nc = s[k + 1];
-          if (decodeJsEscapes) {
-            buf += nc === "\\n" ? "\\n" : nc === "n" ? " " : nc === "r" ? "" : nc === "t" ? "\\t" : nc;
-          } else {
-            buf += nc === "\\n" ? "\\n" : c + nc;
+      const readQuoted = (startIdx) => {
+        const qChar = s[startIdx];
+        let pos = startIdx + 1;
+        let text = "";
+        while (pos < s.length) {
+          const c = s[pos];
+          if (c === "\\\\" && pos + 1 < s.length) {
+            const nc = s[pos + 1];
+            if (decodeJsEscapes) {
+              text += nc === "\\n" ? "\\n" : nc === "n" ? " " : nc === "r" ? "" : nc === "t" ? "\\t" : nc;
+            } else {
+              text += nc === "\\n" ? "\\n" : c + nc;
+            }
+            pos += 2;
+            continue;
           }
-          k += 2;
-          continue;
+          if (c === qChar || c === "\\n") break;
+          text += c;
+          pos++;
         }
-        if (c === q || c === "\\n") break;
-        buf += c;
-        k++;
+        return { text, endIdx: pos < s.length ? pos + 1 : s.length, quote: qChar };
+      };
+      const firstLit = readQuoted(i);
+      let buf = firstLit.text;
+      let curEnd = firstLit.endIdx;
+      let endSig = firstLit.quote;
+      if (preserveRawTemplates) {
+        while (curEnd < s.length) {
+          const plusIdx = skipAfterWsAndComments(s, curEnd);
+          if (plusIdx >= s.length || s[plusIdx] !== "+" || s[plusIdx + 1] === "+" || s[plusIdx + 1] === "=") break;
+          const opStart = skipAfterWsAndComments(s, plusIdx + 1);
+          if (opStart >= s.length) break;
+          if (s[opStart] === "'" || s[opStart] === '"') {
+            buf += s.slice(curEnd, opStart).replace(/[^\\n]/g, "");
+            const nextLit = readQuoted(opStart);
+            buf += nextLit.text;
+            curEnd = nextLit.endIdx;
+            endSig = nextLit.quote;
+            continue;
+          }
+          const numM = /^(?:[+-]\\s*)?(?:\\d+(?:\\.\\d+)?|\\.\\d+)(?![A-Za-z0-9_$])/.exec(s.slice(opStart));
+          if (numM) {
+            const numEnd = opStart + numM[0].length;
+            const afterNum = skipAfterWsAndComments(s, numEnd);
+            const nc = s[afterNum] || "";
+            if (!nc || (nc === "+" && s[afterNum + 1] !== "+" && s[afterNum + 1] !== "=") || /[,;})\\]?:]/.test(nc)) {
+              buf += s.slice(curEnd, opStart).replace(/[^\\n]/g, "") + numM[0].replace(/\\s+/g, "");
+              curEnd = numEnd;
+              endSig = "0";
+              continue;
+            }
+          }
+          let scanPos = opStart;
+          let pd = 0;
+          let bd = 0;
+          let cd = 0;
+          let hasQuoteInOp = false;
+          let stopOk = false;
+          while (scanPos < s.length) {
+            const oc = s[scanPos];
+            const onext = s[scanPos + 1];
+            if (oc === "/" && onext === "*") {
+              const ce = s.indexOf("*/", scanPos + 2);
+              if (ce === -1) break;
+              scanPos = ce + 2;
+              continue;
+            }
+            if (oc === "/" && onext === "/") {
+              while (scanPos < s.length && s[scanPos] !== "\\n") scanPos++;
+              continue;
+            }
+            if (oc === '"' || oc === "'" || oc === BT) {
+              hasQuoteInOp = true;
+              break;
+            }
+            if (pd === 0 && bd === 0 && cd === 0) {
+              if (oc === "+" && onext !== "+" && onext !== "=") { stopOk = true; break; }
+              if (/[,;})\\]?:]/.test(oc) || s.startsWith("&&", scanPos) || s.startsWith("||", scanPos) || s.startsWith("??", scanPos) || oc === "=" || oc === "<" || oc === ">" || (oc === "!" && onext === "=")) {
+                stopOk = true;
+                break;
+              }
+            }
+            if (oc === "(") pd++;
+            else if (oc === ")") { if (pd === 0) { stopOk = true; break; } pd--; }
+            else if (oc === "[") bd++;
+            else if (oc === "]") { if (bd === 0) { stopOk = true; break; } bd--; }
+            else if (oc === "{") cd++;
+            else if (oc === "}") { if (cd === 0) { stopOk = true; break; } cd--; }
+            scanPos++;
+          }
+          if (scanPos === s.length && pd === 0 && bd === 0 && cd === 0) stopOk = true;
+          const rawOp = s.slice(opStart, scanPos).trim();
+          if (hasQuoteInOp || !stopOk || !rawOp || pd !== 0 || bd !== 0 || cd !== 0 || /\\s/.test(rawOp.replace(/\\([^)]*\\)/g, "").replace(/\\[[^\\]]*\\]/g, ""))) {
+            break;
+          }
+          buf += s.slice(curEnd, scanPos).replace(/[^\\n]/g, "") + " var(--_) ";
+          curEnd = scanPos;
+          endSig = "a";
+        }
       }
-      const litEnd = k < s.length ? k + 1 : s.length;
-      if (buf.trim() && !isComparisonOperand(s, i, litEnd)) {
+      if (buf.trim() && !isComparisonOperand(s, i, curEnd)) {
         const litDelta = countNlBefore(i);
         const litWaivers = [];
         const allowLitWaiver = allowRawLitWaivers && !isInBlockedStmt();
@@ -4433,8 +4513,8 @@ function extractJsStringChunks(jsSrc, decodeJsEscapes = false, onCssChunk = null
           for (const w of litWaivers) onCssChunk(w.rawCss, w.cssCmts, w.lineDelta);
         }
       }
-      lastSig = q;
-      i = litEnd;
+      lastSig = endSig;
+      i = curEnd;
       continue;
     }
     if (ch === BT) {
@@ -13366,6 +13446,24 @@ export const Logo = () => (
       writeFileSync(r99TsxFp, 'export const Comp = () => <Card Style="color: #ff00aa !important">Hello</Card>;\n');
       const r99TsxRes = runGate(checker, r99TsxFp, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_IMPORTANT: "0" });
       assert.equal(r99TsxRes.status, 0, `R99 A3-L1 TSX PascalCase Style prop must stay case-sensitive: ${r99TsxRes.stdout}`);
+
+      // Round 100 A3-M3: static & dynamic functional colors across '+' concatenation must match dsaf-hook parity
+      for (const [label, fn, src, expStatus, expRe] of [
+        ["split rgb str", "r100-split.tsx", 'export const X = () => <div style={{ color: "rgb(255, " + "0, 0)" }} />;\n', 1, /styleColors=1\b/],
+        ["split hsl num", "r100-num.tsx", 'export const Y = () => <div style={{ color: "hsl(" + 210 + ", 50%, 50%)" }} />;\n', 1, /styleColors=1\b/],
+        ["vue split rgb", "r100-vue.vue", '<template><div :style="{ color: \'rgb(255, \' + \'0, 0)\' }"></div></template>\n', 1, /styleColors=1\b/],
+        ["partial alpha concat", "r100-alpha.tsx", 'export const A = ({ alpha }: any) => <div style={{ color: "rgba(255, 0, 0, " + alpha + ")" }} />;\n', 1, /styleColors=1\b/],
+        ["quoted ternary concat", "r100-tern.tsx", 'export const T = ({ ok }: any) => <div style={{ color: "#112233" + (ok ? " !important" : "") }} />;\n', 1, /styleColors=1.*important=1\b/],
+        ["dynamic rgb concat", "r100-dyn1.tsx", 'export const D1 = ({ r }: any) => <div style={{ color: "rgb(" + r + ", 0, 0)" }} />;\n', 0, /styleColors=0\b/],
+        ["vue dynamic hsl concat", "r100-dyn2.vue", '<template><div :style="{ color: \'hsl(\' + h + \', 50%, 50%)\' }"></div></template>\n', 0, /styleColors=0\b/],
+        ["dynamic oklch concat", "r100-dyn3.tsx", 'export const D3 = ({ l }: any) => <div style={{ color: "oklch(" + l + " 0.2 240)" }} />;\n', 0, /styleColors=0\b/],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, src);
+        const res = runGate(checker, fp, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_TW_ARBITRARY: "0", DSAF_MAX_IMPORTANT: "0" });
+        assert.equal(res.status, expStatus, `R100 A3-M3 (${label}): ${res.stdout}`);
+        assert.match(res.stdout, expRe, `R100 A3-M3 (${label}): expected ${expRe}, got ${res.stdout}`);
+      }
     }
 
     // Check generated syntax across all stacks (css, react, tailwind)
