@@ -15,7 +15,10 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { assertWritableOutputFile, computeJsOuterStringSpans, isDirectCliEntry, maskCssQuotedStringsPreservingLines, quotedEscLen, splitTopLevelCommas, stripCommentsPreservingLines } from "./ci-report.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
-import { colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, hwbToSrgb, labToSrgb, parseCssColorToRgba, parseCssColorToSpaceColor, resolveDtcgExtends, splitCssTopLevel, splitCssTopLevelSpaces, wideColorInSrgbGamutToRgba } from "./audit-tokens.mjs";
+import { cloneSafeDtcgValue, colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, hwbToSrgb, labToSrgb, parseCssColorToRgba, parseCssColorToSpaceColor, resolveDtcgExtends, splitCssTopLevel, splitCssTopLevelSpaces, wideColorInSrgbGamutToRgba } from "./audit-tokens.mjs";
+
+const DANGEROUS_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
 
 function normalizeKey(rawKey) {
   return String(rawKey || "")
@@ -625,7 +628,7 @@ function normalizeValue(val, mode = null) {
       }
       return normalizeCssNumberString(parts.filter(Boolean).join(" "));
     }
-    const sorted = {};
+    const sorted = Object.create(null);
     for (const k of Object.keys(val).sort()) {
       const sub = val[k];
       const isFontWeightKey = /^(?:font-?weight|weight)$/i.test(k);
@@ -1636,15 +1639,23 @@ function propagateModeAffectedTokens(out, aliases, composites) {
 }
 
 function getExtModes(node) {
-  const ext = node?.$extensions ?? node?.extensions;
+  if (!node || typeof node !== "object" || Array.isArray(node)) return null;
+  const ext = hasOwn(node, "$extensions") ? node.$extensions : hasOwn(node, "extensions") ? node.extensions : null;
   if (!ext || typeof ext !== "object" || Array.isArray(ext)) return null;
-  const cand = ext.mode ?? ext.modes ?? ext["com.figma.mode"] ?? ext["com.figma.modes"] ?? ext["org.designtokens.mode"];
+  let cand = null;
+  for (const mk of ["mode", "modes", "com.figma.mode", "com.figma.modes", "org.designtokens.mode"]) {
+    if (hasOwn(ext, mk) && ext[mk] !== undefined && ext[mk] !== null) {
+      cand = ext[mk];
+      break;
+    }
+  }
   return cand && typeof cand === "object" && !Array.isArray(cand) && Object.keys(cand).length > 0 ? cand : null;
 }
 
 function hasNonMetaObjectChild(node) {
   return Object.entries(node).some(
     ([k, v]) =>
+      !DANGEROUS_OBJ_KEYS.has(k) &&
       (!k.startsWith("$") || k === "$root") &&
       k !== "type" &&
       k !== "description" &&
@@ -1658,12 +1669,12 @@ function hasNonMetaObjectChild(node) {
 function hasNestedTokenDescendant(obj) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
   for (const [k, v] of Object.entries(obj)) {
-    if ((k.startsWith("$") && k !== "$root") || k === "extensions") continue;
+    if (DANGEROUS_OBJ_KEYS.has(k) || (k.startsWith("$") && k !== "$root") || k === "extensions") continue;
     if (v && typeof v === "object" && !Array.isArray(v)) {
       if (
-        Object.prototype.hasOwnProperty.call(v, "$value") ||
-        typeof v.$ref === "string" ||
-        (Object.prototype.hasOwnProperty.call(v, "value") && !isW3cDimensionObj(v)) ||
+        hasOwn(v, "$value") ||
+        (hasOwn(v, "$ref") && typeof v.$ref === "string") ||
+        (hasOwn(v, "value") && !isW3cDimensionObj(v)) ||
         (Boolean(getExtModes(v)) && !hasNonMetaObjectChild(v)) ||
         hasNestedTokenDescendant(v)
       ) {
@@ -1678,8 +1689,8 @@ function containsTokenRef(val) {
   if (typeof val === "string") return /\{[^}]+\}/.test(val);
   if (Array.isArray(val)) return val.some(containsTokenRef);
   if (val && typeof val === "object") {
-    if (typeof val.$ref === "string") return true;
-    return Object.values(val).some(containsTokenRef);
+    if (hasOwn(val, "$ref") && typeof val.$ref === "string") return true;
+    return Object.entries(val).some(([k, v]) => !DANGEROUS_OBJ_KEYS.has(k) && containsTokenRef(v));
   }
   return false;
 }
@@ -1709,20 +1720,23 @@ function flattenGenericTokens(
   if (!expanded) node = resolveDtcgExtends(node);
   const treeRoot = rootTree || node;
   if (!rootTree) out.__rawTree = treeRoot;
-  const curType = String(node.$type || node.type || inheritedType || "").trim();
-  const hasDollarVal = Object.prototype.hasOwnProperty.call(node, "$value");
-  const rawLegacyVal = node.value;
+  const curType = String(
+    (hasOwn(node, "$type") && node.$type) || (hasOwn(node, "type") && node.type) || inheritedType || ""
+  ).trim();
+  const hasDollarVal = hasOwn(node, "$value");
+  const rawLegacyVal = hasOwn(node, "value") ? node.value : undefined;
   const siblingHasToken = Object.entries(node).some(
     ([k, v]) =>
+      !DANGEROUS_OBJ_KEYS.has(k) &&
       k !== "value" &&
       (!k.startsWith("$") || k === "$root") &&
       k !== "extensions" &&
       v &&
       typeof v === "object" &&
       !Array.isArray(v) &&
-      (Object.prototype.hasOwnProperty.call(v, "$value") ||
-        typeof v.$ref === "string" ||
-        (Object.prototype.hasOwnProperty.call(v, "value") && !isW3cDimensionObj(v)) ||
+      (hasOwn(v, "$value") ||
+        (hasOwn(v, "$ref") && typeof v.$ref === "string") ||
+        (hasOwn(v, "value") && !isW3cDimensionObj(v)) ||
         (Boolean(getExtModes(v)) && !hasNonMetaObjectChild(v)) ||
         hasNestedTokenDescendant(v))
   );
@@ -1731,18 +1745,18 @@ function flattenGenericTokens(
   const hasLegacyLeafVal =
     !isUnwrappedStructuredLeaf &&
     !siblingHasToken &&
-    Object.prototype.hasOwnProperty.call(node, "value") &&
+    hasOwn(node, "value") &&
     (rawLegacyVal === null ||
       typeof rawLegacyVal !== "object" ||
       Array.isArray(rawLegacyVal) ||
       isW3cStructuredValueObj(rawLegacyVal) ||
-      (!Object.prototype.hasOwnProperty.call(rawLegacyVal, "$value") &&
-        typeof rawLegacyVal.$ref !== "string" &&
-        !Object.prototype.hasOwnProperty.call(rawLegacyVal, "value") &&
+      (!hasOwn(rawLegacyVal, "$value") &&
+        !(hasOwn(rawLegacyVal, "$ref") && typeof rawLegacyVal.$ref === "string") &&
+        !hasOwn(rawLegacyVal, "value") &&
         !(Boolean(getExtModes(rawLegacyVal)) && !hasNonMetaObjectChild(rawLegacyVal)) &&
         !hasNestedTokenDescendant(rawLegacyVal)));
   const hasVal = hasDollarVal || hasLegacyLeafVal || isUnwrappedStructuredLeaf;
-  const hasRef = typeof node.$ref === "string";
+  const hasRef = hasOwn(node, "$ref") && typeof node.$ref === "string";
   const extModes = getExtModes(node);
   const hasExtModeLeaf = prefix.length > 0 && Boolean(extModes) && !hasNonMetaObjectChild(node);
   if (hasVal || hasRef || hasExtModeLeaf) {
@@ -1751,7 +1765,7 @@ function flattenGenericTokens(
       const isFontWeightToken =
         /^font[-._]?weight$/i.test(String(entryType || "").trim()) || isFontWeightKeyName(targetKey);
       if (isFontWeightToken) markFontWeightKey(out, targetKey);
-      if (rawV && typeof rawV === "object" && typeof rawV.$ref === "string") {
+      if (rawV && typeof rawV === "object" && hasOwn(rawV, "$ref") && typeof rawV.$ref === "string") {
         const ptr = resolvePointerKey(rawV.$ref);
         if (ptr) rawAliases.set(targetKey, ptr);
         if (rawV.$ref.trim().startsWith("#/")) pointerRefs.set(targetKey, rawV.$ref.trim());
@@ -1798,6 +1812,7 @@ function flattenGenericTokens(
         const extModeLightTwins =
           out.__extModeLightTwins instanceof Map ? out.__extModeLightTwins : (out.__extModeLightTwins = new Map());
         for (const [mKey, mRaw] of Object.entries(extModes)) {
+          if (DANGEROUS_OBJ_KEYS.has(mKey)) continue;
           const cleanMode = normalizeKey(mKey);
           if (!cleanMode) continue;
           modeSet.add(cleanMode);
@@ -1819,14 +1834,15 @@ function flattenGenericTokens(
             mRaw &&
             typeof mRaw === "object" &&
             !Array.isArray(mRaw) &&
-            (Object.prototype.hasOwnProperty.call(mRaw, "$value") ||
-              (Object.prototype.hasOwnProperty.call(mRaw, "value") && !isW3cStructuredValueObj(mRaw)));
+            (hasOwn(mRaw, "$value") || (hasOwn(mRaw, "value") && !isW3cStructuredValueObj(mRaw)));
           const unwrapped = isWrap
-            ? Object.prototype.hasOwnProperty.call(mRaw, "$value")
+            ? hasOwn(mRaw, "$value")
               ? mRaw.$value
               : mRaw.value
             : mRaw;
-          const modeEntryType = isWrap ? String(mRaw.$type || mRaw.type || curType || "").trim() : curType;
+          const modeEntryType = isWrap
+            ? String((hasOwn(mRaw, "$type") && mRaw.$type) || (hasOwn(mRaw, "type") && mRaw.type) || curType || "").trim()
+            : curType;
           recordLeafVal(modeLeafKey, unwrapped, modeEntryType);
         }
       }
@@ -1834,28 +1850,33 @@ function flattenGenericTokens(
     return out;
   }
   for (const [k, v] of Object.entries(node)) {
+    if (DANGEROUS_OBJ_KEYS.has(k)) continue;
     if (k === "$root" && v && typeof v === "object" && !Array.isArray(v)) {
-      const parentExt = node.$extensions ?? node.extensions ?? null;
-      const rootExt = v.$extensions ?? v.extensions ?? null;
+      const parentExt = hasOwn(node, "$extensions") ? node.$extensions : hasOwn(node, "extensions") ? node.extensions : null;
+      const rootExt = hasOwn(v, "$extensions") ? v.$extensions : hasOwn(v, "extensions") ? v.extensions : null;
       let mergedExt = parentExt;
       if (parentExt && typeof parentExt === "object" && !Array.isArray(parentExt) && rootExt && typeof rootExt === "object" && !Array.isArray(rootExt)) {
-        mergedExt = { ...parentExt, ...rootExt };
+        const safeParent = cloneSafeDtcgValue(parentExt);
+        const safeRoot = cloneSafeDtcgValue(rootExt);
+        mergedExt = { ...safeParent, ...safeRoot };
         for (const mk of ["mode", "modes", "com.figma.mode", "com.figma.modes", "org.designtokens.mode"]) {
           if (
-            parentExt[mk] &&
-            typeof parentExt[mk] === "object" &&
-            !Array.isArray(parentExt[mk]) &&
-            rootExt[mk] &&
-            typeof rootExt[mk] === "object" &&
-            !Array.isArray(rootExt[mk])
+            hasOwn(safeParent, mk) &&
+            safeParent[mk] &&
+            typeof safeParent[mk] === "object" &&
+            !Array.isArray(safeParent[mk]) &&
+            hasOwn(safeRoot, mk) &&
+            safeRoot[mk] &&
+            typeof safeRoot[mk] === "object" &&
+            !Array.isArray(safeRoot[mk])
           ) {
-            mergedExt[mk] = { ...parentExt[mk], ...rootExt[mk] };
+            mergedExt[mk] = { ...safeParent[mk], ...safeRoot[mk] };
           }
         }
       }
       const mergedRoot =
         mergedExt && typeof mergedExt === "object" && !Array.isArray(mergedExt)
-          ? { ...v, $extensions: mergedExt }
+          ? { ...cloneSafeDtcgValue(v), $extensions: cloneSafeDtcgValue(mergedExt) }
           : v;
       flattenGenericTokens(mergedRoot, [...prefix], out, rawAliases, compositeRaws, modeSet, true, curType, treeRoot);
       continue;
@@ -2175,6 +2196,7 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
       }
       const copy = {};
       for (const [ck2, cv2] of Object.entries(rawVal)) {
+        if (DANGEROUS_OBJ_KEYS.has(ck2)) continue;
         copy[ck2] = substituteRefs(cv2, nextStack, modeHintKey, reqMode);
       }
       return copy;
@@ -2384,23 +2406,25 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
 
 export function loadFigmaVariables(figmaPath) {
   const absFigma = resolve(figmaPath);
-  const raw = JSON.parse(readFileSync(absFigma, "utf8"));
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+  const parsedRaw = JSON.parse(readFileSync(absFigma, "utf8"));
+  if (!parsedRaw || typeof parsedRaw !== "object" || Array.isArray(parsedRaw)) {
     throw new Error(`Invalid Figma variables JSON '${absFigma}': must be a JSON object.`);
   }
+  const raw = cloneSafeDtcgValue(parsedRaw);
   const out = new Map();
   const aliases = new Map();
   const composites = new Map();
-  const root =
-    raw.variables && typeof raw.variables === "object"
-      ? raw.variables
-      : Array.isArray(raw.components)
-      ? Object.fromEntries(Object.entries(raw).filter(([k]) => k !== "components"))
-      : raw;
+  const hasVars = hasOwn(raw, "variables") && raw.variables && typeof raw.variables === "object" && !Array.isArray(raw.variables);
+  const hasComps = hasOwn(raw, "components") && Array.isArray(raw.components);
+  const root = hasVars
+    ? raw.variables
+    : hasComps
+    ? Object.fromEntries(Object.entries(raw).filter(([k]) => k !== "components" && !DANGEROUS_OBJ_KEYS.has(k)))
+    : raw;
   flattenGenericTokens(root, [], out, aliases, composites);
   propagateModeAffectedTokens(out, aliases, composites);
   resolveAliases(out, aliases, new Map(), composites);
-  const figmaComponents = Array.isArray(raw.components) ? raw.components.map(String) : [];
+  const figmaComponents = hasComps ? raw.components.map(String) : [];
   return { variables: out, components: figmaComponents };
 }
 
@@ -3033,20 +3057,21 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
   const isRawTokenLeaf = (obj) => {
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
     if (
-      Object.prototype.hasOwnProperty.call(obj, "$value") ||
-      typeof obj.$ref === "string" ||
+      hasOwn(obj, "$value") ||
+      (hasOwn(obj, "$ref") && typeof obj.$ref === "string") ||
       (isW3cStructuredValueObj(obj) && !hasNestedTokenDescendant(obj)) ||
       (Boolean(getExtModes(obj)) && !hasNonMetaObjectChild(obj))
     ) {
       return true;
     }
-    return Object.prototype.hasOwnProperty.call(obj, "value") && !hasNestedTokenDescendant(obj);
+    return hasOwn(obj, "value") && !hasNestedTokenDescendant(obj);
   };
 
   const mergeRawTokenTrees = (target, incoming) => {
     if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) return target;
     for (const [k, v] of Object.entries(incoming)) {
-      const existing = target[k];
+      if (DANGEROUS_OBJ_KEYS.has(k)) continue;
+      const existing = hasOwn(target, k) ? target[k] : undefined;
       if (
         existing &&
         typeof existing === "object" &&
@@ -3059,28 +3084,28 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
         !isRawTokenLeaf(existing) &&
         !isRawTokenLeaf(v)
       ) {
-        const exType = Object.prototype.hasOwnProperty.call(existing, "$type")
+        const exType = hasOwn(existing, "$type")
           ? existing.$type
-          : typeof existing.type === "string"
+          : hasOwn(existing, "type") && typeof existing.type === "string"
           ? existing.type
           : null;
-        const inType = Object.prototype.hasOwnProperty.call(v, "$type")
+        const inType = hasOwn(v, "$type")
           ? v.$type
-          : typeof v.type === "string"
+          : hasOwn(v, "type") && typeof v.type === "string"
           ? v.type
           : null;
         if (exType !== inType) {
           delete existing.$type;
-          if (typeof existing.type === "string") delete existing.type;
-          const cleanV = { ...v };
+          if (hasOwn(existing, "type") && typeof existing.type === "string") delete existing.type;
+          const cleanV = cloneSafeDtcgValue(v);
           delete cleanV.$type;
-          if (typeof cleanV.type === "string") delete cleanV.type;
+          if (hasOwn(cleanV, "type") && typeof cleanV.type === "string") delete cleanV.type;
           mergeRawTokenTrees(existing, cleanV);
         } else {
           mergeRawTokenTrees(existing, v);
         }
-      } else if (!Object.prototype.hasOwnProperty.call(target, k)) {
-        target[k] = v && typeof v === "object" && !Array.isArray(v) ? structuredClone(v) : v;
+      } else if (!hasOwn(target, k)) {
+        target[k] = v && typeof v === "object" ? cloneSafeDtcgValue(v) : v;
       }
     }
     return target;
@@ -3093,13 +3118,14 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
       seenJsonFiles.add(cs);
     }
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return;
+    const safeParsed = cloneSafeDtcgValue(parsed);
     const modeTarget = String(relForMode || "").replace(/\\/g, "/");
     const hasLightSeg = /(?:^|[/_.-])light(?:[/_.-]|\.tokens?\.json$|\.json$)/i.test(modeTarget);
     const hasDarkSeg = /(?:^|[/_.-])dark(?:[/_.-]|\.tokens?\.json$|\.json$)/i.test(modeTarget);
-    const hasLeadingRootMode = Object.keys(parsed).some((k) => /^(light|dark)$/i.test(k));
-    const hasInternalModes = hasLeadingRootMode || hasExtensionThemeModes(parsed);
+    const hasLeadingRootMode = Object.keys(safeParsed).some((k) => /^(light|dark)$/i.test(k));
+    const hasInternalModes = hasLeadingRootMode || hasExtensionThemeModes(safeParsed);
     const fileMode = hasLightSeg && hasDarkSeg ? null : hasInternalModes ? null : hasLightSeg ? "light" : hasDarkSeg ? "dark" : null;
-    rawJsonEntries.push({ parsed, fileMode });
+    rawJsonEntries.push({ parsed: safeParsed, fileMode });
   };
 
   const scanDir = (dir) => {
@@ -3431,6 +3457,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
       };
       const copy = {};
       for (const [k, v] of Object.entries(node)) {
+        if (DANGEROUS_OBJ_KEYS.has(k)) continue;
         if (k === "$ref" && typeof v === "string") {
           copy[k] = rewriteModePtr(v, fm);
         } else if (k === "$extends" && typeof v === "string") {
@@ -3448,14 +3475,16 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
     };
     const materializeInheritedTypes = (node, inheritedType = "", isRoot = true) => {
       if (!node || typeof node !== "object" || Array.isArray(node)) return node;
-      const ownType = String(node.$type || (typeof node.type === "string" ? node.type : "") || "").trim();
+      const ownType = String(
+        (hasOwn(node, "$type") && node.$type) || (hasOwn(node, "type") && typeof node.type === "string" ? node.type : "") || ""
+      ).trim();
       const effType = ownType || inheritedType;
       if (isRawTokenLeaf(node)) {
-        const leaf = structuredClone(node);
-        if (effType && !leaf.$type && !leaf.type) leaf.$type = effType;
+        const leaf = cloneSafeDtcgValue(node);
+        if (effType && !hasOwn(leaf, "$type") && !hasOwn(leaf, "type")) leaf.$type = effType;
         return leaf;
       }
-      const hasExtends = typeof node.$extends === "string";
+      const hasExtends = hasOwn(node, "$extends") && typeof node.$extends === "string";
       const outNode = {};
       if (!isRoot && !ownType && effType && !hasExtends) {
         outNode.$type = effType;
@@ -3464,11 +3493,12 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
       }
       const childType = hasExtends ? ownType : effType;
       for (const [k, v] of Object.entries(node)) {
+        if (DANGEROUS_OBJ_KEYS.has(k)) continue;
         if (isRoot && (k === "$type" || (k === "type" && typeof v === "string")) && !hasExtends) continue;
         if (k === "$root" && v && typeof v === "object" && !Array.isArray(v)) {
           outNode[k] = materializeInheritedTypes(v, childType, false);
         } else if (k === "$extensions" || k === "extensions" || k.startsWith("$")) {
-          outNode[k] = v && typeof v === "object" ? structuredClone(v) : v;
+          outNode[k] = v && typeof v === "object" ? cloneSafeDtcgValue(v) : v;
         } else if (v && typeof v === "object" && !Array.isArray(v)) {
           outNode[k] = materializeInheritedTypes(v, childType, false);
         } else {
@@ -8810,6 +8840,40 @@ function runSelfTest() {
       const ccCrlfRes = scanCodeConnect(ccCrlfDir);
       assert.equal(ccCrlfRes.files[0].connections.includes("RealBtn"), true, `R103 A2-M2: Code Connect CRLF string must preserve RealBtn: ${JSON.stringify(ccCrlfRes)}`);
       assert.equal(ccCrlfRes.files[0].connections.includes("AliasChip"), true, `R103 A2-M2: Code Connect CRLF export default entry must preserve AliasChip: ${JSON.stringify(ccCrlfRes)}`);
+    }
+
+    // R104 A2-M1: __proto__ / constructor / prototype JSON keys must not pollute or collapse valuesMatch()
+    {
+      assert.equal(valuesMatch(JSON.parse('{"__proto__":{"a":1}}'), {}), false, "R104 A2-M1: object with __proto__ own key must not equal {}");
+      const r104ProtoDir = join(scratch, "r104-proto");
+      mkdirSync(r104ProtoDir, { recursive: true });
+      const figProtoPath = join(r104ProtoDir, "figma.json");
+      const tokProtoDir = join(r104ProtoDir, "tokens");
+      mkdirSync(tokProtoDir, { recursive: true });
+      writeFileSync(
+        figProtoPath,
+        '{"__proto__":{"dsafFigProto":true,"evil":{"$type":"color","$value":"#ff0000"}},"variables":{"__proto__":{"dsafFigVarProto":1},"color/brand":{"$type":"color","$value":"#1d4ed8"}}}\n',
+        "utf8"
+      );
+      writeFileSync(
+        join(tokProtoDir, "tokens.json"),
+        '{"__proto__":{"dsafTokProto":true,"evil":{"$type":"color","$value":"#ff0000"}},"color":{"__proto__":{"nestedProto":1},"brand":{"$type":"color","$value":"#1d4ed8","$extensions":{"__proto__":{"extProto":1},"mode":{"light":"#1d4ed8"}}}}}',
+        "utf8"
+      );
+      const loadedFig = loadFigmaVariables(figProtoPath);
+      const loadedDef = loadDefinedTokens(tokProtoDir);
+      assert.equal(({}).dsafFigProto, undefined);
+      assert.equal(({}).dsafFigVarProto, undefined);
+      assert.equal(({}).dsafTokProto, undefined);
+      assert.equal(({}).nestedProto, undefined);
+      assert.equal(({}).extProto, undefined);
+      assert.equal(loadedFig.variables.get("color.brand"), "#1d4ed8");
+      assert.equal(loadedFig.variables.has("evil"), false);
+      assert.equal(loadedDef.get("color.brand"), "#1d4ed8");
+      assert.equal(loadedDef.has("evil"), false);
+      const protoCmp = compareVertices({ figmaPath: figProtoPath, tokensArg: tokProtoDir });
+      assert.equal(protoCmp.summary.valueDriftCount, 0);
+      assert.equal(protoCmp.summary.matchedCount, 1);
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

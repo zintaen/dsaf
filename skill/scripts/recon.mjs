@@ -491,7 +491,7 @@ export function analyzeDirectory(inputDir) {
       .replace(/(?:\/\\\*\\\*)+$/g, "(?:/[^/]+)*")
       .replace(/(?:\/\\\*\\\*)+\//g, "/(?:[^/]+/)*")
       .replace(/\\\*\\\*/g, ".*")
-      .replace(/\\\*/g, "[^/]+");
+      .replace(/\\\*/g, "[^/]*");
     return new RegExp(`^${esc}/package\\.json$`);
   };
   const positiveWs = wsGlobs.filter((g) => g && !String(g).trim().startsWith("!"));
@@ -1731,6 +1731,20 @@ function runSelfTest() {
       );
       const r102WsValid = analyzeUrlTarget(" https://user:secret@example.com/app?tok=1#h");
       assert.equal(r102WsValid.target, "https://example.com/app", "R102 A3-M4 analyzeUrlTarget must accept leading-whitespace valid URL and strip creds/query/hash");
+
+      // R104 A3-L1: workspace glob prefix* must match zero-length suffix as well as longer suffixes
+      const wsDir = join(scratch, "r104-ws-glob");
+      mkdirSync(join(wsDir, "packages/ui"), { recursive: true });
+      mkdirSync(join(wsDir, "packages/ui-icons"), { recursive: true });
+      mkdirSync(join(wsDir, "packages/other"), { recursive: true });
+      writeFileSync(join(wsDir, "package.json"), JSON.stringify({ name: "ws-root", private: true, workspaces: ["packages/ui*"] }));
+      writeFileSync(join(wsDir, "packages/ui/package.json"), JSON.stringify({ name: "@acme/ui", exports: { ".": "./index.js" } }));
+      writeFileSync(join(wsDir, "packages/ui-icons/package.json"), JSON.stringify({ name: "@acme/ui-icons", dependencies: { vite: "^6.0.0" } }));
+      writeFileSync(join(wsDir, "packages/other/package.json"), JSON.stringify({ name: "@acme/other", dependencies: { tailwindcss: "^4.0.0" } }));
+      const wsRes = analyzeDirectory(wsDir);
+      assert.equal(wsRes.counts.packages, 3, "R104 A3-L1: packages/ui* must match both packages/ui and packages/ui-icons (plus root)");
+      assert.equal(wsRes.stack.frameworks.includes("vite"), true, "R104 A3-L1: deps from packages/ui-icons must be collected");
+      assert.equal(wsRes.stack.frameworks.includes("tailwindcss"), false, "R104 A3-L1: packages/other must not match packages/ui*");
     }
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");

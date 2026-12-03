@@ -8043,6 +8043,83 @@ function parseJsHexEscapeAt(str, idx) {
   return null;
 }
 
+function scanTwHashVariantSpans(src) {
+  const spans = [];
+  const str = String(src || "");
+  const BT_CH = String.fromCharCode(96);
+  for (let i = 0; i < str.length; i++) {
+    if (i > 0 && str[i - 1] !== BT_CH && !/[\\s"':!]/.test(str[i - 1])) continue;
+    let p = i;
+    if (str[p] === "@") p++;
+    while (p < str.length && /[a-z0-9_-]/i.test(str[p])) p++;
+    if (p >= str.length || str[p] !== "[") continue;
+    let depth = 1;
+    let k = p + 1;
+    let q = null;
+    let hasHash = false;
+    let valid = true;
+    while (k < str.length && depth > 0) {
+      const ch = str[k];
+      if (ch === "\\n" || ch === "\\r" || ch === BT_CH) {
+        valid = false;
+        break;
+      }
+      if (ch === "#") hasHash = true;
+      if (q) {
+        if (ch === "\\\\" && k + 1 < str.length) {
+          k += 2;
+          continue;
+        }
+        if (ch === q) q = null;
+        k++;
+        continue;
+      }
+      if (ch === "\\\\" && k + 1 < str.length) {
+        if (str[k + 1] === "\\n" || str[k + 1] === "\\r") {
+          valid = false;
+          break;
+        }
+        k += 2;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        q = ch;
+        k++;
+        continue;
+      }
+      if (ch === " " || ch === "\\t") {
+        valid = false;
+        break;
+      }
+      if (ch === "[") depth++;
+      else if (ch === "]") {
+        depth--;
+        if (depth === 0) break;
+      }
+      k++;
+    }
+    if (!valid || depth !== 0 || !hasHash) continue;
+    let end = k + 1;
+    if (end < str.length && str[end] === "/") {
+      end++;
+      while (end < str.length && /[a-z0-9_-]/i.test(str[end])) end++;
+    }
+    if (end < str.length && str[end] === ":") {
+      spans.push([i, end + 1]);
+      i = end;
+    }
+  }
+  return spans;
+}
+
+function maskTwHashVariants(src) {
+  const spans = scanTwHashVariantSpans(src);
+  if (spans.length === 0) return String(src || "");
+  const chars = String(src || "").split("");
+  for (const [vs, ve] of spans) maskRange(chars, vs, ve);
+  return chars.join("");
+}
+
 function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupSfc = false, ext = "", extraTwSlices = []) {
   const s = String(remainder || "");
   const regions = computeMarkupRegions(s, isMarkupSfc, ext);
@@ -8843,9 +8920,9 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
           }
         }
       }
-      for (const vm of strippedSeg.matchAll(/(?<=^|[\\s"'\`:!])[a-z0-9_-]*\\[[^\\]\\s]*#[^\\]\\s]*\\]:/gi)) {
-        const gStart = rs + (mapStarts ? mapStarts[vm.index] : vm.index);
-        const gEnd = rs + (mapEnds ? mapEnds[vm.index + vm[0].length - 1] : vm.index + vm[0].length);
+      for (const [vs, ve] of scanTwHashVariantSpans(strippedSeg)) {
+        const gStart = rs + (mapStarts ? mapStarts[vs] : vs);
+        const gEnd = rs + (mapEnds ? mapEnds[ve - 1] : ve);
         maskRange(out, gStart, gEnd);
       }
     }
@@ -9294,9 +9371,9 @@ if (isStyle) {
       const twChars = nonVarsNoQ.split("");
       for (const st of cssApplies) {
         const seg = nonVarsNoQ.slice(st.start, st.bodyEnd);
-        const cleanSeg = seg
-          .replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) || isTokenizedTwArbitraryColor(t) ? t.replace(/[^\\n]/g, " ") : t))
-          .replace(/(?<=^|[\\s"'\`:!])[a-z0-9_-]*\\[(?:[^\\]\\s\\[]|\\[[^\\]\\s]*\\])*#(?:[^\\]\\s\\[]|\\[[^\\]\\s]*\\])*\\]:/gi, (v) => v.replace(/[^\\n]/g, " "));
+        const cleanSeg = maskTwHashVariants(
+          seg.replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) || isTokenizedTwArbitraryColor(t) ? t.replace(/[^\\n]/g, " ") : t))
+        );
         for (let k = 0; k < cleanSeg.length && st.start + k < twChars.length; k++) twChars[st.start + k] = cleanSeg[k];
       }
       nonTwCss = twChars.join("");
@@ -9351,9 +9428,9 @@ if (isStyle) {
           const chChars = ch.text.split("");
           for (const st of aps) {
             const seg = ch.text.slice(st.start, st.bodyEnd);
-            const cleanSeg = seg
-              .replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) || isTokenizedTwArbitraryColor(t) ? t.replace(/[^\\n]/g, " ") : t))
-              .replace(/(?<=^|[\\s"'\`:!])[a-z0-9_-]*\\[(?:[^\\]\\s\\[]|\\[[^\\]\\s]*\\])*#(?:[^\\]\\s\\[]|\\[[^\\]\\s]*\\])*\\]:/gi, (v) => v.replace(/[^\\n]/g, " "));
+            const cleanSeg = maskTwHashVariants(
+              seg.replace(TW_ARB_RE, (t) => (isTwArbitraryViolation(t) || isTokenizedTwArbitraryColor(t) ? t.replace(/[^\\n]/g, " ") : t))
+            );
             for (let k = 0; k < cleanSeg.length && st.start + k < chChars.length; k++) chChars[st.start + k] = cleanSeg[k];
           }
           return { text: chChars.join(""), baseLine: ch.baseLine };
@@ -14028,6 +14105,48 @@ export const Logo = () => (
         const res = runGate(checker, fp, { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_TW_ARBITRARY: "0", DSAF_MAX_IMPORTANT: "0" });
         assert.equal(res.status, expStatus, `R102 (${label}): ${res.stdout}`);
         assert.match(res.stdout, expRe, `R102 (${label}): expected ${expRe}, got ${res.stdout}`);
+      }
+
+      // Round 104 A3-M3: nested bracket #id selector variants inside SVG className & CSS @apply must mask cleanly
+      for (const [label, fn, src, expStatus, env, expRe] of [
+        [
+          "svg nested #id variant",
+          "r104-svg-nested.tsx",
+          'export const S = () => <svg className="[&[data-open]#bad]:opacity-50 has-[[data-open]#bad]:opacity-50 [&:has(>a[data-x]):is(#bad)]:opacity-50" viewBox="0 0 24 24" />;\n',
+          0,
+          { DSAF_MAX_SVG_COLORS: "0" },
+          /svgColors=0\b/,
+        ],
+        [
+          "svg nested #id + real fill=#bad",
+          "r104-svg-real.tsx",
+          'export const S2 = () => <svg className="[&[data-open]#bad]:opacity-50" fill="#bad" viewBox="0 0 24 24" />;\n',
+          1,
+          { DSAF_MAX_SVG_COLORS: "0" },
+          /svgColors=1\b/,
+        ],
+        [
+          "css nested @apply #id variant",
+          "r104-css-nested.css",
+          ".c { @apply [&[data-open]#bad]:opacity-50 has-[[data-open]#bad]:opacity-50 [&:has(>a[data-x]):is(#bad)]:opacity-50; }\n",
+          0,
+          { DSAF_MAX_HARDCODED_COLORS: "0" },
+          /styleColors=0\b/,
+        ],
+        [
+          "vue <style> nested @apply #id variant",
+          "r104-vue-nested.vue",
+          "<template><div /></template>\n<style>.c { @apply [&[data-open]#bad]:opacity-50 has-[[data-open]#bad]:opacity-50; }</style>\n",
+          0,
+          { DSAF_MAX_HARDCODED_COLORS: "0" },
+          /styleColors=0\b/,
+        ],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, src);
+        const res = runGate(checker, fp, env);
+        assert.equal(res.status, expStatus, `R104 (${label}): ${res.stdout}`);
+        assert.match(res.stdout, expRe, `R104 (${label}): expected ${expRe}, got ${res.stdout}`);
       }
     }
 

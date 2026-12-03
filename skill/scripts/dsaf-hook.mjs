@@ -49,6 +49,7 @@ import {
   normalizeJsCssQuoteEscapesPreservingOffsets,
   unwrapStaticJsPropKey,
   offsetToLine,
+  quotedEscLen,
   scanMarkupContexts,
   skipJsRegexInExpr,
   skipJsxElementIfAllowed,
@@ -8393,7 +8394,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     const pHasHover = isPointerGatedCandidate(pClean, false, true);
     const pHasActive = isPointerGatedCandidate(pClean, true, false);
     const selfWrapRe = allowHasWrapper
-      ? /(?<!\\)(?::focus-within(?![a-z-])|:has\(\s*(?:[>*]+\s*)*:focus(?:-visible)?\s*\))/i
+      ? /(?<!\\)(?::focus-within(?![a-z-])|:has\(\s*(?:[>*]\s*)*:focus(?:-visible)?\s*\))/i
       : /(?<!\\):focus-within(?![a-z-])/i;
     if (
       selfWrapRe.test(pClean) &&
@@ -8414,7 +8415,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     if (!base) return false;
     const escBase = base.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const wrapPat = allowHasWrapper
-      ? `^${escBase}(?::focus-within\\b|:has\\(\\s*(?:[>*]+\\s*)*:focus(?:-visible)?\\s*\\))$`
+      ? `^${escBase}(?::focus-within\\b|:has\\(\\s*(?:[>*]\\s*)*:focus(?:-visible)?\\s*\\))$`
       : `^${escBase}:focus-within\\b$`;
     const wrapRe = new RegExp(wrapPat, "i");
     const blkOrder = getBlockOrder(blk);
@@ -12672,10 +12673,80 @@ export function scanUiContent(raw, filePath, options = {}) {
     );
     const twArbSpaceRe =
       /(?<=^|[\s"'`:!])(-?(?:p|px|py|pt|pr|pb|pl|ps|pe|m|mx|my|mt|mr|mb|ml|ms|me|gap|gap-x|gap-y|space-x|space-y|rounded(?:-[a-z]+)?|(?:min-|max-)?(?:w|h|size)|inset(?:-[xy])?|top|right|bottom|left|start|end)-\[-?\d+(?:\.\d+)?px\]!?|\[(?:padding|margin|gap|row-gap|column-gap|width|height|min-width|max-width|min-height|max-height|inset|top|right|bottom|left|border-radius)(?:-(?:top|right|bottom|left|inline|block)(?:-(?:start|end))?)?:[\s_]*-?\d+(?:\.\d+)?px\]!?)/gi;
+    const scanTwHashVariantSpans = (src) => {
+      const spans = [];
+      const str = String(src || "");
+      for (let i = 0; i < str.length; i++) {
+        if (i > 0 && !/[\s"'`:!]/.test(str[i - 1])) continue;
+        let p = i;
+        if (str[p] === "@") p++;
+        while (p < str.length && /[a-z0-9_-]/i.test(str[p])) p++;
+        if (p >= str.length || str[p] !== "[") continue;
+        let depth = 1;
+        let k = p + 1;
+        let q = null;
+        let hasHash = false;
+        let valid = true;
+        while (k < str.length && depth > 0) {
+          const ch = str[k];
+          if (ch === "\n" || ch === "\r" || ch === "`") {
+            valid = false;
+            break;
+          }
+          if (ch === "#") hasHash = true;
+          if (q) {
+            if (ch === "\\" && k + 1 < str.length) {
+              k += 2;
+              continue;
+            }
+            if (ch === q) q = null;
+            k++;
+            continue;
+          }
+          if (ch === "\\" && k + 1 < str.length) {
+            if (str[k + 1] === "\n" || str[k + 1] === "\r") {
+              valid = false;
+              break;
+            }
+            k += 2;
+            continue;
+          }
+          if (ch === '"' || ch === "'") {
+            q = ch;
+            k++;
+            continue;
+          }
+          if (ch === " " || ch === "\t") {
+            valid = false;
+            break;
+          }
+          if (ch === "[") depth++;
+          else if (ch === "]") {
+            depth--;
+            if (depth === 0) break;
+          }
+          k++;
+        }
+        if (!valid || depth !== 0 || !hasHash) continue;
+        let end = k + 1;
+        if (end < str.length && str[end] === "/") {
+          end++;
+          while (end < str.length && /[a-z0-9_-]/i.test(str[end])) end++;
+        }
+        if (end < str.length && str[end] === ":") {
+          spans.push([i, end + 1]);
+          i = end;
+        }
+      }
+      return spans;
+    };
     const nonTwChars = nonVars.split("");
     for (const m of twSurface.matchAll(twArbColorRe)) {
       if (!isHardcodedTwArbitraryColor(m[1]) && !isTokenizedTwArbitraryColor(m[1])) continue;
       maskRangePreservingLines(nonTwChars, m.index, m.index + m[0].length);
+    }
+    for (const [vs, ve] of scanTwHashVariantSpans(twSurface)) {
+      maskRangePreservingLines(nonTwChars, vs, ve);
     }
     const nonTwHex = nonTwChars.join("");
     const maskCssUrlsAndHeaders = (cssStr, maskHeaders = true) => {
@@ -12690,14 +12761,14 @@ export function scanUiContent(raw, filePath, options = {}) {
           const c = noUrlCss[i];
           if (q) {
             if (c === "\\" && i + 1 < noUrlCss.length) {
-              i++;
+              i += quotedEscLen(noUrlCss, i, noUrlCss.length) - 1;
               continue;
             }
             if (c === q || c === "\n") q = null;
             continue;
           }
           if (c === "\\" && i + 1 < noUrlCss.length) {
-            i++;
+            i += quotedEscLen(noUrlCss, i, noUrlCss.length) - 1;
             continue;
           }
           if (c === '"' || c === "'") {
@@ -18837,6 +18908,31 @@ function runSelfTest() {
       assert.equal(r103FwInfo.focusKind, "focus-within");
       assert.equal(r103FwInfo.targetPrefixes.has("[&>button]"), true);
       assert.equal(r103FwInfo.focusTargetOrder, "after");
+
+      // R104 A3-M1 (ReDoS in isBranchTargetOnlySafe :has wrapper regex) & A3-M2 (Tailwind arbitrary #id selector variants in @apply)
+      const r104RedosT0 = performance.now();
+      const r104RedosRes = scanUiContent(".card:has(****************************div) { outline: none; }\n", "r104-redos.css", { tier: "floor" });
+      const r104RedosMs = performance.now() - r104RedosT0;
+      assert.equal(r104RedosRes.counts.floor, 1, "R104 A3-M1: adversarial :has(**...**div) must still detect missing focus indicator");
+      assert.ok(r104RedosMs < 500, `R104 A3-M1: expected linear scan (< 500ms), took ${r104RedosMs.toFixed(1)}ms`);
+
+      const r104ApplyOk = scanUiContent(
+        ".card { @apply [&_#bad]:p-4 [&:is(#bad)]:p-4 has-[#bad,_#bed]:flex [&:has(>a[data-x]):is(#bad)]:p-4; }\n",
+        "r104-apply-ok.css",
+        { tier: "reflex" }
+      );
+      assert.equal(
+        r104ApplyOk.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length,
+        0,
+        `R104 A3-M2: Tailwind #id selector variants in @apply must not trigger dsaf/hardcoded-color: ${JSON.stringify(r104ApplyOk.active)}`
+      );
+
+      const r104ApplyArb = scanUiContent(".card { @apply [&_#bad]:bg-[#ff00aa]; }\n", "r104-apply-arb.css", { tier: "reflex" });
+      assert.equal(r104ApplyArb.active.filter((f) => f.ruleId === "dsaf/tailwind-arbitrary").length, 1, "R104 A3-M2: must still flag bg-[#ff00aa]");
+      assert.equal(r104ApplyArb.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 0, "R104 A3-M2: must not double-flag #bad or bg-[#ff00aa]");
+
+      const r104ApplyReal = scanUiContent(".card { @apply [&_#bad]:p-4; color: #bad; }\n", "r104-apply-real.css", { tier: "reflex" });
+      assert.equal(r104ApplyReal.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 1, "R104 A3-M2: real CSS color: #bad must still trigger dsaf/hardcoded-color");
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

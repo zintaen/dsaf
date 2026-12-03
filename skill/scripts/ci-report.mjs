@@ -245,6 +245,8 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
     if (src[afterName] === "=") return null;
     let attrQ = null;
     let sawAttr = false;
+    let expectAttrVal = false;
+    let nonExpr = "";
     while (j < limit) {
       const c = src[j];
       if (attrQ) {
@@ -254,19 +256,24 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
         continue;
       }
       if (c === '"' || c === "'") {
+        if (!expectAttrVal) return null;
         attrQ = c;
         sawAttr = true;
+        expectAttrVal = false;
         j++;
         continue;
       }
       if (c === "{") {
+        if (!expectAttrVal && /(?:^|\s)extends\s*$/.test(nonExpr)) return null;
         const eb = findBalancedDelimEndSimple(src, j, "{", "}", true);
         if (eb === -1 || eb >= limit) return null;
         sawAttr = true;
+        expectAttrVal = false;
         j = eb + 1;
         continue;
       }
       if (c === ">") {
+        if (/(?:^|\s)extends\s+[^\s=/>]/.test(nonExpr)) return null;
         let pChk = j - 1;
         while (pChk > ltPos && /\s/.test(src[pChk])) pChk--;
         const selfClosing = src[pChk] === "/";
@@ -302,6 +309,8 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
       }
       if (c === "=") {
         sawAttr = true;
+        expectAttrVal = true;
+        nonExpr += "=";
         let vPos = j + 1;
         while (vPos < limit && /\s/.test(src[vPos])) vPos++;
         if (vPos >= limit || (src[vPos] !== '"' && src[vPos] !== "'" && src[vPos] !== "{")) return null;
@@ -309,6 +318,12 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
         continue;
       }
       if (!/[\sA-Za-z0-9_.:-]/.test(c)) return null;
+      if (/\s/.test(c)) {
+        nonExpr += " ";
+      } else {
+        expectAttrVal = false;
+        nonExpr += c;
+      }
       j++;
     }
     return null;
@@ -1261,7 +1276,7 @@ function isHtmlAttrAssign(chars, quoteIdx) {
     const c = tail[k];
     if (q) {
       if ((braceStack.length > 0 || dirBrack > 0 || qIsJs) && c === "\\" && k + 1 < tail.length) {
-        k++;
+        k += quotedEscLen(tail, k, tail.length) - 1;
         continue;
       }
       if (q === "`" && c === "$" && k + 1 < tail.length && tail[k + 1] === "{") {
@@ -2092,8 +2107,11 @@ function canStartBacktickAfterJsContext(s, backtickIdx, ctx) {
 }
 
 function createOpenMarkupCursor(rawSrc, chars, options = {}) {
-  const isMarkupSfc = Boolean(options?.isMarkupSfc);
-  const braceExprs = options?.braceExprs !== undefined ? Boolean(options.braceExprs) : !isMarkupSfc;
+  const isAstroPath = /\.astro$/i.test(String(options?.filePath || ""));
+  const hasExplicitNonAstroFile = Boolean(options?.filePath) && !isAstroPath;
+  const isMarkupSfc = Boolean(options?.isMarkupSfc) || isAstroPath;
+  const braceExprs =
+    options?.braceExprs !== undefined ? Boolean(options.braceExprs) : (!Boolean(options?.isMarkupSfc) || isAstroPath);
   const mustacheExprs = Boolean(options?.mustacheExprs);
   const allowJsx =
     options?.allowJsx !== undefined ? Boolean(options.allowJsx) : !isMarkupSfc && !isNonJsxPath(options?.filePath);
@@ -2106,12 +2124,15 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
   let rawTagCloseEnd = -1;
   let i = 0;
   let fmFenceEnd = -1;
-  const fmOpenM = /^(?:\uFEFF)?[ \t\r\n]*---(?=[ \t]*(?:\r?\n|$))/.exec(rawSrc);
-  if (fmOpenM) {
-    const afterOpenLine = rawSrc.indexOf("\n", fmOpenM[0].length);
-    if (afterOpenLine !== -1) {
-      const fmClose = findAstroFrontmatterEnd(rawSrc, afterOpenLine + 1);
-      if (fmClose) fmFenceEnd = fmClose.fenceEnd;
+  const allowFrontmatter = isAstroPath || !hasExplicitNonAstroFile;
+  if (allowFrontmatter) {
+    const fmOpenM = /^(?:\uFEFF)?[ \t\r\n]*---(?=[ \t]*(?:\r?\n|$))/.exec(rawSrc);
+    if (fmOpenM) {
+      const afterOpenLine = rawSrc.indexOf("\n", fmOpenM[0].length);
+      if (afterOpenLine !== -1) {
+        const fmClose = findAstroFrontmatterEnd(rawSrc, afterOpenLine + 1);
+        if (fmClose) fmFenceEnd = fmClose.fenceEnd;
+      }
     }
   }
   let sfcEntered = false;
@@ -4086,6 +4107,11 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
     const ch = s[i];
     if (quote) {
       if (ch === "\\" && i + 1 < s.length) {
+        if (allowTemplateExpr) {
+          const esc = advanceTemplateEscapeInsideQuote(s, i, s.length, quote);
+          i = esc.nextIdx;
+          continue;
+        }
         i += quotedEscLen(s, i, s.length);
         continue;
       }
@@ -4102,7 +4128,7 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
       continue;
     }
     if (ch === "\\" && i + 1 < s.length) {
-      i += 2;
+      i = allowTemplateExpr ? advanceTemplateEscapeOutsideQuote(s, i, s.length) : i + 2;
       continue;
     }
     if (ch === "/" && s[i + 1] === "*") {
@@ -4149,6 +4175,11 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
             const dc = s[j];
             if (declQuote) {
               if (dc === "\\" && j + 1 < s.length) {
+                if (allowTemplateExpr) {
+                  const esc = advanceTemplateEscapeInsideQuote(s, j, s.length, declQuote);
+                  j = esc.nextIdx;
+                  continue;
+                }
                 j += quotedEscLen(s, j, s.length);
                 continue;
               }
@@ -4165,7 +4196,7 @@ export function blankCssCustomPropDeclsPreservingLines(cssSlice, opts = {}) {
               continue;
             }
             if (dc === "\\" && j + 1 < s.length) {
-              j += 2;
+              j = allowTemplateExpr ? advanceTemplateEscapeOutsideQuote(s, j, s.length) : j + 2;
               continue;
             }
             if (dc === "/" && s[j + 1] === "*") {
@@ -5073,14 +5104,14 @@ export function stripRawCssCommentsPreservingLines(cssStr) {
     const ch = s[i];
     if (q) {
       if (ch === "\\" && i + 1 < s.length) {
-        i++;
+        i += quotedEscLen(s, i, s.length) - 1;
         continue;
       }
       if (ch === q || ch === "\n") q = null;
       continue;
     }
     if (ch === "\\" && i + 1 < s.length) {
-      i++;
+      i += quotedEscLen(s, i, s.length) - 1;
       continue;
     }
     if (ch === '"' || ch === "'") {
@@ -5748,7 +5779,7 @@ function extractDangerouslySetInnerHtmlExprSpans(openTagStr) {
         const ec = srcTag[ei];
         if (eq) {
           if (ec === "\\" && ei + 1 < outerEnd) {
-            ei += 2;
+            ei += quotedEscLen(srcTag, ei, outerEnd);
             continue;
           }
           if (eq === "`" && ec === "$" && srcTag[ei + 1] === "{") {
@@ -6266,7 +6297,7 @@ export function extractStyledAttrsStyleValueSpans(src, argsStart, argsEnd, allow
     for (let k = s0; k < e0; k++) {
       const kc = s[k];
       if (q) {
-        if (kc === "\\" && k + 1 < e0) { k++; continue; }
+        if (kc === "\\" && k + 1 < e0) { k += quotedEscLen(s, k, e0) - 1; continue; }
         if (q === "`" && kc === "$" && k + 1 < e0 && s[k + 1] === "{") {
           const se = findBalancedDelimEndSimple(s, k + 1, "{", "}", allowJsx);
           if (se !== -1 && se < e0) { ls = "}"; k = se; continue; }
@@ -6312,7 +6343,7 @@ export function extractStyledAttrsStyleValueSpans(src, argsStart, argsEnd, allow
     for (let k = s0; k < e0 - 1; k++) {
       const kc = s[k];
       if (q) {
-        if (kc === "\\" && k + 1 < e0) { k++; continue; }
+        if (kc === "\\" && k + 1 < e0) { k += quotedEscLen(s, k, e0) - 1; continue; }
         if (q === "`" && kc === "$" && k + 1 < e0 && s[k + 1] === "{") {
           const se = findBalancedDelimEndSimple(s, k + 1, "{", "}", allowJsx);
           if (se !== -1 && se < e0) { ls = "}"; k = se; continue; }
@@ -6348,7 +6379,7 @@ export function extractStyledAttrsStyleValueSpans(src, argsStart, argsEnd, allow
     for (let k = bs0; k < be0; k++) {
       const kc = s[k];
       if (q) {
-        if (kc === "\\" && k + 1 < be0) { k++; continue; }
+        if (kc === "\\" && k + 1 < be0) { k += quotedEscLen(s, k, be0) - 1; continue; }
         if (q === "`" && kc === "$" && k + 1 < be0 && s[k + 1] === "{") {
           const se = findBalancedDelimEndSimple(s, k + 1, "{", "}", allowJsx);
           if (se !== -1 && se < be0) { ls = "}"; k = se; continue; }
@@ -6479,7 +6510,7 @@ export function extractStyledAttrsStyleValueSpans(src, argsStart, argsEnd, allow
     for (let k = l; k < r; k++) {
       const kc = s[k];
       if (q) {
-        if (kc === "\\" && k + 1 < r) { k++; continue; }
+        if (kc === "\\" && k + 1 < r) { k += quotedEscLen(s, k, r) - 1; continue; }
         if (q === "`" && kc === "$" && k + 1 < r && s[k + 1] === "{") {
           const se = findBalancedDelimEndSimple(s, k + 1, "{", "}", allowJsx);
           if (se !== -1 && se < r) { ls = "}"; k = se; continue; }
@@ -7375,7 +7406,7 @@ export function stripTrailingTsCastEnd(str, start, end, findBalFn = null) {
     const c = str[k];
     if (q) {
       if (c === "\\" && k + 1 < r) {
-        k++;
+        k += quotedEscLen(str, k, r) - 1;
         continue;
       }
       if (q === "`" && c === "$" && k + 1 < r && str[k + 1] === "{") {
@@ -7843,7 +7874,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                 const sc = rest[si];
                 if (sq) {
                   if (sc === "\\" && si + 1 < rest.length) {
-                    si++;
+                    si += quotedEscLen(rest, si, rest.length) - 1;
                     continue;
                   }
                   if (sc === sq || (sq !== "`" && sc === "\n")) sq = null;
@@ -7878,7 +7909,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                       let qk = si + 1;
                       while (qk < rest.length) {
                         if (rest[qk] === "\\" && qk + 1 < rest.length) {
-                          qk += 2;
+                          qk += quotedEscLen(rest, qk, rest.length);
                           continue;
                         }
                         if (rest[qk] === "$" && rest[qk + 1] === "{") {
@@ -7908,7 +7939,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                       let qk = si + 1;
                       while (qk < rest.length && rest[qk] !== "\n") {
                         if (rest[qk] === "\\" && qk + 1 < rest.length) {
-                          qk += 2;
+                          qk += quotedEscLen(rest, qk, rest.length);
                           continue;
                         }
                         if (rest[qk] === sc) {
@@ -13677,6 +13708,66 @@ function runSelfTest() {
         ["style", "template", "p"],
         "R103 A4-M2: multiline <style> closing on url(https://...) line must still parse following <template>"
       );
+    }
+
+    // R104 regression tests (Area 4 A4-M1..A4-M5, A4-L1..A4-L2)
+    {
+      const crlf = "\\" + "\r\n";
+
+      // A4-M1: blankCssCustomPropDeclsPreservingLines template-literal escape parity
+      const r104TplProp = blankCssCustomPropDeclsPreservingLines('--x: "\\\\\\\\"; color: #ff00aa;', { allowTemplateExpr: true });
+      assert.match(r104TplProp, /color:\s*#ff00aa;/, `R104 A4-M1: escaped backslash in template custom prop must not leave quote open: ${r104TplProp}`);
+      const r104TplEscQ = blankCssCustomPropDeclsPreservingLines('--x: "\\\\" ; color: #bad;"; color: #ff00aa;', { allowTemplateExpr: true });
+      assert.doesNotMatch(r104TplEscQ, /#bad/, "R104 A4-M1: template-escaped quote must stay inside custom prop");
+      assert.match(r104TplEscQ, /color:\s*#ff00aa;/, "R104 A4-M1: trailing property after template-escaped quote must remain intact");
+
+      // A4-M2: scanSimpleJsxTagEnd must reject TS generic constraints with extends
+      for (const tsSrc of [
+        'const f = <T extends "foo">(x: T) => x; // <button class="outline-none" />\nconst ok = 1;',
+        'const g = <T extends { a: 1 }>(x: T) => x; // <button class="outline-none" />\nconst ok = 1;',
+        'const h = <T extends Foo>(x: T) => x; // <button class="outline-none" /></T>\nconst ok = 1;',
+      ]) {
+        const stripped = stripCommentsPreservingLines(tsSrc, { filePath: "a.tsx" });
+        assert.doesNotMatch(stripped, /outline-none/, `R104 A4-M2: TS generic extends constraint must not masquerade as JSX: ${tsSrc}`);
+      }
+      const jsxPos = stripCommentsPreservingLines('<Foo extends="bar">https://a.test</Foo>\n<Bar {...props}>https://b.test</Bar>', { filePath: "a.tsx" });
+      assert.match(jsxPos, /https:\/\/a\.test/, "R104 A4-M2 positive: JSX extends= attribute must preserve body URL");
+      assert.match(jsxPos, /https:\/\/b\.test/, "R104 A4-M2 positive: JSX spread attribute must preserve body URL");
+
+      // A4-M3: isHtmlAttrAssign CRLF continuation
+      const r104AttrSrc = `<div title={"a${crlf}} data-k=\\"x\\""} data-ok="1" /><span />`;
+      const r104AttrTags = scanMarkupContexts(r104AttrSrc, { filePath: "a.tsx" }).openTags;
+      assert.deepEqual(r104AttrTags.map((t) => t.tag), ["div", "span"], "R104 A4-M3: CRLF string inside JSX attr expr must not split tag");
+
+      // A4-M4: hasCloseTagInSameScope CRLF continuation inside quote & template strings
+      const r104CloseQ = `const f1 = <Foo>(a = "x${crlf}</Foo>") => a;\nconst b1 = <svg><path /></svg>;`;
+      const r104CloseBt = `const f2 = <Foo>(a = \`x${crlf}</Foo>\`) => a;\nconst b2 = <svg><path /></svg>;`;
+      assert.equal(findSvgBlockRanges(r104CloseQ, { filePath: "a.tsx" }).length, 1, "R104 A4-M4: CRLF in quoted default arg must not trigger fake </Foo> match");
+      assert.equal(findSvgBlockRanges(r104CloseBt, { filePath: "a.tsx" }).length, 1, "R104 A4-M4: CRLF in template default arg must not trigger fake </Foo> match");
+
+      // A4-M5: stripRawCssCommentsPreservingLines CRLF string continuation
+      const r104RawCss = `.a { content: "a${crlf}/* keep */"; /* drop */ color: #ff00aa; }`;
+      const r104RawOut = stripRawCssCommentsPreservingLines(r104RawCss);
+      assert.equal(r104RawOut.length, r104RawCss.length, "R104 A4-M5: length must be preserved");
+      assert.match(r104RawOut, /\/\* keep \*\//, "R104 A4-M5: /* keep */ inside CRLF-continued string must remain");
+      assert.doesNotMatch(r104RawOut, /drop/, "R104 A4-M5: /* drop */ after CRLF-continued string must be stripped");
+
+      // A4-L1: extractDangerouslySetInnerHtmlExprSpans, extractStyledAttrsStyleValueSpans, stripTrailingTsCastEnd CRLF
+      const r104DngSpans = extractDangerouslySetInnerHtmlExprSpans(`<style dangerouslySetInnerHTML={{ __html: "a${crlf}}" }} />`);
+      assert.equal(r104DngSpans.length, 1, "R104 A4-L1: dangerouslySetInnerHTML CRLF string continuation must yield 1 span");
+      const r104AttrsStr = `p => { const s = "a${crlf}return"; return { style: { color: "#ff00aa" } }; }`;
+      const r104AttrsSpans = extractStyledAttrsStyleValueSpans(r104AttrsStr, 0, r104AttrsStr.length, true);
+      assert.equal(r104AttrsSpans.length, 1, "R104 A4-L1: styled attrs CRLF continuation must still extract style value span");
+      const r104CastStr = `"hello${crlf} as string"`;
+      assert.equal(stripTrailingTsCastEnd(r104CastStr, 0, r104CastStr.length), r104CastStr.length, "R104 A4-L1: CRLF string continuation must not trip TS cast stripper");
+
+      // A4-L2: createOpenMarkupCursor must not treat non-SFC leading --- as Astro frontmatter
+      const r104TsxDashes = '---\nconst x = 1; // <div class="outline-none" />\n---\nconst y = 2;';
+      const r104TsxOut = stripCommentsPreservingLines(r104TsxDashes, { filePath: "a.tsx" });
+      assert.doesNotMatch(r104TsxOut, /outline-none/, "R104 A4-L2: non-SFC .tsx leading --- must still strip JS comments");
+      const r104AstroPathOut = stripCommentsPreservingLines('---\nconst a = 1; // strip-fm\n---\nhttps://example.com // keep-body\n', { filePath: "Page.astro" });
+      assert.doesNotMatch(r104AstroPathOut, /strip-fm/, "R104 A4-L2: .astro filePath must still strip frontmatter comments");
+      assert.match(r104AstroPathOut, /https:\/\/example\.com \/\/ keep-body/, "R104 A4-L2: .astro filePath without isMarkupSfc must preserve template body prose");
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

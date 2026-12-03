@@ -104,17 +104,38 @@ const SPACING_RADIUS_JS_PROP_RE = new RegExp(
 );
 
 const PX_VALUE_RE = /(?<![\w.])(\d+(?:\.\d+)?|\.\d+)px\b/gi;
+const DANGEROUS_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const hasOwn = (obj, k) => Object.prototype.hasOwnProperty.call(obj, k);
+
+export function cloneSafeDtcgValue(val) {
+  if (!val || typeof val !== "object") return val;
+  if (Array.isArray(val)) return val.map(cloneSafeDtcgValue);
+  const out = {};
+  for (const [k, v] of Object.entries(val)) {
+    if (DANGEROUS_OBJ_KEYS.has(k)) continue;
+    out[k] = cloneSafeDtcgValue(v);
+  }
+  return out;
+}
 
 function getNodeExtModes(node) {
-  const ext = node?.$extensions ?? node?.extensions;
+  if (!node || typeof node !== "object" || Array.isArray(node)) return null;
+  const ext = hasOwn(node, "$extensions") ? node.$extensions : hasOwn(node, "extensions") ? node.extensions : null;
   if (!ext || typeof ext !== "object" || Array.isArray(ext)) return null;
-  const raw = ext.mode ?? ext.modes ?? ext["com.figma.mode"] ?? ext["com.figma.modes"] ?? ext["org.designtokens.mode"];
+  let raw = null;
+  for (const mk of ["mode", "modes", "com.figma.mode", "com.figma.modes", "org.designtokens.mode"]) {
+    if (hasOwn(ext, mk) && ext[mk] !== undefined && ext[mk] !== null) {
+      raw = ext[mk];
+      break;
+    }
+  }
   return raw && typeof raw === "object" && !Array.isArray(raw) && Object.keys(raw).length > 0 ? raw : null;
 }
 
 function hasNonMetaObjectChild(node) {
   return Object.entries(node).some(
     ([k, v]) =>
+      !DANGEROUS_OBJ_KEYS.has(k) &&
       (!k.startsWith("$") || k === "$root") &&
       k !== "type" &&
       k !== "description" &&
@@ -127,7 +148,8 @@ function hasNonMetaObjectChild(node) {
 
 function isW3cDimensionObj(obj) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
-  if (typeof obj.unit !== "string" || !obj.unit.trim()) return false;
+  if (!hasOwn(obj, "unit") || typeof obj.unit !== "string" || !obj.unit.trim()) return false;
+  if (!hasOwn(obj, "value")) return false;
   const numOk =
     (typeof obj.value === "number" && Number.isFinite(obj.value)) ||
     (typeof obj.value === "string" && /^-?(?:\d+(?:\.\d+)?|\.\d+)$/.test(obj.value.trim()));
@@ -139,12 +161,12 @@ function isW3cDimensionObj(obj) {
 function hasNestedTokenDescendant(obj) {
   if (!obj || typeof obj !== "object" || Array.isArray(obj)) return false;
   for (const [k, v] of Object.entries(obj)) {
-    if ((k.startsWith("$") && k !== "$root") || k === "extensions") continue;
+    if (DANGEROUS_OBJ_KEYS.has(k) || (k.startsWith("$") && k !== "$root") || k === "extensions") continue;
     if (v && typeof v === "object" && !Array.isArray(v)) {
       if (
-        Object.prototype.hasOwnProperty.call(v, "$value") ||
-        typeof v.$ref === "string" ||
-        (Object.prototype.hasOwnProperty.call(v, "value") && !isW3cDimensionObj(v)) ||
+        hasOwn(v, "$value") ||
+        (hasOwn(v, "$ref") && typeof v.$ref === "string") ||
+        (hasOwn(v, "value") && !isW3cDimensionObj(v)) ||
         (Boolean(getNodeExtModes(v)) && !hasNonMetaObjectChild(v)) ||
         hasNestedTokenDescendant(v)
       ) {
@@ -156,7 +178,7 @@ function hasNestedTokenDescendant(obj) {
 }
 
 function lookupGroupSegTarget(node, seg) {
-  if (!node || typeof node !== "object" || Array.isArray(node) || !Object.prototype.hasOwnProperty.call(node, seg)) {
+  if (DANGEROUS_OBJ_KEYS.has(seg) || !node || typeof node !== "object" || Array.isArray(node) || !hasOwn(node, seg)) {
     return null;
   }
   return node[seg];
@@ -185,10 +207,10 @@ function isTokenLeafObject(obj) {
     obj &&
       typeof obj === "object" &&
       !Array.isArray(obj) &&
-      (Object.prototype.hasOwnProperty.call(obj, "$value") ||
-        Object.prototype.hasOwnProperty.call(obj, "$ref") ||
+      (hasOwn(obj, "$value") ||
+        hasOwn(obj, "$ref") ||
         (Boolean(getNodeExtModes(obj)) && !hasNonMetaObjectChild(obj)) ||
-        (Object.prototype.hasOwnProperty.call(obj, "value") && !hasNestedTokenDescendant(obj)))
+        (hasOwn(obj, "value") && !hasNestedTokenDescendant(obj)))
   );
 }
 
@@ -201,17 +223,14 @@ function isMetaOnlyTokenOverride(obj) {
 }
 
 function mergeExtensionObjects(baseExt, localExt) {
-  const outExt = { ...structuredClone(baseExt), ...structuredClone(localExt) };
+  const safeBase = cloneSafeDtcgValue(baseExt);
+  const safeLocal = cloneSafeDtcgValue(localExt);
+  const outExt = { ...safeBase, ...safeLocal };
   for (const mk of ["mode", "modes", "com.figma.mode", "com.figma.modes", "org.designtokens.mode"]) {
-    if (
-      baseExt[mk] &&
-      typeof baseExt[mk] === "object" &&
-      !Array.isArray(baseExt[mk]) &&
-      localExt[mk] &&
-      typeof localExt[mk] === "object" &&
-      !Array.isArray(localExt[mk])
-    ) {
-      outExt[mk] = { ...structuredClone(baseExt[mk]), ...structuredClone(localExt[mk]) };
+    const bv = hasOwn(safeBase, mk) ? safeBase[mk] : null;
+    const lv = hasOwn(safeLocal, mk) ? safeLocal[mk] : null;
+    if (bv && typeof bv === "object" && !Array.isArray(bv) && lv && typeof lv === "object" && !Array.isArray(lv)) {
+      outExt[mk] = { ...bv, ...lv };
     }
   }
   return outExt;
@@ -220,11 +239,12 @@ function mergeExtensionObjects(baseExt, localExt) {
 function mergeResolvedDtcgGroups(baseNode, localNode) {
   const out = {};
   for (const [k, v] of Object.entries(baseNode)) {
-    out[k] = v && typeof v === "object" && !Array.isArray(v) ? structuredClone(v) : v;
+    if (DANGEROUS_OBJ_KEYS.has(k)) continue;
+    out[k] = v && typeof v === "object" ? cloneSafeDtcgValue(v) : v;
   }
   for (const [k, v] of Object.entries(localNode)) {
-    if (k === "$extends") continue;
-    const baseVal = out[k];
+    if (DANGEROUS_OBJ_KEYS.has(k) || k === "$extends") continue;
+    const baseVal = hasOwn(out, k) ? out[k] : undefined;
     if (
       baseVal &&
       typeof baseVal === "object" &&
@@ -234,11 +254,13 @@ function mergeResolvedDtcgGroups(baseNode, localNode) {
       !Array.isArray(v)
     ) {
       if (isTokenLeafObject(baseVal) && (isTokenLeafObject(v) || isMetaOnlyTokenOverride(v))) {
-        const mergedLeaf = { ...structuredClone(baseVal), ...structuredClone(v) };
+        const mergedLeaf = { ...cloneSafeDtcgValue(baseVal), ...cloneSafeDtcgValue(v) };
         if (
+          hasOwn(baseVal, "$extensions") &&
           baseVal.$extensions &&
           typeof baseVal.$extensions === "object" &&
           !Array.isArray(baseVal.$extensions) &&
+          hasOwn(v, "$extensions") &&
           v.$extensions &&
           typeof v.$extensions === "object" &&
           !Array.isArray(v.$extensions)
@@ -246,23 +268,25 @@ function mergeResolvedDtcgGroups(baseNode, localNode) {
           mergedLeaf.$extensions = mergeExtensionObjects(baseVal.$extensions, v.$extensions);
         }
         if (
+          hasOwn(baseVal, "extensions") &&
           baseVal.extensions &&
           typeof baseVal.extensions === "object" &&
           !Array.isArray(baseVal.extensions) &&
+          hasOwn(v, "extensions") &&
           v.extensions &&
           typeof v.extensions === "object" &&
           !Array.isArray(v.extensions)
         ) {
           mergedLeaf.extensions = mergeExtensionObjects(baseVal.extensions, v.extensions);
         }
-        if (Object.prototype.hasOwnProperty.call(v, "$value")) {
+        if (hasOwn(v, "$value")) {
           delete mergedLeaf.$ref;
           delete mergedLeaf.value;
-        } else if (Object.prototype.hasOwnProperty.call(v, "value")) {
+        } else if (hasOwn(v, "value")) {
           delete mergedLeaf.$value;
           delete mergedLeaf.$ref;
         }
-        if (Object.prototype.hasOwnProperty.call(v, "$ref")) {
+        if (hasOwn(v, "$ref")) {
           delete mergedLeaf.$value;
           delete mergedLeaf.value;
         }
@@ -270,10 +294,10 @@ function mergeResolvedDtcgGroups(baseNode, localNode) {
       } else if (!isTokenLeafObject(v) && !isTokenLeafObject(baseVal)) {
         out[k] = mergeResolvedDtcgGroups(baseVal, v);
       } else {
-        out[k] = structuredClone(v);
+        out[k] = cloneSafeDtcgValue(v);
       }
     } else {
-      out[k] = v && typeof v === "object" && !Array.isArray(v) ? structuredClone(v) : v;
+      out[k] = v && typeof v === "object" ? cloneSafeDtcgValue(v) : v;
     }
   }
   return out;
@@ -367,7 +391,7 @@ export function resolveDtcgExtends(root, issuesOut = null) {
         inheritedType = getOwnGroupType(resolvedCur) ?? inheritedType;
         inheritedCur = null;
         cur = lookupGroupSegTarget(resolvedCur, seg);
-        curResolved = !cur || typeof cur !== "object" || Array.isArray(cur) || typeof cur.$extends !== "string";
+        curResolved = !cur || typeof cur !== "object" || Array.isArray(cur) || !(hasOwn(cur, "$extends") && typeof cur.$extends === "string");
         if (cur === null) return null;
       }
       if (!cur || typeof cur !== "object" || Array.isArray(cur)) return null;
@@ -393,7 +417,7 @@ export function resolveDtcgExtends(root, issuesOut = null) {
     stack.add(node);
     let hitCycle = false;
     let resolvedBase = null;
-    if (typeof node.$extends === "string") {
+    if (hasOwn(node, "$extends") && typeof node.$extends === "string") {
       const groupPath = pathSegs.length > 0 ? pathSegs.join(".") : "(root)";
       const segs = parseExtendsRefSegs(node.$extends);
       if (!segs) {
@@ -414,21 +438,24 @@ export function resolveDtcgExtends(root, issuesOut = null) {
         }
       }
     }
-    const fallbackType = typeof node.$__dsafFallbackType === "string" && node.$__dsafFallbackType ? node.$__dsafFallbackType : null;
+    const fallbackType =
+      hasOwn(node, "$__dsafFallbackType") && typeof node.$__dsafFallbackType === "string" && node.$__dsafFallbackType
+        ? node.$__dsafFallbackType
+        : null;
     let localCopy = {};
     for (const [k, v] of Object.entries(node)) {
-      if (k === "$extends" || k === "$__dsafFallbackType") continue;
+      if (DANGEROUS_OBJ_KEYS.has(k) || k === "$extends" || k === "$__dsafFallbackType") continue;
       localCopy[k] =
         v && typeof v === "object" && !Array.isArray(v) && !k.startsWith("$")
           ? resolveGroup(v, stack, [...pathSegs, k])
-          : v;
+          : cloneSafeDtcgValue(v);
     }
     if (resolvedBase) {
-      if (typeof node.$extensions === "object" && node.$extensions) {
-        localCopy.$extensions = structuredClone(node.$extensions);
+      if (hasOwn(node, "$extensions") && typeof node.$extensions === "object" && node.$extensions) {
+        localCopy.$extensions = cloneSafeDtcgValue(node.$extensions);
       }
-      if (typeof node.extensions === "object" && node.extensions) {
-        localCopy.extensions = structuredClone(node.extensions);
+      if (hasOwn(node, "extensions") && typeof node.extensions === "object" && node.extensions) {
+        localCopy.extensions = cloneSafeDtcgValue(node.extensions);
       }
       localCopy = mergeResolvedDtcgGroups(resolvedBase, localCopy);
     }
@@ -441,19 +468,6 @@ export function resolveDtcgExtends(root, issuesOut = null) {
     return localCopy;
   };
   return resolveGroup(root, new Set(), []);
-}
-
-const DANGEROUS_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-
-function cloneSafeDtcgValue(val) {
-  if (!val || typeof val !== "object") return val;
-  if (Array.isArray(val)) return val.map(cloneSafeDtcgValue);
-  const out = {};
-  for (const [k, v] of Object.entries(val)) {
-    if (DANGEROUS_OBJ_KEYS.has(k)) continue;
-    out[k] = cloneSafeDtcgValue(v);
-  }
-  return out;
 }
 
 function prepareFileTreeForMerge(json) {
@@ -550,63 +564,69 @@ function flattenTokensFromExpanded(expandedSource, extendsIssues = []) {
   const tokens = [];
   function walk(node, path = [], inheritedType = null) {
     if (!node || typeof node !== "object" || Array.isArray(node)) return;
-    const hasDollarVal = Object.prototype.hasOwnProperty.call(node, "$value");
-    const rawLegacyVal = node.value;
+    const hasDollarVal = hasOwn(node, "$value");
+    const rawLegacyVal = hasOwn(node, "value") ? node.value : undefined;
     const siblingHasToken = Object.entries(node).some(
       ([k, v]) =>
+        !DANGEROUS_OBJ_KEYS.has(k) &&
         k !== "value" &&
         (!k.startsWith("$") || k === "$root") &&
         k !== "extensions" &&
         v &&
         typeof v === "object" &&
         !Array.isArray(v) &&
-        (Object.prototype.hasOwnProperty.call(v, "$value") ||
-          typeof v.$ref === "string" ||
-          (Object.prototype.hasOwnProperty.call(v, "value") && !isW3cDimensionObj(v)) ||
+        (hasOwn(v, "$value") ||
+          (hasOwn(v, "$ref") && typeof v.$ref === "string") ||
+          (hasOwn(v, "value") && !isW3cDimensionObj(v)) ||
           (Boolean(getNodeExtModes(v)) && !hasNonMetaObjectChild(v)) ||
           hasNestedTokenDescendant(v))
     );
     const hasLegacyLeafVal =
       !siblingHasToken &&
-      Object.prototype.hasOwnProperty.call(node, "value") &&
+      hasOwn(node, "value") &&
       (rawLegacyVal === null ||
         typeof rawLegacyVal !== "object" ||
         Array.isArray(rawLegacyVal) ||
         isW3cDimensionObj(rawLegacyVal) ||
-        (!Object.prototype.hasOwnProperty.call(rawLegacyVal, "$value") &&
-          typeof rawLegacyVal.$ref !== "string" &&
-          !Object.prototype.hasOwnProperty.call(rawLegacyVal, "value") &&
+        (!hasOwn(rawLegacyVal, "$value") &&
+          !(hasOwn(rawLegacyVal, "$ref") && typeof rawLegacyVal.$ref === "string") &&
+          !hasOwn(rawLegacyVal, "value") &&
           !(Boolean(getNodeExtModes(rawLegacyVal)) && !hasNonMetaObjectChild(rawLegacyVal)) &&
           !hasNestedTokenDescendant(rawLegacyVal)));
     const hasValue = hasDollarVal || hasLegacyLeafVal;
-    const hasRef = Object.prototype.hasOwnProperty.call(node, "$ref");
-    const hasDollarType = Object.prototype.hasOwnProperty.call(node, "$type");
-    const hasLegacyType = Object.prototype.hasOwnProperty.call(node, "type") && typeof node.type === "string";
+    const hasRef = hasOwn(node, "$ref");
+    const hasDollarType = hasOwn(node, "$type");
+    const hasLegacyType = hasOwn(node, "type") && typeof node.type === "string";
     const nextType = hasDollarType ? node.$type : hasLegacyType ? node.type : inheritedType;
     const hasExtModeLeaf = path.length > 0 && Boolean(getNodeExtModes(node)) && !hasNonMetaObjectChild(node);
     if (hasValue || hasRef || hasExtModeLeaf) {
       tokens.push({
         path: path.join("."),
         type: nextType ?? null,
-        value: hasDollarVal ? node.$value : hasLegacyLeafVal ? node.value : null,
+        value: hasDollarVal ? node.$value : hasLegacyLeafVal ? rawLegacyVal : null,
         ref: hasRef ? node.$ref : null,
-        description: node.$description ?? (typeof node.description === "string" ? node.description : null),
-        rawExtensions: node.$extensions ?? node.extensions ?? null,
+        description: hasOwn(node, "$description")
+          ? node.$description
+          : hasOwn(node, "description") && typeof node.description === "string"
+          ? node.description
+          : null,
+        rawExtensions: hasOwn(node, "$extensions") ? node.$extensions : hasOwn(node, "extensions") ? node.extensions : null,
       });
       return;
     }
     for (const [k, v] of Object.entries(node)) {
+      if (DANGEROUS_OBJ_KEYS.has(k)) continue;
       if (k === "$root" && v && typeof v === "object") {
-        const parentExt = node.$extensions ?? node.extensions ?? null;
-        const rootExt = v.$extensions ?? v.extensions ?? null;
+        const parentExt = hasOwn(node, "$extensions") ? node.$extensions : hasOwn(node, "extensions") ? node.extensions : null;
+        const rootExt = hasOwn(v, "$extensions") ? v.$extensions : hasOwn(v, "extensions") ? v.extensions : null;
         const mergedRoot =
           parentExt && typeof parentExt === "object" && !Array.isArray(parentExt)
             ? {
-                ...v,
+                ...cloneSafeDtcgValue(v),
                 $extensions:
                   rootExt && typeof rootExt === "object" && !Array.isArray(rootExt)
                     ? mergeExtensionObjects(parentExt, rootExt)
-                    : parentExt,
+                    : cloneSafeDtcgValue(parentExt),
               }
             : v;
         walk(mergedRoot, [...path], nextType);
@@ -11326,6 +11346,33 @@ function runSelfTest() {
       assert.deepEqual(activeRules("b.tsx"), [], "R103 A2-M1: CRLF continuation inside CSS-in-JS content string must stay masked");
       assert.deepEqual(activeRules("c.tsx"), ["dsaf/off-grid-spacing"], "R103 A2-M1: CRLF continuation with } in condition must still flag 13px off-grid spacing");
       assert.deepEqual(activeRules("d.svelte"), ["dsaf/off-grid-spacing"], "R103 A2-M1: CRLF continuation inside Svelte style='...' must not corrupt quoted brace parity");
+    }
+
+    // R104 A2-M2: direct calls to resolveDtcgExtends / validateDtcgTokens / analyzeDtcgModesAndContrast with raw __proto__ keys must never pollute or inherit Object.prototype
+    {
+      const protoPayload = JSON.parse(
+        '{"__proto__":{"dsafPollutedExt":true},"base":{"$type":"color","a":{"$value":"#112233","$extensions":{"__proto__":{"extProto":1},"mode":{"dark":"#445566"}}}},"ext":{"$extends":"{base}","__proto__":{"x":1},"b":{"$value":"#778899"}}}'
+      );
+      const resolvedExt = resolveDtcgExtends(protoPayload);
+      assert.equal(Object.getPrototypeOf(resolvedExt), Object.prototype, "R104 A2-M2: resolved root prototype must stay Object.prototype");
+      assert.equal(({}).dsafPollutedExt, undefined, "R104 A2-M2: Object.prototype must not be polluted");
+      assert.equal(resolvedExt.dsafPollutedExt, undefined, "R104 A2-M2: __proto__ payload must not attach properties to resolved root");
+      assert.equal(Object.prototype.hasOwnProperty.call(resolvedExt, "__proto__"), false);
+      assert.equal(resolvedExt.ext?.x, undefined, "R104 A2-M2: group __proto__ must be stripped");
+      assert.equal(resolvedExt.ext?.a?.$value, "#112233", "R104 A2-M2: inherited leaf $value preserved");
+      assert.equal(resolvedExt.ext?.a?.$extensions?.mode?.dark, "#445566", "R104 A2-M2: inherited $extensions.mode preserved");
+      assert.equal(resolvedExt.ext?.a?.$extensions?.extProto, undefined, "R104 A2-M2: nested __proto__ in $extensions stripped");
+
+      const valPayload = JSON.parse(
+        '{"__proto__":{"pollutedVal":1},"light":{"bg":{"$type":"color","$value":"#ffffff"},"fg":{"$type":"color","$value":"#111827"}},"dark":{"bg":{"$type":"color","$value":"#0f172a"},"fg":{"$type":"color","$value":"#f8fafc"}},"sem":{"$extends":"{light}","__proto__":{"leak":1},"text":{"primary":{"$type":"color","$value":"{fg}","$extensions":{"__proto__":{"extLeak":1},"mode":{"dark":"{dark.fg}"}}}}}}'
+      );
+      const valRes = validateDtcgTokens(valPayload);
+      const modeRes = analyzeDtcgModesAndContrast(valPayload);
+      assert.equal(valRes.blockingIssues.length, 0, `R104 A2-M2 validateDtcgTokens blockingIssues: ${JSON.stringify(valRes.blockingIssues)}`);
+      assert.equal(({}).pollutedVal, undefined);
+      assert.equal(({}).leak, undefined);
+      assert.equal(({}).extLeak, undefined);
+      assert.ok(modeRes.parity.lightCount >= 2 && modeRes.parity.darkCount >= 2, "R104 A2-M2 analyzeDtcgModesAndContrast must count modes cleanly");
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");
