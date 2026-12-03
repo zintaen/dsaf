@@ -3694,7 +3694,6 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
   let inT = false;
   let esc = false;
   let lastSig = "";
-  const tplExprDepths = [];
   const parenStack = [];
   const jsxCtxStack = [];
   const topJsxCtx = () => (jsxCtxStack.length > 0 ? jsxCtxStack[jsxCtxStack.length - 1] : null);
@@ -3752,7 +3751,7 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
       if (esc) esc = false;
       else if (ch === "\\\\") esc = true;
       else if (inT && ch === "$" && next === "{") {
-        tplExprDepths.push(0);
+        jsxCtxStack.push({ kind: "tpl_expr", braceDepth: 0 });
         inT = false;
         lastSig = "{";
         i++;
@@ -3784,7 +3783,7 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
       i = endL;
       continue;
     }
-    const reEnd = skipJsRegexLiteral(str, i, lastSig, openIdx);
+    const reEnd = skipJsRegexLiteral(str, i, lastSig, openIdx, allowJsx);
     if (reEnd !== -1) {
       lastSig = "/";
       i = reEnd - 1;
@@ -3833,33 +3832,22 @@ function findBalancedDelimEnd(str, openIdx, openCh, closeCh, allowJsx = false) {
       inT = true;
       continue;
     }
-    if (tplExprDepths.length > 0) {
+    const curCtx = topJsxCtx();
+    if (curCtx && (curCtx.kind === "tpl_expr" || curCtx.kind === "expr")) {
       if (ch === "{") {
-        tplExprDepths[tplExprDepths.length - 1]++;
+        curCtx.braceDepth++;
         lastSig = "{";
         continue;
       }
       if (ch === "}") {
-        if (tplExprDepths[tplExprDepths.length - 1] === 0) {
-          tplExprDepths.pop();
+        if (curCtx.kind === "tpl_expr" && curCtx.braceDepth === 0) {
+          jsxCtxStack.pop();
           inT = true;
           lastSig = BT;
           continue;
         }
-        tplExprDepths[tplExprDepths.length - 1]--;
-        lastSig = "}";
-        continue;
-      }
-    }
-    if (topJsxCtx()?.kind === "expr") {
-      if (ch === "{") {
-        topJsxCtx().braceDepth++;
-        lastSig = "{";
-        continue;
-      }
-      if (ch === "}") {
-        topJsxCtx().braceDepth--;
-        if (topJsxCtx().braceDepth === 0) jsxCtxStack.pop();
+        curCtx.braceDepth--;
+        if (curCtx.kind === "expr" && curCtx.braceDepth === 0) jsxCtxStack.pop();
         lastSig = "}";
         continue;
       }
@@ -8439,6 +8427,101 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
   const lowerExt = String(ext || "").toLowerCase();
   const isSvelte = lowerExt === ".svelte";
   const isHtmlOnly = lowerExt === ".html" || lowerExt === ".htm";
+  const isAstro = lowerExt === ".astro";
+  const allowExprJsx = isMarkupSfc
+    ? isAstro
+    : !lowerExt || lowerExt === ".tsx" || lowerExt === ".jsx" || lowerExt === ".js" || lowerExt === ".mjs" || lowerExt === ".cjs";
+  const collectNonJsxSubspans = (str, startIdx, endIdx) => {
+    if (!allowExprJsx || endIdx <= startIdx || !str.slice(startIdx, endIdx).includes("<")) {
+      return startIdx < endIdx ? [[startIdx, endIdx]] : [];
+    }
+    const BT = String.fromCharCode(96);
+    const exclusions = [];
+    const scanExcl = (a, b, initLs = "") => {
+      let k = a;
+      let ls = initLs;
+      const pSt = [];
+      while (k < b) {
+        const c = str[k];
+        const nxt = k + 1 < b ? str[k + 1] : "";
+        if (c === "/" && nxt === "*") {
+          const ce = str.indexOf("*/", k + 2);
+          k = ce === -1 || ce + 2 > b ? b : ce + 2;
+          continue;
+        }
+        if (c === "/" && nxt === "/") {
+          const nl = str.indexOf("\\n", k + 2);
+          k = nl === -1 || nl + 1 > b ? b : nl + 1;
+          continue;
+        }
+        const reEnd = skipJsRegexLiteral(str, k, ls, a, allowExprJsx);
+        if (reEnd !== -1 && reEnd <= b) {
+          ls = "/";
+          k = reEnd;
+          continue;
+        }
+        if (c === '"' || c === "'") {
+          let qk = k + 1;
+          while (qk < b) {
+            if (str[qk] === "\\\\" && qk + 1 < b) { qk += 2; continue; }
+            if (str[qk] === c || str[qk] === "\\n") break;
+            qk++;
+          }
+          ls = c;
+          k = qk < b && str[qk] === c ? qk + 1 : qk;
+          continue;
+        }
+        if (c === BT) {
+          let tk = k + 1;
+          while (tk < b) {
+            if (str[tk] === "\\\\" && tk + 1 < b) { tk += 2; continue; }
+            if (str[tk] === "$" && tk + 1 < b && str[tk + 1] === "{") {
+              const be = findBalancedDelimEnd(str, tk + 1, "{", "}", allowExprJsx);
+              if (be !== -1 && be < b) {
+                scanExcl(tk + 2, be, "{");
+                tk = be + 1;
+                continue;
+              }
+            }
+            if (str[tk] === BT) { tk++; break; }
+            tk++;
+          }
+          ls = BT;
+          k = tk;
+          continue;
+        }
+        if (c === "<") {
+          const jsxEnd = skipJsxElementInExpr(str, k, b, ls, a);
+          if (jsxEnd !== -1 && jsxEnd <= b) {
+            exclusions.push([k, jsxEnd]);
+            ls = ">";
+            k = jsxEnd;
+            continue;
+          }
+        }
+        if (c === "(") {
+          pSt.push(isCtrlParenBefore(str.slice(Math.max(a, k - 512), k)));
+          ls = "(";
+        } else if (c === ")") {
+          ls = pSt.length > 0 && pSt.pop() ? "control)" : ")";
+        } else if (!/\\s/.test(c)) {
+          ls = c === ">" && k > a && str[k - 1] === "=" ? "=>" : c;
+        }
+        k++;
+      }
+    };
+    scanExcl(startIdx, endIdx, "");
+    if (exclusions.length === 0) return [[startIdx, endIdx]];
+    exclusions.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+    const out = [];
+    let cur = startIdx;
+    for (const [es, ee] of exclusions) {
+      if (es > cur) out.push([cur, Math.min(es, endIdx)]);
+      if (ee > cur) cur = Math.min(ee, endIdx);
+    }
+    if (cur < endIdx) out.push([cur, endIdx]);
+    return out;
+  };
   const lineAtOff = (srcText, off) => {
     let ln = 1;
     for (let li = 0; li < off && li < srcText.length; li++) if (srcText[li] === "\\n") ln++;
@@ -8612,14 +8695,18 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
       if (q) {
         if (kc === "\\\\" && k + 1 < endI) { k++; continue; }
         if (q === BT && kc === "$" && k + 1 < endI && str[k + 1] === "{") {
-          const se = findBalancedDelimEnd(str, k + 1, "{", "}");
+          const se = findBalancedDelimEnd(str, k + 1, "{", "}", allowExprJsx);
           if (se !== -1 && se < endI) { ls = "}"; k = se; continue; }
         }
         if (kc === q || (q !== BT && kc === "\\n")) { q = null; ls = kc; }
         continue;
       }
-      const reEnd = skipJsRegexLiteral(str, k, ls, startI);
+      const reEnd = skipJsRegexLiteral(str, k, ls, startI, allowExprJsx);
       if (reEnd !== -1 && reEnd <= endI) { ls = "/"; k = reEnd - 1; continue; }
+      if (allowExprJsx && kc === "<") {
+        const jsxEnd = skipJsxElementInExpr(str, k, endI, ls, startI);
+        if (jsxEnd !== -1 && jsxEnd <= endI) { ls = ">"; k = jsxEnd - 1; continue; }
+      }
       if (kc === '"' || kc === "'" || kc === BT) q = kc;
       else if (kc === "(") { p++; ls = kc; }
       else if (kc === ")") { p = Math.max(0, p - 1); ls = kc; }
@@ -8650,14 +8737,18 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
       if (q) {
         if (kc === "\\\\" && k + 1 < endI) { k++; continue; }
         if (q === BT && kc === "$" && k + 1 < endI && str[k + 1] === "{") {
-          const se = findBalancedDelimEnd(str, k + 1, "{", "}");
+          const se = findBalancedDelimEnd(str, k + 1, "{", "}", allowExprJsx);
           if (se !== -1 && se < endI) { ls = "}"; k = se; continue; }
         }
         if (kc === q || (q !== BT && kc === "\\n")) { q = null; ls = kc; }
         continue;
       }
-      const reEnd = skipJsRegexLiteral(str, k, ls, startI);
+      const reEnd = skipJsRegexLiteral(str, k, ls, startI, allowExprJsx);
       if (reEnd !== -1 && reEnd <= endI) { ls = "/"; k = reEnd - 1; continue; }
+      if (allowExprJsx && kc === "<") {
+        const jsxEnd = skipJsxElementInExpr(str, k, endI, ls, startI);
+        if (jsxEnd !== -1 && jsxEnd <= endI) { ls = ">"; k = jsxEnd - 1; continue; }
+      }
       if (kc === '"' || kc === "'" || kc === BT) q = kc;
       else if (kc === "(") { p++; ls = kc; }
       else if (kc === ")") { p = Math.max(0, p - 1); ls = kc; }
@@ -8686,7 +8777,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
         if (q) {
           if (ch === "\\\\" && k + 1 < eIdx) { k += 2; continue; }
           if (q === BT && ch === "$" && k + 1 < eIdx && srcStr[k + 1] === "{") {
-            const se = findBalancedDelimEnd(srcStr, k + 1, "{", "}");
+            const se = findBalancedDelimEnd(srcStr, k + 1, "{", "}", allowExprJsx);
             if (se !== -1 && se < eIdx) {
               walkSpan(k + 2, se);
               k = se + 1;
@@ -8698,11 +8789,19 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
           k++;
           continue;
         }
-        const reEnd = skipJsRegexLiteral(srcStr, k, ls, sIdx);
+        const reEnd = skipJsRegexLiteral(srcStr, k, ls, sIdx, allowExprJsx);
         if (reEnd !== -1 && reEnd <= eIdx) { ls = "/"; k = reEnd; continue; }
         if (ch === '"' || ch === "'" || ch === BT) { q = ch; k++; continue; }
+        if (allowExprJsx && ch === "<") {
+          const jsxEnd = skipJsxElementInExpr(srcStr, k, eIdx, ls, sIdx);
+          if (jsxEnd !== -1 && jsxEnd <= eIdx) {
+            ls = ">";
+            k = jsxEnd;
+            continue;
+          }
+        }
         if (ch === "{") {
-          const objEnd = findBalancedDelimEnd(srcStr, k, "{", "}");
+          const objEnd = findBalancedDelimEnd(srcStr, k, "{", "}", allowExprJsx);
           if (objEnd !== -1 && objEnd < eIdx) {
             const prevSlice = srcStr.slice(Math.max(sIdx, k - 24), k);
             const isObjExpr =
@@ -8753,14 +8852,20 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
   };
   const scanTwExprWithWaivers = (exprSrc, baseLn) => {
     const cmts = [];
-    const clean = stripComments(exprSrc, false, true, true, false, (kd, s0, e0, t0) => cmts.push({ kind: kd, start: s0, end: e0, text: t0 }), 0);
+    const clean = stripComments(exprSrc, false, true, true, allowExprJsx, (kd, s0, e0, t0) => cmts.push({ kind: kd, start: s0, end: e0, text: t0 }), 0);
     if (cmts.length > 0) deferredTwWaivers.push({ src: exprSrc, comments: cmts, baseLine: baseLn });
-    for (const ch of extractJsStringChunks(maskFalsyClassObjKeys(clean), false)) {
+    for (const ch of extractJsStringChunks(maskFalsyClassObjKeys(clean), false, null, false, { allowJsx: allowExprJsx })) {
       pushTwChunk(unescapeJsTwChunk(ch.text), baseLn + ch.lineDelta);
     }
   };
   const maskRanges = [];
   const coveredRanges = [];
+  const pushMaskedCoveredExpr = (rs, re, addCovered = true) => {
+    for (const [subS, subE] of collectNonJsxSubspans(s, rs, re)) {
+      maskRanges.push([subS, subE, true]);
+      if (addCovered) coveredRanges.push([subS, subE]);
+    }
+  };
 
   const styleChunkList = Array.isArray(styleChunksOrSurface)
     ? styleChunksOrSurface
@@ -8865,8 +8970,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
       }
       const ex = t.exprSpans.find(([es]) => es === valPos + 1);
       if (ex) {
-        maskRanges.push([ex[0], ex[1], true]);
-        coveredRanges.push([ex[0], ex[1]]);
+        pushMaskedCoveredExpr(ex[0], ex[1], true);
         const exBase = lineAtOff(s, ex[0]);
         scanTwExprWithWaivers(s.slice(ex[0], ex[1]), exBase);
       }
@@ -8923,9 +9027,9 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
   const CVA_CONFIG_KEYS = new Set(["base", "variants", "defaultVariants", "compoundVariants", "compoundSlots", "slots"]);
   const scanCvaClassExpr = (str, l, r, baseLn, absBase) => {
     if (l >= r) return;
-    maskRanges.push([absBase + l, absBase + r, true]);
+    pushMaskedCoveredExpr(absBase + l, absBase + r, false);
     const valBaseLine = baseLn + lineAtOff(str, l) - 1;
-    for (const ch of extractJsStringChunks(maskFalsyClassObjKeys(str.slice(l, r)), false)) {
+    for (const ch of extractJsStringChunks(maskFalsyClassObjKeys(str.slice(l, r)), false, null, false, { allowJsx: allowExprJsx })) {
       pushTwChunk(unescapeJsTwChunk(ch.text), valBaseLine + ch.lineDelta);
     }
   };
@@ -9063,15 +9167,17 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
     while (pos < s.length && /\\s/.test(s[pos])) pos++;
     if (s[pos] !== "(") continue;
     const openP = pos;
-    const closeP = findBalancedParenEnd(s, openP);
+    const closeP = findBalancedParenEnd(s, openP, allowExprJsx);
     if (closeP !== -1) {
       if (isNonCallHelperDecl(s, m.index, openP, closeP)) continue;
-      coveredRanges.push([openP, closeP + 1]);
+      for (const [subS, subE] of collectNonJsxSubspans(s, openP, closeP + 1)) {
+        coveredRanges.push([subS, subE]);
+      }
       const hBase = lineAtOff(s, openP + 1);
       if (helperName === "cva" || helperName === "tv") {
         const innerRaw = s.slice(openP + 1, closeP);
         const cmts = [];
-        const clean = stripComments(innerRaw, false, true, true, false, (kd, s0, e0, t0) => cmts.push({ kind: kd, start: s0, end: e0, text: t0 }), 0);
+        const clean = stripComments(innerRaw, false, true, true, allowExprJsx, (kd, s0, e0, t0) => cmts.push({ kind: kd, start: s0, end: e0, text: t0 }), 0);
         if (cmts.length > 0) deferredTwWaivers.push({ src: innerRaw, comments: cmts, baseLine: hBase });
         const args = splitTwTopLevel(clean, 0, clean.length, ",");
         if (helperName === "tv") {
@@ -9079,7 +9185,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
         } else if (args.length === 1) {
           const [tl, tr] = unwrapCvaSpan(clean, args[0][0], args[0][1]);
           const topEnts =
-            tl < tr && clean[tl] === "{" && findBalancedDelimEnd(clean, tl, "{", "}") === tr - 1
+            tl < tr && clean[tl] === "{" && findBalancedDelimEnd(clean, tl, "{", "}", allowExprJsx) === tr - 1
               ? collectCvaObjEntries(clean, tl, tr)
               : [];
           if (topEnts.some((e) => CVA_CONFIG_KEYS.has(e.rawKey))) {
@@ -9094,7 +9200,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
           }
         }
       } else {
-        maskRanges.push([openP + 1, closeP, true]);
+        pushMaskedCoveredExpr(openP + 1, closeP, false);
         scanTwExprWithWaivers(s.slice(openP + 1, closeP), hBase);
       }
     }
@@ -9177,7 +9283,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
       }
       if (cssQ) {
         if (ch === "$" && seg[i + 1] === "{") {
-          const endE = findBalancedDelimEnd(seg, i + 1, "{", "}");
+          const endE = findBalancedDelimEnd(seg, i + 1, "{", "}", allowExprJsx);
           if (endE !== -1) {
             for (let k = i; k <= endE; k++) if (chars[k] !== "\\n") chars[k] = "_";
             i = endE + 1;
@@ -9189,7 +9295,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
         continue;
       }
       if ((brDepth > 0 || parDepth > 0) && ch === "$" && seg[i + 1] === "{") {
-        const endE = findBalancedDelimEnd(seg, i + 1, "{", "}");
+        const endE = findBalancedDelimEnd(seg, i + 1, "{", "}", allowExprJsx);
         if (endE !== -1) {
           for (let k = i; k <= endE; k++) if (chars[k] !== "\\n") chars[k] = "_";
           i = endE + 1;
@@ -14692,6 +14798,66 @@ export const Logo = () => (
         const res = runGate(checker, fp, env);
         assert.equal(res.status, expStatus, `R107 (${label}): ${res.stdout}`);
         assert.match(res.stdout, expRe, `R107 (${label}): expected ${expRe}, got ${res.stdout}`);
+      }
+
+      // Round 108 (Area 3: unified template/JSX stack in findBalancedDelimEnd + allowJsx in Tailwind expr extraction)
+      for (const [label, fn, src, expStatus, env, checks] of [
+        [
+          "template interpolation containing JSX child expr {y} inside className",
+          "r108-tpl-jsx-tw.tsx",
+          'export const A = () => <div className={`bg-[#111111] ${cond ? <span>{y}</span> : "text-[#222222]"}`} />;\n',
+          1,
+          { DSAF_MAX_TW_ARBITRARY: "0" },
+          [/twArbitrary=2\b/],
+        ],
+        [
+          "template interpolation containing JSX child expr {y} before style",
+          "r108-tpl-jsx-style.tsx",
+          'export const A = () => <div title={`x ${cond ? <span>{y}</span> : ""}`} style={{ color: "#ff0000" }} />;\n',
+          1,
+          { DSAF_MAX_HARDCODED_COLORS: "0" },
+          [/styleColors=1\b/, /swatchColors=0\b/],
+        ],
+        [
+          "nested JSX non-class attribute inside className expr must not false-positive",
+          "r108-nested-title.tsx",
+          'export const A = () => <div className={cond ? <span title="bg-[#ff0000]" /> : "p-2"} />;\n',
+          0,
+          { DSAF_MAX_TW_ARBITRARY: "0" },
+          [/twArbitrary=0\b/],
+        ],
+        [
+          "nested JSX className inside className expr must count once",
+          "r108-nested-cls.tsx",
+          'export const A = () => <div className={cond ? <span className="bg-[#ff0000]" /> : "p-2"} />;\n',
+          1,
+          { DSAF_MAX_TW_ARBITRARY: "0" },
+          [/twArbitrary=1\b/],
+        ],
+        [
+          "nested JSX style inside className expr must stay in styleColors and fallback TW preserved",
+          "r108-nested-style.tsx",
+          'export const A = () => <div className={cond ? <span style={{ color: "#ff0000" }} title="bg-[#00ff00]" /> : "bg-[#111111]"} />;\n',
+          1,
+          { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_TW_ARBITRARY: "0" },
+          [/styleColors=1\b/, /twArbitrary=1\b/],
+        ],
+        [
+          "astro nested class inside braced class expr must count once",
+          "r108-nested.astro",
+          '<div class={cond ? <span class="bg-[#ff0000]" /> : "p-2"} />\n',
+          1,
+          { DSAF_MAX_TW_ARBITRARY: "0" },
+          [/twArbitrary=1\b/],
+        ],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, src);
+        const res = runGate(checker, fp, env);
+        assert.equal(res.status, expStatus, `R108 (${label}): ${res.stdout}`);
+        for (const expRe of checks) {
+          assert.match(res.stdout, expRe, `R108 (${label}): expected ${expRe}, got ${res.stdout}`);
+        }
       }
     }
 

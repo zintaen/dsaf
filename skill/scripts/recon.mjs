@@ -439,6 +439,7 @@ export function parsePnpmWorkspaceGlobs(yamlText) {
       }
       return val.trim();
     }
+    if (t.startsWith("#")) return "";
     return t.replace(/\s+#.*$/, "").trim();
   };
   const extractFlowItems = (flowBody) => {
@@ -1945,6 +1946,40 @@ function runSelfTest() {
         parsePnpmWorkspaceGlobs('---\n"packages":\n  [\n    "apps/*",\n    "!apps/legacy"\n  ]\ncatalog:\n  react: 19\n'),
         ["apps/*", "!apps/legacy"],
         "R107 A3-5: multiline indented flow sequence with --- and quoted key must parse"
+      );
+
+      // R108 A3-4: comment-only YAML list items (- # ...) must not produce globs or suppress fallback workspaces
+      assert.deepEqual(
+        parsePnpmWorkspaceGlobs("packages:\n  - # comment\n  - apps/*\n"),
+        ["apps/*"],
+        "R108 A3-4: comment-only YAML list entry must be ignored"
+      );
+      assert.deepEqual(
+        parsePnpmWorkspaceGlobs("packages:\n  - # only comment\n"),
+        [],
+        "R108 A3-4: comment-only packages list must yield empty globs"
+      );
+      assert.deepEqual(
+        parsePnpmWorkspaceGlobs("packages:\n  - '#quoted-hash'\n"),
+        ["#quoted-hash"],
+        "R108 A3-4: single-quoted # item must be preserved"
+      );
+      const r108WsRoot = join(scratch, "r108-pnpm-comment-only");
+      mkdirSync(join(r108WsRoot, "packages/ui"), { recursive: true });
+      writeFileSync(
+        join(r108WsRoot, "package.json"),
+        JSON.stringify({ name: "r108-root", private: true, workspaces: ["packages/*"] })
+      );
+      writeFileSync(join(r108WsRoot, "pnpm-workspace.yaml"), "packages:\n  - # todo\n");
+      writeFileSync(
+        join(r108WsRoot, "packages/ui/package.json"),
+        JSON.stringify({ name: "ui", dependencies: { react: "^19.0.0" } })
+      );
+      const r108Res = analyzeDirectory(r108WsRoot);
+      assert.equal(
+        r108Res.stack.frameworks.includes("react"),
+        true,
+        "R108 A3-4: comment-only pnpm-workspace.yaml entry must not override package.json workspaces"
       );
     }
 

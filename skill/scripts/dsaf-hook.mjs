@@ -3382,6 +3382,14 @@ export function extractClassAttributes(src, options = {}) {
   const out = [];
   const attrRanges = [];
   let cursor = 0;
+  let ctx = null;
+  const openTagByStart = new Map();
+  const proseEndAt = (pos) => {
+    for (const [ps, pe] of ctx?.proseSpans || []) {
+      if (pos >= ps && pos < pe) return pe;
+    }
+    return -1;
+  };
 
   const findQuotedEnd = (openIdx, allowMultiline = false, limit = s.length, allowBackslashEscape = true) => {
     const q = s[openIdx];
@@ -3656,6 +3664,24 @@ export function extractClassAttributes(src, options = {}) {
       if (reEnd !== -1 && reEnd <= end) {
         lastSig = "/";
         i = reEnd;
+        continue;
+      }
+      if (ch === "<" && openTagByStart.has(i)) {
+        i = openTagByStart.get(i).end;
+        lastSig = ">";
+        continue;
+      }
+      if (ch === "{" && ctx?.jsxChildBraceStarts?.has(i)) {
+        const cb = findBalancedDelimEnd(i, "{", "}");
+        if (cb !== -1 && cb < end) {
+          i = cb + 1;
+          lastSig = "}";
+          continue;
+        }
+      }
+      const peFallback = proseEndAt(i);
+      if (peFallback !== -1) {
+        i = Math.max(i + 1, Math.min(end, peFallback));
         continue;
       }
       if (ch === '"' || ch === "'") {
@@ -3979,6 +4005,7 @@ export function extractClassAttributes(src, options = {}) {
       break;
     }
     if (l >= r) return;
+    if (s[l] === "<" && (openTagByStart.has(l) || s.startsWith("<>", l))) return;
 
     if ((s[l] === '"' || s[l] === "'") && findQuotedEnd(l) === r - 1) {
       results.push({
@@ -4042,6 +4069,16 @@ export function extractClassAttributes(src, options = {}) {
             if (reEnd !== -1 && reEnd <= r) {
               lastSig = "/";
               k = reEnd;
+              continue;
+            }
+            if (c === "<" && openTagByStart.has(k)) {
+              k = openTagByStart.get(k).end;
+              lastSig = ">";
+              continue;
+            }
+            const peTern = proseEndAt(k);
+            if (peTern !== -1) {
+              k = Math.max(k + 1, Math.min(r, peTern));
               continue;
             }
             if (c === '"' || c === "'" || c === "`") q = c;
@@ -4314,7 +4351,8 @@ export function extractClassAttributes(src, options = {}) {
     return exprLits;
   };
 
-  const ctx = options.markupCtx || scanMarkupContexts(s, options);
+  ctx = options.markupCtx || scanMarkupContexts(s, options);
+  for (const t of ctx.openTags) openTagByStart.set(t.start, t);
   const svelteSiblingsByTag = new Map();
   let activeTagForEmit = null;
   let attrGroupSeq = 0;
@@ -4580,17 +4618,17 @@ export function extractClassAttributes(src, options = {}) {
         });
       }
       cursor = endQ + 1;
-      attrRanges.push([i + 1, endQ]);
+      attrRanges.push({ start: i + 1, end: endQ, tag });
       continue;
     }
     if (ch !== "{") continue;
-    const closeBrace = findBalancedDelimEnd(i, "{", "}");
+    const exprSpan = tag.exprSpans.find((ex) => ex.start === i);
+    const closeBrace = exprSpan ? exprSpan.innerEnd : findBalancedDelimEnd(i, "{", "}");
     if (closeBrace === -1 || closeBrace >= outerLimit) continue;
     activeTagForEmit = tag;
     pushExprRange(i + 1, closeBrace);
     activeTagForEmit = null;
-    attrRanges.push([i + 1, closeBrace]);
-    cursor = closeBrace + 1;
+    attrRanges.push({ start: i + 1, end: closeBrace, tag });
   }
   for (const tagEntries of entriesByTag.values()) {
     const attrGroups = new Map();
@@ -4625,7 +4663,8 @@ export function extractClassAttributes(src, options = {}) {
     for (const e of tagEntries) delete e._attrGroup;
   }
   if (options.includeHelpers) {
-    const insideAttr = (idx) => attrRanges.some(([rs, re]) => idx >= rs && idx < re);
+    const insideAttr = (idx) =>
+      attrRanges.some((r) => idx >= r.start && idx < r.end && findInnermostOpenTag(idx) === r.tag);
     const findTopLevelColonInSpan = (l, r) => {
       let p = 0;
       let b = 0;
@@ -19338,6 +19377,41 @@ function runSelfTest() {
           `R107 A3-2 positive (${label}) must pass Floor`
         );
       }
+    }
+
+    // R108 regression tests (Area 3: nested JSX elements inside braced className/class expressions)
+    {
+      assert.equal(
+        scanUiContent('<div className={cond ? <span className="outline-none" /> : "p-2"} />\n', "r108.tsx", { tier: "floor" }).counts.floor,
+        1,
+        "R108 A3: nested JSX outline-none inside className={...} must fail Floor"
+      );
+      assert.equal(
+        scanUiContent('<div className={cond ? <span className="bg-[#ff0000]" /> : "p-2"} />\n', "r108.tsx", { tier: "reflex" }).counts.reflex,
+        1,
+        "R108 A3: nested JSX arbitrary color inside className={...} must fail Reflex"
+      );
+      const astroRes = scanUiContent('<div class={cond ? <span class="bg-[#ff0000] outline-none" /> : "p-2"} />\n', "r108.astro", { tier: "all" });
+      assert.equal(astroRes.counts.floor, 1, "R108 A3 (.astro): nested outline-none must fail Floor");
+      assert.equal(astroRes.counts.reflex, 1, "R108 A3 (.astro): nested arbitrary color must fail Reflex");
+      assert.equal(
+        scanUiContent('<div className={cond ? <span className="outline-none" /> : "focus-visible:ring-2"} />\n', "r108-sib.tsx", { tier: "floor" }).counts.floor,
+        1,
+        "R108 A3: outer fallback focus-visible:ring-2 must not waive nested JSX outline-none"
+      );
+      for (const negSrc of [
+        '<div className={cond ? <span title="outline-none bg-[#ff0000]" /> : "p-2"} />\n',
+        '<div className={fn(<span title="outline-none bg-[#ff0000]" />)} />\n',
+      ]) {
+        const negRes = scanUiContent(negSrc, "r108-neg.tsx", { tier: "all" });
+        assert.equal(negRes.counts.floor, 0, "R108 A3 negative: nested non-class attribute must not fail Floor");
+        assert.equal(negRes.counts.reflex, 0, "R108 A3 negative: nested non-class attribute must not fail Reflex");
+      }
+      assert.equal(
+        scanUiContent('<div className={cond ? <span className="bg-[#111111]">a:b</span> : "bg-[#222222]"} />\n', "r108-colon.tsx", { tier: "reflex" }).counts.reflex,
+        2,
+        "R108 A3: colon inside nested JSX child prose must not break ternary fallback class extraction"
+      );
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");
