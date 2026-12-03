@@ -48,6 +48,7 @@ import {
   findOutlineRemovals,
   getTwUtilityPart,
   hasVisibleFocusIndicator,
+  isHasFocusDescendantOnly,
   isInvisibleTwFocusUtility,
   isTw100vwCore,
   isTwTransitionAllCore,
@@ -161,7 +162,7 @@ function maskCommentPositions(raw, options = {}) {
   return stripCommentsPreservingLines(raw, options);
 }
 
-function buildOrderedFocusRingPrefix(tokStr, rawTokStr, focusSeg, remInfo, sliceRawSeg = null) {
+function splitTwColonSegments(tokStr, rawTokStr, sliceRawSeg = null) {
   const segs = [];
   let br = 0;
   let par = 0;
@@ -182,6 +183,87 @@ function buildOrderedFocusRingPrefix(tokStr, rawTokStr, focusSeg, remInfo, slice
       start = i + 1;
     }
   }
+  return segs;
+}
+
+function stripRawCondFromFocusArbitrary(cleanRaw, focusKind) {
+  if (!cleanRaw.startsWith("[") || !cleanRaw.endsWith("]")) return null;
+  const inner = cleanRaw.slice(1, -1);
+  let out = "";
+  let q = null;
+  const focusPseudoRe = /(?<!\\):focus(?:-visible|-within)?(?![a-z-])/iy;
+  const attrFocusRe = new RegExp(DATA_FOCUS_ATTR_GLOBAL_RE.source, "iy");
+  for (let i = 0; i < inner.length; ) {
+    const ch = inner[i];
+    if (q) {
+      out += ch;
+      if (ch === "\\" && i + 1 < inner.length) {
+        out += inner[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === q) q = null;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      q = ch;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (focusKind === "has-focus" && (i === 0 || inner[i - 1] !== "\\") && /^:has\(/i.test(inner.slice(i, i + 5))) {
+      let depth = 1;
+      let k = i + 5;
+      let hq = null;
+      while (k < inner.length && depth > 0) {
+        const hc = inner[k];
+        if (hq) {
+          if (hc === "\\" && k + 1 < inner.length) {
+            k += 2;
+            continue;
+          }
+          if (hc === hq) hq = null;
+        } else if (hc === '"' || hc === "'") {
+          hq = hc;
+        } else if (hc === "(") {
+          depth++;
+        } else if (hc === ")") {
+          depth--;
+        }
+        k++;
+      }
+      if (depth === 0) {
+        const arg = inner.slice(i + 5, k - 1);
+        if (/(?<!\\):focus(?:-visible|-within)?(?![a-z-])/i.test(arg)) {
+          i = k;
+          continue;
+        }
+      }
+    }
+    if (focusKind !== "has-focus") {
+      focusPseudoRe.lastIndex = i;
+      const fpM = focusPseudoRe.exec(inner);
+      if (fpM) {
+        i += fpM[0].length;
+        continue;
+      }
+      attrFocusRe.lastIndex = i;
+      const afM = attrFocusRe.exec(inner);
+      if (afM) {
+        i += afM[0].length;
+        continue;
+      }
+    }
+    out += ch;
+    i++;
+  }
+  const trimmed = out.replace(/^[\s,]+|[\s,]+$/g, "");
+  return trimmed.replace(/[&\s,_]/g, "") !== "" ? `[${trimmed}]` : null;
+}
+
+function buildOrderedFocusRingPrefix(tokStr, rawTokStr, focusSeg, remInfo, sliceRawSeg = null) {
+  const segs = splitTwColonSegments(tokStr, rawTokStr, sliceRawSeg);
   const orderedNonFocus = [];
   let firstTargetSegIdx = -1;
   let firstFocusSegIdx = -1;
@@ -203,6 +285,17 @@ function buildOrderedFocusRingPrefix(tokStr, rawTokStr, focusSeg, remInfo, slice
         if (firstTargetOutIdx === -1) firstTargetOutIdx = orderedNonFocus.length;
         for (const tp of info.targetPrefixes) orderedNonFocus.push(tp);
       }
+      if (info.condPrefixes.size > 0 && focusSeg !== cleanRaw) {
+        const rawCond = stripRawCondFromFocusArbitrary(cleanRaw, info.focusKind);
+        if (rawCond) {
+          orderedNonFocus.push(rawCond);
+        } else {
+          for (const cp of info.condPrefixes) {
+            const cleanCp = cp.replace(/^__after_target_\d+:/, "");
+            if (!cleanCp.startsWith("__self_")) orderedNonFocus.push(cleanCp);
+          }
+        }
+      }
       continue;
     }
     if (info.targetPrefixes.size > 0 && firstTargetOutIdx === -1) {
@@ -222,7 +315,22 @@ function buildOrderedFocusRingPrefix(tokStr, rawTokStr, focusSeg, remInfo, slice
 
 function extractUnmaskedFocusSeg(tokStr, rawTokStr, remInfo, sliceRawSeg = null) {
   const isWrapperFocus = remInfo.focusKind === "has-focus" || remInfo.focusKind === "focus-within";
-  if (!remInfo.relFocusPrefix) return isWrapperFocus ? "focus-within" : "focus-visible";
+  if (!remInfo.relFocusPrefix) {
+    if (remInfo.focusKind === "has-focus" && !isHasFocusDescendantOnly(remInfo.hasInner)) {
+      for (const seg of splitTwColonSegments(tokStr, rawTokStr, sliceRawSeg)) {
+        const cleanMasked = seg.masked.replace(/^!+/, "");
+        const bangCount = seg.masked.length - cleanMasked.length;
+        if (!cleanMasked) continue;
+        if (splitTailwindVariants(`${cleanMasked}:outline-none`).focusKind === "has-focus") {
+          const cleanRaw = sliceRawSeg
+            ? sliceRawSeg(seg.segStart + bangCount, seg.segEnd)
+            : seg.raw.replace(/^!+/, "");
+          if (cleanRaw) return cleanRaw;
+        }
+      }
+    }
+    return isWrapperFocus ? "focus-within" : "focus-visible";
+  }
   const idx = tokStr.indexOf(remInfo.relFocusPrefix);
   if (idx !== -1 && idx + remInfo.relFocusPrefix.length <= tokStr.length) {
     if (sliceRawSeg) return sliceRawSeg(idx, idx + remInfo.relFocusPrefix.length);
@@ -4488,6 +4596,58 @@ function runSelfTest() {
         r103ArbPlan.manualSkipped.some((sk) => /arbitrary descendant/i.test(sk.reason)),
         true,
         "R103 A3-M2: arbitrary target outline removal still stays skipped for manual review"
+      );
+    }
+
+    // R107 A3-3 (sibling has-[+...]/has-[~...] preservation) & A3-4 (combined [&.cond:focus] predicate preservation)
+    {
+      const r107SibTsx = join(scratch, "r107-sib.tsx");
+      writeFileSync(r107SibTsx, 'export const B = () => <div className="has-[+input:focus]:outline-none" />;\n');
+      const r107SibRes = applyFloorFixes(r107SibTsx, { dryRun: false });
+      assert.equal(r107SibRes.beforeFloor, 1);
+      assert.equal(r107SibRes.afterFloor, 0);
+      assert.equal(r107SibRes.manualSkipped.length, 0);
+      const r107SibOut = readFileSync(r107SibTsx, "utf8");
+      assert.match(r107SibOut, /has-\[\+input:focus\]:ring-2 has-\[\+input:focus\]:ring-offset-2/);
+      assert.doesNotMatch(r107SibOut, /focus-within:/);
+
+      const r107SibCss = join(scratch, "r107-sib.css");
+      writeFileSync(r107SibCss, ".a { @apply has-[+input:focus]:outline-none; }\n");
+      const r107CssRes = applyFloorFixes(r107SibCss, { dryRun: false });
+      assert.equal(r107CssRes.beforeFloor, 1);
+      assert.equal(r107CssRes.afterFloor, 0);
+      const r107CssOut = readFileSync(r107SibCss, "utf8");
+      assert.match(r107CssOut, /has-\[\+input:focus\]:ring-2 has-\[\+input:focus\]:ring-offset-2/);
+      assert.doesNotMatch(r107CssOut, /focus-within:/);
+
+      const r107CondTsx = join(scratch, "r107-cond.tsx");
+      writeFileSync(r107CondTsx, 'export const D = () => <button className="[&.open:focus]:outline-none" />;\n');
+      const r107CondRes = applyFloorFixes(r107CondTsx, { dryRun: false });
+      assert.equal(r107CondRes.beforeFloor, 1);
+      assert.equal(r107CondRes.afterFloor, 0);
+      assert.match(readFileSync(r107CondTsx, "utf8"), /\[&\.open\]:focus-visible:ring-2 \[&\.open\]:focus-visible:ring-offset-2/);
+
+      const r107CaseTsx = join(scratch, "r107-case.tsx");
+      writeFileSync(
+        r107CaseTsx,
+        "<button className='[&.Open:focus]:outline-none' />\n<button className='[&[data-open=\"1\"]:focus]:outline-none' />\n"
+      );
+      const r107CaseRes = applyFloorFixes(r107CaseTsx, { dryRun: false });
+      assert.equal(r107CaseRes.beforeFloor, 2);
+      assert.equal(r107CaseRes.afterFloor, 0);
+      const r107CaseOut = readFileSync(r107CaseTsx, "utf8");
+      assert.match(r107CaseOut, /\[&\.Open\]:focus-visible:ring-2/);
+      assert.match(r107CaseOut, /\[&\[data-open="1"\]:focus\]:outline-none \[&\[data-open="1"\]\]:focus-visible:ring-2/);
+
+      const r107CombTsx = join(scratch, "r107-comb.tsx");
+      writeFileSync(r107CombTsx, '<div className="[&.open:has(+input:focus)]:outline-none" />\n');
+      const r107CombRes = applyFloorFixes(r107CombTsx, { dryRun: false });
+      assert.equal(r107CombRes.beforeFloor, 1);
+      assert.equal(r107CombRes.afterFloor, 0);
+      const r107CombOut = readFileSync(r107CombTsx, "utf8");
+      assert.equal(
+        r107CombOut.trim(),
+        '<div className="[&.open:has(+input:focus)]:outline-none [&.open:has(+input:focus)]:ring-2 [&.open:has(+input:focus)]:ring-offset-2" />'
       );
     }
 

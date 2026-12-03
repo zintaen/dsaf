@@ -2583,11 +2583,22 @@ function hasArgCoversTargets(hasInner, targetPrefixes) {
     const cleanBr = stripNotPseudo(br).trim();
     if (/(?<!\\):(?:hover|active)(?![a-zA-Z0-9_-])/i.test(cleanBr)) continue;
     if (!/:focus(?:-visible|-within)?(?![a-zA-Z0-9_-])/i.test(cleanBr)) continue;
-    const withoutFocus = cleanBr
+    const noFocusRaw = cleanBr
       .replace(/:focus(?:-visible|-within)?(?![a-zA-Z0-9_-])/gi, "")
-      .replace(/^[>+~\s]+/, "")
+      .replace(/^&\s*/, "")
       .trim();
-    if (!withoutFocus || withoutFocus === "*") return true;
+    if (/^[+~]/.test(noFocusRaw)) continue;
+    const withoutFocus = noFocusRaw.replace(/^[>\s]+/, "").trim();
+    if (!withoutFocus || withoutFocus === "*") {
+      if (
+        noFocusRaw.startsWith(">") &&
+        (targetPrefixes.has("**") ||
+          [...targetPrefixes].some((tp) => tp.startsWith("[") && !/^\[&?\s*>/.test(tp.replace(/_/g, " "))))
+      ) {
+        continue;
+      }
+      return true;
+    }
     if (hasUniversalStar) continue;
     const hbSubj = extractSubjectSelector(withoutFocus).toLowerCase();
     if (arbSubjects.length > 0 && arbSubjects.every((as) => branchSubjectsCoversTarget(hbSubj, as))) {
@@ -2606,13 +2617,21 @@ function parseHasFocusBranches(hasInner) {
     if (!/(?<!\\):focus(?:-visible|-within)?(?![a-zA-Z0-9_-])/i.test(cleanBr)) continue;
     const hasHover = /(?<!\\):hover(?![a-zA-Z0-9_-])/i.test(cleanBr);
     const hasActive = /(?<!\\):active(?![a-zA-Z0-9_-])/i.test(cleanBr);
-    const noFocus = cleanBr.replace(/(?<!\\):focus(?:-visible|-within)?(?![a-zA-Z0-9_-])/gi, "").trim();
+    const noFocus = cleanBr
+      .replace(/(?<!\\):focus(?:-visible|-within)?(?![a-zA-Z0-9_-])/gi, "")
+      .replace(/^&\s*/, "")
+      .trim();
     const combM = /^([>+~])\s*(.*)$/.exec(noFocus);
     const leadingComb = combM ? combM[1] : "";
     const body = (combM ? combM[2] : noFocus).replace(/^&\s*/, "").trim().toLowerCase();
     out.push({ hasHover, hasActive, leadingComb, body });
   }
   return out;
+}
+
+export function isHasFocusDescendantOnly(hasInner) {
+  const branches = parseHasFocusBranches(hasInner);
+  return branches.length > 0 && branches.every((b) => b.leadingComb !== "+" && b.leadingComb !== "~");
 }
 
 function hasInnerCoversHasInner(repInner, remInner) {
@@ -2623,8 +2642,11 @@ function hasInnerCoversHasInner(repInner, remInner) {
     repBranches.some((repB) => {
       if (repB.hasHover && !remB.hasHover) return false;
       if (repB.hasActive && !remB.hasActive) return false;
-      if (!repB.leadingComb && (!repB.body || repB.body === "*")) return true;
-      if (repB.leadingComb && repB.leadingComb !== remB.leadingComb) return false;
+      const remIsSib = remB.leadingComb === "+" || remB.leadingComb === "~";
+      const repIsSib = repB.leadingComb === "+" || repB.leadingComb === "~";
+      if (remIsSib !== repIsSib) return false;
+      if (remB.leadingComb === "~" && repB.leadingComb !== "~") return false;
+      if (remB.leadingComb === "" && repB.leadingComb !== "") return false;
       if (!repB.body || repB.body === "*") return true;
       if (!remB.body || remB.body === "*") return false;
       if (repB.body === remB.body) return true;
@@ -3154,7 +3176,8 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
         (rep.focusKind === "focus-within" || (rep.focusKind === "has-focus" && hasArgCoversTargets(rep.hasInner, rem.targetPrefixes)));
       const sameTargetFocusOk =
         rem.focusKind === "has-focus"
-          ? rep.focusKind === "focus-within" || (rep.focusKind === "has-focus" && hasInnerCoversHasInner(rep.hasInner, rem.hasInner))
+          ? (rep.focusKind === "focus-within" && isHasFocusDescendantOnly(rem.hasInner)) ||
+            (rep.focusKind === "has-focus" && hasInnerCoversHasInner(rep.hasInner, rem.hasInner))
           : rem.focusKind === "focus-within"
           ? rem.focusTargetOrder === "before" || rem.relScope !== null
             ? rep.focusKind === "focus-within"
@@ -3168,7 +3191,10 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
     } else {
       if (rep.targetPrefixes.size > 0) return false;
       if (rem.focusKind === "has-focus") {
-        if (rep.focusKind !== "focus-within" && !(rep.focusKind === "has-focus" && hasInnerCoversHasInner(rep.hasInner, rem.hasInner))) {
+        if (
+          !(rep.focusKind === "focus-within" && isHasFocusDescendantOnly(rem.hasInner)) &&
+          !(rep.focusKind === "has-focus" && hasInnerCoversHasInner(rep.hasInner, rem.hasInner))
+        ) {
           return false;
         }
       } else if (rep.focusKind === "has-focus") {
@@ -6516,7 +6542,11 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
           isFocusSelector ||
           info.focusKind === "focus" ||
           info.focusKind === "focus-visible" ||
-          (reqHasFocusKind !== null && (info.focusKind === reqHasFocusKind || (reqHasFocusKind === "has-focus" && info.focusKind === "focus-within")));
+          (reqHasFocusKind !== null &&
+            (info.focusKind === reqHasFocusKind ||
+              (reqHasFocusKind === "has-focus" &&
+                info.focusKind === "focus-within" &&
+                isHasFocusDescendantOnly(reqRemovalInfo?.hasInner))));
         if (!coversFocus) continue;
         if (!isKiller && isBorderUtil && rb) {
           if (borderUnrecoverable) continue;
@@ -6559,7 +6589,20 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
           if (isInvisibleTwFocusUtility(tok)) continue;
           const info = splitTailwindVariants(tok);
           if (options.forWrapperChildFocus && (info.focusKind === "focus" || info.focusKind === "focus-visible")) continue;
-          if (condsCovered(info.condPrefixes) && info.targetPrefixes.size === 0 && (info.relScope === (reqRemovalInfo?.relScope ?? null)) && (isFocusSelector || info.focusKind === "focus" || info.focusKind === "focus-visible" || (reqHasFocusKind !== null && (info.focusKind === reqHasFocusKind || (reqHasFocusKind === "has-focus" && info.focusKind === "focus-within"))))) {
+          if (
+            condsCovered(info.condPrefixes) &&
+            info.targetPrefixes.size === 0 &&
+            info.relScope === (reqRemovalInfo?.relScope ?? null) &&
+            (isFocusSelector ||
+              info.focusKind === "focus" ||
+              info.focusKind === "focus-visible" ||
+              (reqHasFocusKind !== null &&
+                ((info.focusKind === reqHasFocusKind &&
+                  (reqHasFocusKind !== "has-focus" || hasInnerCoversHasInner(info.hasInner, reqRemovalInfo?.hasInner))) ||
+                  (reqHasFocusKind === "has-focus" &&
+                    info.focusKind === "focus-within" &&
+                    isHasFocusDescendantOnly(reqRemovalInfo?.hasInner)))))
+          ) {
             events.push({
               offset: appStart + tokIdx,
               kind: "apply-outline",
@@ -19264,6 +19307,36 @@ function runSelfTest() {
           assert.equal(res.active[0].ruleId, expRule);
           assert.equal(res.active[0].line, 2, `R106 A3-6 (${cls}): expected line 2, got ${res.active[0].line}`);
         }
+      }
+    }
+
+    // R107 regression tests (Area 3 A3-2: sibling combinators +/~ in has-[...] focus coverage)
+    {
+      for (const [label, src] of [
+        ["has-[+input:focus] + focus-within", '<div className="has-[+input:focus]:outline-none focus-within:ring-2" />\n'],
+        ["has-[~input:focus] + focus-within", '<div className="has-[~input:focus]:outline-none focus-within:ring-2" />\n'],
+        ["has-[+input:focus] + has-focus", '<div className="has-[+input:focus]:outline-none has-focus:ring-2" />\n'],
+        ["*:outline-none + has-[+:focus]", '<div className="*:outline-none has-[+:focus]:ring-2" />\n'],
+        ["**:outline-none + has-[>:focus]", '<div className="**:outline-none has-[>:focus]:ring-2" />\n'],
+        ["@apply has-[+input:focus] + focus-within", '.a { @apply has-[+input:focus]:outline-none focus-within:outline-2; }\n'],
+      ]) {
+        const fn = label.startsWith("@apply") ? "r107-sib.css" : "r107-sib.tsx";
+        assert.equal(
+          scanUiContent(src, fn, { tier: "floor" }).counts.floor,
+          1,
+          `R107 A3-2 (${label}) must fail Floor`
+        );
+      }
+      for (const [label, cls] of [
+        ["matching has-[+input:focus]", "has-[+input:focus]:outline-none has-[+input:focus]:ring-2"],
+        ["general sibling has-[~input:focus] covers has-[+input:focus]", "has-[+input:focus]:outline-none has-[~input:focus]:ring-2"],
+        ["descendant/child has-[>input:focus] covered by focus-within", "has-[>input:focus]:outline-none focus-within:ring-2"],
+      ]) {
+        assert.equal(
+          scanUiContent(`<div className="${cls}" />\n`, "r107-sib-ok.tsx", { tier: "floor" }).counts.floor,
+          0,
+          `R107 A3-2 positive (${label}) must pass Floor`
+        );
       }
     }
 

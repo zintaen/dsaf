@@ -683,7 +683,7 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
           fk = ce === -1 || ce + 2 > q ? q + 1 : ce + 2;
           continue;
         }
-        if (fc === '"' || fc === "'") {
+        if (fc === '"' || fc === "'" || (fc === BT && topF.gDepth > 0)) {
           qF = fc;
           topF.hasNonEmpty = true;
           topF.lastSigChar = fc;
@@ -704,6 +704,11 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
           fk++;
           continue;
         }
+        if (topF.gDepth > 0 && fc === "=" && fk + 1 <= q && s[fk + 1] === ">") {
+          topF.lastSigChar = ">";
+          fk += 2;
+          continue;
+        }
         if (fc === ";" || (fc === "," && topF.gDepth === 0) || (fc === "=" && fk + 1 <= q && s[fk + 1] === ">")) {
           ctxStackF.pop();
           lastSigF = fc === "=" ? "=>" : fc;
@@ -722,6 +727,7 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
           const tagInner = s.slice(topF.start + 1, fk);
           const rawTagName = topF.rawTag || topF.name;
           const tagBody = tagInner.slice(rawTagName.length).trim();
+          const hasComponentTypeArgs = tagBody.startsWith("<");
           const isDefaultGeneric = tagBody.startsWith("=");
           const isExtendsGeneric = /(?:^|\s)extends(?:\s+[^\s=/>]|\s*\{)/.test(tagBody);
           const isTsModifierGeneric =
@@ -744,7 +750,7 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
               }
             }
           }
-          const isGeneric = isDefaultGeneric || isExtendsGeneric || isTsModifierGeneric || isGenericAfterParen;
+          const isGeneric = !hasComponentTypeArgs && (isDefaultGeneric || isExtendsGeneric || isTsModifierGeneric || isGenericAfterParen);
           ctxStackF.pop();
           if (!isSelf && !isVoid && topF.name !== "script" && topF.name !== "style" && !isGeneric) {
             ctxStackF.push({ kind: "markup", tag: topF.name });
@@ -799,8 +805,8 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
             lastSigF = ">";
             continue;
           }
-          const tm = /^<([A-Za-z][A-Za-z0-9_.:-]*)(?=[\s/>])/.exec(s.slice(fk, Math.min(q + 1, fk + 64)));
-          if (tm) {
+          const tm = /^<([A-Za-z][A-Za-z0-9_.:-]*)(?=[\s/><])/.exec(s.slice(fk, Math.min(q + 1, fk + 64)));
+          if (tm && (s[fk + tm[0].length] !== "<" || /^[A-Z]/.test(tm[1]) || tm[1].includes("."))) {
             ctxStackF.push({
               kind: "tag",
               name: tm[1].toLowerCase(),
@@ -846,8 +852,8 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
           lastSigF = ">";
           continue;
         }
-        const tm = /^<([A-Za-z][A-Za-z0-9_.:-]*)(?=[\s/>])/.exec(s.slice(fk, Math.min(q + 1, fk + 64)));
-        if (tm) {
+        const tm = /^<([A-Za-z][A-Za-z0-9_.:-]*)(?=[\s/><])/.exec(s.slice(fk, Math.min(q + 1, fk + 64)));
+        if (tm && (s[fk + tm[0].length] !== "<" || /^[A-Z]/.test(tm[1]) || tm[1].includes("."))) {
           ctxStackF.push({
             kind: "tag",
             name: tm[1].toLowerCase(),
@@ -2342,7 +2348,12 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
           const inc = inspectIncompleteOpenTagPrefix(win, 0, effBraceExprs, effIsMarkupSfc);
           if (inc) {
             partialOpenExprStart = inc.exprStart === -1 ? -1 : i + inc.exprStart;
-            return { inOpenTag: true, isAttrTag: true, exprStart: partialOpenExprStart };
+            return {
+              inOpenTag: true,
+              isAttrTag: true,
+              exprStart: partialOpenExprStart,
+              isMarkupSfcNonExpr: Boolean(effIsMarkupSfc && partialOpenExprStart === -1),
+            };
           }
         }
         i++;
@@ -2428,7 +2439,7 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
               inOpenTag: true,
               isAttrTag: true,
               exprStart: partialOpenExprStart,
-              isMarkupSfcNonExpr: Boolean(effIsMarkupSfc && !effBraceExprs),
+              isMarkupSfcNonExpr: Boolean(effIsMarkupSfc && partialOpenExprStart === -1),
             };
           }
         }
@@ -2780,7 +2791,7 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
       continue;
     }
     if (ch === "/" && next === "*") {
-      if (isInOpenMarkupAt(i)) {
+      if (isInOpenMarkupAt(i) || isInOpenMarkupAt.inMarkupSfcAttrTag(i)) {
         lastSig = "*";
         i += 2;
         continue;
@@ -2933,7 +2944,7 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
     let shouldScanJsRegex = false;
     if (isCandidateSlash) {
       inSfcStyleBlock = Boolean(optObj.isMarkupSfc && isInOpenMarkupAt.inStyleTag?.(i));
-      if (!inSfcStyleBlock && !isInOpenMarkupAt(i)) {
+      if (!inSfcStyleBlock && !isInOpenMarkupAt(i) && !isInOpenMarkupAt.inMarkupSfcAttrTag(i)) {
         let kwEnd = i - 1;
         while (kwEnd >= jsBoundaryStart && /\s/.test(chars[kwEnd])) kwEnd--;
         const cleanLookback =
@@ -13933,6 +13944,83 @@ function runSelfTest() {
       const r106Sfc2 =
         "<script lang=\"tsx\">\nfoo()\n'90s \\\n  retro /* dsaf-ignore dsaf/hardcoded-color -- approved brand override inside string literal */';\n</script>";
       assert.deepEqual(parseInlineIgnores(r106Sfc2, { filePath: "A.vue" }), [], "R106 A4-L1: waiver inside <script lang=\"tsx\"> multiline string must be ignored");
+    }
+
+    // R107 regression tests (Area 4 A4-1 unquoted SFC attrs & A4-2 generic <Comp<T>> JSX in isTsNonNullBang)
+    {
+      // A4-1: // and /* in HTML/Vue/Svelte/Astro unquoted attribute values must stay intact
+      const r107SpoofHtml = '<a title=foo//dsaf-ignore dsaf/hardcoded-color -- spoof><div style="color: #ff00aa">x</div></a>\n';
+      for (const [fp, braceExprs] of [
+        ["index.html", false],
+        ["App.vue", false],
+        ["App.svelte", true],
+      ]) {
+        assert.equal(
+          stripCommentsPreservingLines(r107SpoofHtml, { filePath: fp, isMarkupSfc: true, braceExprs }),
+          r107SpoofHtml,
+          `R107 A4-1 (${fp}): unquoted attr // must not be stripped as comment`
+        );
+        assert.deepEqual(
+          parseInlineIgnores(r107SpoofHtml, { filePath: fp }),
+          [],
+          `R107 A4-1 (${fp}): unquoted attr // must not spoof dsaf-ignore waiver`
+        );
+      }
+
+      const r107GlobHtml = '<div data-glob=src/*><button style="outline: none">x</button></div>\n';
+      for (const [fp, braceExprs] of [
+        ["index.html", false],
+        ["App.svelte", true],
+      ]) {
+        assert.equal(
+          stripCommentsPreservingLines(r107GlobHtml, { filePath: fp, isMarkupSfc: true, braceExprs }),
+          r107GlobHtml,
+          `R107 A4-1 (${fp}): unquoted attr /* must not open block comment`
+        );
+      }
+
+      const r107PathHtml = '<a href=/foo/bar title="x/y"><div style="color: #ff00aa">x</div></a>\n';
+      assert.equal(
+        stripCommentsPreservingLines(r107PathHtml, { filePath: "index.html", isMarkupSfc: true, braceExprs: false }),
+        r107PathHtml,
+        "R107 A4-1: unquoted /foo/bar path attr must stay intact"
+      );
+
+      // A4-1 negatives: Svelte brace expressions & TSX open-tag comments must still be stripped
+      assert.doesNotMatch(
+        stripCommentsPreservingLines(
+          '<div class={ok ? "a" : /* dsaf-ignore dsaf/hardcoded-color -- approved svelte expr waiver */ "b"} />\n',
+          { filePath: "App.svelte", isMarkupSfc: true, braceExprs: true }
+        ),
+        /approved svelte expr waiver/,
+        "R107 A4-1 negative: Svelte brace expression comment must still be stripped"
+      );
+      assert.doesNotMatch(
+        stripCommentsPreservingLines(
+          '<div /* dsaf-ignore dsaf/hardcoded-color -- approved jsx tag comment */ style={{ color: "#fff" }} />\n',
+          { filePath: "A.tsx" }
+        ),
+        /approved jsx tag comment/,
+        "R107 A4-1 negative: TSX open-tag comment must still be stripped"
+      );
+
+      // A4-2: generic JSX <Comp<T>> inside control headers in isTsNonNullBang
+      for (const [label, head] of [
+        ["top-level <Comp<T>>", "if (<Comp<T>>'</Comp>) !/`/.test(x);"],
+        ["nested <Box><Box<T>></Box>'</Box>", "if (<Box><Box<T>></Box>'</Box>) !/`/.test(x);"],
+        ["arrow type arg <Comp<(x: number) => void>>", "if (<Comp<(x: number) => void>>'</Comp>) !/`/.test(x);"],
+        ["extends type arg <Comp<T extends Foo>>", "if (<Comp<T extends Foo>>'</Comp>) !/`/.test(x);"],
+      ]) {
+        const src = `${head}\n// dsaf-ignore dsaf/hardcoded-color -- brand fallback\nconst c = "#ff00aa";\n`;
+        assert.doesNotMatch(
+          stripCommentsPreservingLines(src, { filePath: "A.tsx" }),
+          /brand fallback/,
+          `R107 A4-2 (${label}): line 2 comment must be stripped`
+        );
+        const ig = parseInlineIgnores(src, { filePath: "A.tsx" });
+        assert.equal(ig.length, 1, `R107 A4-2 (${label}): expected 1 ignore directive`);
+        assert.equal(ig[0].targetLine, 3, `R107 A4-2 (${label}): expected targetLine=3`);
+      }
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

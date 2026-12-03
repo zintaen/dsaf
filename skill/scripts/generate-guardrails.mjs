@@ -9727,7 +9727,7 @@ function countStyleColorsUnwaived(chunks, waivedByRule) {
         const absEnd = baseOff + endPos;
         if (hexSpans.some(([hs, he]) => hs >= absIdx && he <= absEnd)) {
           if (fnName === "color-mix" || fnName === "light-dark") {
-            scanFnSlice(maskVarCallsPreservingLines(sliceText.slice(openIdx + 1, closeIdx)), absIdx + openIdx + 1, depth + 1);
+            scanFnSlice(maskVarCallsPreservingLines(sliceText.slice(openIdx + 1, closeIdx)), baseOff + openIdx + 1, depth + 1);
           }
           continue;
         }
@@ -14659,6 +14659,39 @@ export const Logo = () => (
         const res = runGate(checker, fp, env);
         assert.equal(res.status, expStatus, `R106 (${label}): ${res.stdout}`);
         assert.match(res.stdout, expRe, `R106 (${label}): expected ${expRe}, got ${res.stdout}`);
+      }
+
+      // Round 107 A3-1 (scanFnSlice recursive baseOff must be baseOff + openIdx + 1, not absIdx + openIdx + 1)
+      for (const [label, fn, src, expStatus, env, expRe] of [
+        [
+          "nested light-dark after long selector must not double-count",
+          "r107-nested-ld.css",
+          ".very-long-selector-class-name { color: light-dark(#111111, light-dark(#222222, #333333)); }\n",
+          1,
+          { DSAF_MAX_HARDCODED_COLORS: "0" },
+          /styleColors=3\b/,
+        ],
+        [
+          "color-mix waived nested rgb with non-zero fm.index",
+          "r107-cmix-waive.css",
+          [
+            ".selector-on-line-1 {",
+            "  color: color-mix(in srgb,",
+            "    /* dsaf-ignore dsaf/hardcoded-color -- brand fallback stop approved */",
+            "    rgb(10, 20, 30) 50%,",
+            "    #ff0000);",
+            "}",
+          ].join("\n") + "\n",
+          1,
+          { DSAF_MAX_HARDCODED_COLORS: "0" },
+          /styleColors=1\b/,
+        ],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, src);
+        const res = runGate(checker, fp, env);
+        assert.equal(res.status, expStatus, `R107 (${label}): ${res.stdout}`);
+        assert.match(res.stdout, expRe, `R107 (${label}): expected ${expRe}, got ${res.stdout}`);
       }
     }
 

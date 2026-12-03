@@ -464,7 +464,7 @@ export function parsePnpmWorkspaceGlobs(yamlText) {
         q = ch;
         continue;
       }
-      if (ch === "#") {
+      if (ch === "#" && (i === 0 || /\s/.test(flowBody[i - 1]))) {
         const piece = parseScalar(flowBody.slice(start, i));
         if (piece) items.push(piece);
         start = flowBody.length;
@@ -497,20 +497,25 @@ export function parsePnpmWorkspaceGlobs(yamlText) {
   let inFlowSeq = false;
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
+    if (!trimmed || trimmed.startsWith("#") || trimmed === "---") continue;
+    if (trimmed === "...") {
+      if (inPackages) break;
+      continue;
+    }
     if (inFlowSeq) {
       const { items, closed } = extractFlowItems(trimmed);
       globs.push(...items);
       if (closed) {
         inFlowSeq = false;
         inPackages = false;
+        break;
       }
       continue;
     }
     const indent = rawLine.length - rawLine.trimStart().length;
     if (!inPackages) {
       if (indent === 0) {
-        const pkgM = /^packages\s*:(.*)$/.exec(trimmed);
+        const pkgM = /^(?:packages|"packages"|'packages')\s*:(.*)$/.exec(trimmed);
         if (pkgM) {
           inPackages = true;
           packagesIndent = 0;
@@ -518,8 +523,8 @@ export function parsePnpmWorkspaceGlobs(yamlText) {
           if (after.startsWith("[")) {
             const { items, closed } = extractFlowItems(after.slice(1));
             globs.push(...items);
-            if (closed) inPackages = false;
-            else inFlowSeq = true;
+            if (closed) break;
+            inFlowSeq = true;
           }
         }
       }
@@ -527,6 +532,13 @@ export function parsePnpmWorkspaceGlobs(yamlText) {
     }
     if (indent <= packagesIndent && !trimmed.startsWith("-")) {
       break;
+    }
+    if (indent > packagesIndent && globs.length === 0 && trimmed.startsWith("[")) {
+      const { items, closed } = extractFlowItems(trimmed.slice(1));
+      globs.push(...items);
+      if (closed) break;
+      inFlowSeq = true;
+      continue;
     }
     if (/^-(?:\s+|$)/.test(trimmed)) {
       const itemText = parseScalar(trimmed.slice(1));
@@ -1921,6 +1933,18 @@ function runSelfTest() {
         parsePnpmWorkspaceGlobs("packages: ['apps/*', \"!apps/legacy\"] # inline\n"),
         ["apps/*", "!apps/legacy"],
         "R106 A3-7: inline flow sequence must parse"
+      );
+
+      // R107 A3-5: indented flow sequences, quotes on key, and YAML markers in parsePnpmWorkspaceGlobs
+      assert.deepEqual(
+        parsePnpmWorkspaceGlobs('packages:\n  ["apps/*", "packages/*"]\n'),
+        ["apps/*", "packages/*"],
+        "R107 A3-5: indented flow sequence under packages: must parse"
+      );
+      assert.deepEqual(
+        parsePnpmWorkspaceGlobs('---\n"packages":\n  [\n    "apps/*",\n    "!apps/legacy"\n  ]\ncatalog:\n  react: 19\n'),
+        ["apps/*", "!apps/legacy"],
+        "R107 A3-5: multiline indented flow sequence with --- and quoted key must parse"
       );
     }
 
