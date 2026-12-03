@@ -720,8 +720,16 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
           const isSelf = topF.lastSigChar === "/";
           const isVoid = topF.isLower && VOID_HTML_TAGS.has(topF.name);
           const tagInner = s.slice(topF.start + 1, fk);
+          const rawTagName = topF.rawTag || topF.name;
+          const tagBody = tagInner.slice(rawTagName.length).trim();
+          const isDefaultGeneric = tagBody.startsWith("=");
+          const isExtendsGeneric = /(?:^|\s)extends(?:\s+[^\s=/>]|\s*\{)/.test(tagBody);
+          const isTsModifierGeneric =
+            (rawTagName === "const" && /^[A-Za-z_$][\w$]*(?:\s*=\s*[^"'`<>]+|\s+extends\b.*)?$/.test(tagBody)) ||
+            (rawTagName === "in" && /^(?:out\s+)?[A-Za-z_$][\w$]*(?:\s*=\s*[^"'`<>]+|\s+extends\b.*)?$/.test(tagBody)) ||
+            (rawTagName === "out" && /^[A-Za-z_$][\w$]*(?:\s*=\s*[^"'`<>]+|\s+extends\b.*)?$/.test(tagBody));
           let isGenericAfterParen = false;
-          if (!topF.hasNonEmpty) {
+          if (!topF.hasNonEmpty || isTsModifierGeneric || isDefaultGeneric || /^(?:const|in|out)$/.test(rawTagName)) {
             const afterGt = skipJsWsAndComments(s, fk + 1);
             if (afterGt < q && s[afterGt] === "(") {
               const rp = findBalancedDelimEndSimple(s, afterGt, "(", ")");
@@ -736,7 +744,7 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
               }
             }
           }
-          const isGeneric = /(?:^|\s)extends(?:\s|$)/.test(tagInner) || isGenericAfterParen;
+          const isGeneric = isDefaultGeneric || isExtendsGeneric || isTsModifierGeneric || isGenericAfterParen;
           ctxStackF.pop();
           if (!isSelf && !isVoid && topF.name !== "script" && topF.name !== "style" && !isGeneric) {
             ctxStackF.push({ kind: "markup", tag: topF.name });
@@ -796,6 +804,7 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
             ctxStackF.push({
               kind: "tag",
               name: tm[1].toLowerCase(),
+              rawTag: tm[1],
               start: fk,
               isLower: /^[a-z]/.test(tm[1]),
               hasNonEmpty: false,
@@ -842,6 +851,7 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
           ctxStackF.push({
             kind: "tag",
             name: tm[1].toLowerCase(),
+            rawTag: tm[1],
             start: fk,
             isLower: /^[a-z]/.test(tm[1]),
             hasNonEmpty: false,
@@ -3379,13 +3389,27 @@ export function blankStyledTemplateCustomPropsPreservingLines(src, markupCtx = n
     const findCssCommentEnd = (cmtStart) => {
       let p = cmtStart + 2;
       while (p < tEnd) {
+        if (s[p] === "\\") {
+          let bs = 0;
+          while (p + bs < tEnd && s[p + bs] === "\\") bs++;
+          const afterBs = p + bs < tEnd ? s[p + bs] : "";
+          if (bs % 2 === 1 && (afterBs === "`" || (afterBs === "$" && s[p + bs + 1] === "{"))) {
+            p += bs + 1;
+          } else {
+            p += bs;
+          }
+          continue;
+        }
         if (s[p] === "$" && s[p + 1] === "{") {
           const endE = findBalancedDelimEndSimple(sForCtx, p + 1, "{", "}", allowJsx);
           if (endE === -1 || endE >= tEnd) return tEnd;
           p = endE + 1;
           continue;
         }
-        if (s[p] === "*" && s[p + 1] === "/") return p + 2;
+        if (s[p] === "*") {
+          if (s[p + 1] === "/") return p + 2;
+          if (s[p + 1] === "\\" && p + 2 < tEnd && s[p + 2] === "/") return p + 3;
+        }
         p++;
       }
       return tEnd;
@@ -5486,7 +5510,7 @@ export function findStyleCloseRaw(src, bodyStart, isScss = false, isJsxStyle = u
       continue;
     }
     if (effJsxStyle && ch === "{") {
-      const bEnd = findBalancedDelimEndSimple(s, i, "{", "}", false);
+      const bEnd = findBalancedDelimEndSimple(s, i, "{", "}", true);
       if (bEnd !== -1) {
         i = bEnd + 1;
         continue;
@@ -7883,18 +7907,14 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                 const atOuterLevel = pD === 0 && bD === 0 && kD === 0;
                 if (sc === "/" && rest[si + 1] === "/") {
                   const nl = rest.indexOf("\n", si + 2);
-                  const lineEnd = nl === -1 ? rest.length : nl;
-                  if (atOuterLevel) {
-                    if (si > 0 && rest[si - 1] === ":") continue;
-                    if (closeSearchRe.test(rest.slice(si + 2, lineEnd))) continue;
-                  }
+                  if (atOuterLevel && si > 0 && rest[si - 1] === ":") continue;
                   si = nl === -1 ? rest.length : nl;
                   continue;
                 }
                 if (sc === "/" && rest[si + 1] === "*") {
                   const ce = rest.indexOf("*/", si + 2);
                   if (atOuterLevel) {
-                    if (ce !== -1 && !closeSearchRe.test(rest.slice(si + 2, ce))) {
+                    if (ce !== -1) {
                       si = ce + 1;
                     }
                     continue;
@@ -13768,6 +13788,57 @@ function runSelfTest() {
       const r104AstroPathOut = stripCommentsPreservingLines('---\nconst a = 1; // strip-fm\n---\nhttps://example.com // keep-body\n', { filePath: "Page.astro" });
       assert.doesNotMatch(r104AstroPathOut, /strip-fm/, "R104 A4-L2: .astro filePath must still strip frontmatter comments");
       assert.match(r104AstroPathOut, /https:\/\/example\.com \/\/ keep-body/, "R104 A4-L2: .astro filePath without isMarkupSfc must preserve template body prose");
+    }
+
+    // R105 regression tests (Area 4 A4-H1, A4-H2, A4-M1, A4-L1)
+    {
+      // A4-H1: hasCloseTagInSameScope must ignore </T> inside JS comments
+      for (const cmt of [
+        '// dsaf-ignore dsaf/hardcoded-color -- valid brand fallback for </T>',
+        '/* dsaf-ignore dsaf/hardcoded-color -- workaround for </T> edge case */',
+      ]) {
+        const src = `export const id = <T>(x: T) => x;\n${cmt}\nconst c = "#ff00aa";\n`;
+        assert.deepEqual(scanMarkupContexts(src, { filePath: "A.tsx" }).openTags, [], `R105 A4-H1: </T> in comment must not turn <T> into JSX (${cmt})`);
+        assert.doesNotMatch(stripCommentsPreservingLines(src, { filePath: "A.tsx" }), /dsaf-ignore/, "R105 A4-H1: comment must be stripped");
+        assert.equal(parseInlineIgnores(src, { filePath: "A.tsx" }).length, 1, "R105 A4-H1: waiver must be preserved");
+      }
+
+      // A4-H2: isTsNonNullBang must treat <T = ...>, <const T>, <in T>, <out T> as TS generics
+      for (const hdr of [
+        "export const id = <T = unknown>(x: T) => x;",
+        "export const id = <const T>(x: T) => x;",
+        "export const id = <in T>(x: T) => void 0;",
+        "export const id = <out T>(x: T) => x;",
+      ]) {
+        const src = `${hdr}\nif (ok) !/\`/.test(s);\n// dsaf-ignore dsaf/hardcoded-color -- valid brand fallback\nconst c = "#ff00aa";\n`;
+        assert.doesNotMatch(stripCommentsPreservingLines(src, { filePath: "A.tsx" }), /dsaf-ignore/, `R105 A4-H2: ${hdr} must preserve !/regex/ disambiguation`);
+        assert.equal(parseInlineIgnores(src, { filePath: "A.tsx" }).length, 1, `R105 A4-H2: ${hdr} must preserve trailing waiver`);
+      }
+
+      // A4-M1: findStyleCloseRaw with <style jsx>{...<span>Don't</span>...}</style>
+      const r105StyleJsx = [
+        "export const Page = () => (",
+        "  <div>",
+        '    <style jsx>{`${ok ? <span>Don\'t</span> : ""} .btn { color: #ff00aa !important; }`}</style>',
+        '    <span style={{ color: "#123 !important" }} title="Example: #abcdef">Don\'t use #ff00aa</span>',
+        "  </div>",
+        ");",
+      ].join("\n");
+      assert.equal(extractRealStyleBlocks(r105StyleJsx, null, { filePath: "A.tsx" }).length, 1, "R105 A4-M1: must extract <style jsx> containing JSX apostrophe");
+      assert.match(extractImportantStyleSurfacePreservingLines(r105StyleJsx, false, { filePath: "A.tsx" }), /!important/, "R105 A4-M1: must preserve !important");
+      assert.ok(scanMarkupContexts(r105StyleJsx, { filePath: "A.tsx" }).openTags.some((t) => t.tag === "span"), "R105 A4-M1: must continue parsing subsequent JSX tags");
+      assert.doesNotMatch(maskProseAndDocStringsPreservingLines(r105StyleJsx, { filePath: "A.tsx" }), /use #ff00aa/, "R105 A4-M1: must mask trailing JSX prose #ff00aa");
+
+      // A4-L1: findCssCommentEnd in blankStyledTemplateCustomPropsPreservingLines with escaped \${
+      const r105TplEsc = [
+        "const S = styled.div`",
+        "  /* Example: \\${props => props.bg */",
+        "  --tok: #ff00aa;",
+        "  color: var(--tok);",
+        "`;",
+      ].join("\n");
+      const r105Blanked = blankStyledTemplateCustomPropsPreservingLines(r105TplEsc, null, { filePath: "A.tsx" });
+      assert.doesNotMatch(r105Blanked, /#ff00aa/, `R105 A4-L1: escaped \\${"${"} inside CSS block comment must still close comment and blank --tok: ${r105Blanked}`);
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");
