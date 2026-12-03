@@ -1140,6 +1140,13 @@ function isW3cStructuredValueObj(obj) {
 
 const NON_LENGTH_TOKEN_TYPE_RE = /^(?:font[-._]?weight|line[-._]?height|opacity|z[-._]?index|ratio|order|number[-._]?ratio|flex[-._]?(?:grow|shrink))$/i;
 const NON_LENGTH_TOKEN_KEY_RE = /(?:^|\.)(?:font[-._]?weight|weight|line[-._]?height|opacity|z[-._]?index|ratio|order|flex[-._]?(?:grow|shrink)|columns?)(?:$|\.)/i;
+const FONT_WEIGHT_TOKEN_KEY_RE = /(?:^|[._-])(?:font[-._]?weight|fontweight|weights?)(?:$|[._-])/i;
+const NON_FONT_WEIGHT_KEY_RE = /(?:^|[._-])(?:border|stroke|outline|divider|rule|hairline)(?:$|[._-])/i;
+
+function isFontWeightKeyName(k) {
+  const s = String(k || "");
+  return FONT_WEIGHT_TOKEN_KEY_RE.test(s) && !NON_FONT_WEIGHT_KEY_RE.test(s);
+}
 
 function extractComparableCompositeObj(raw, norm) {
   if (raw && typeof raw === "object" && !Array.isArray(raw) && !isW3cStructuredValueObj(raw)) {
@@ -1166,6 +1173,7 @@ export function valuesMatch(fVal, dVal, mode = null, options = {}) {
   const hasExplicitAllowUnitless = typeof options?.allowUnitlessLength === "boolean";
   const allowUnitlessLength = Boolean(options?.allowUnitlessLength);
   const disallowNumericLength = Boolean(options?.disallowNumericLength) || (hasExplicitAllowUnitless && !allowUnitlessLength);
+  const allowFontWeightCoercion = options?.allowFontWeightCoercion !== false;
   const normA = normalizeValue(fVal, mode);
   const normB = normalizeValue(dVal, mode);
   if (normA === normB) return true;
@@ -1190,11 +1198,21 @@ export function valuesMatch(fVal, dVal, mode = null, options = {}) {
         if (k !== keysB[idx]) return false;
         const aSub = compA[k];
         const bSub = compB[k];
+        const subAllowWeight = isFontWeightKeyName(k) || isFontWeightKeyName(normalizeKey(k));
         if (NON_LENGTH_TOKEN_KEY_RE.test(k) || NON_LENGTH_TOKEN_KEY_RE.test(normalizeKey(k))) {
-          return valuesMatch(aSub, bSub, mode, { ...options, allowUnitlessLength: false, disallowNumericLength: true });
+          return valuesMatch(aSub, bSub, mode, {
+            ...options,
+            allowUnitlessLength: false,
+            disallowNumericLength: true,
+            allowFontWeightCoercion: subAllowWeight,
+          });
         }
         const subAllowUnitless = Boolean(options?.allowUnitlessLength) || typeof aSub === "number" || typeof bSub === "number";
-        return valuesMatch(aSub, bSub, mode, { ...options, allowUnitlessLength: subAllowUnitless });
+        return valuesMatch(aSub, bSub, mode, {
+          ...options,
+          allowUnitlessLength: subAllowUnitless,
+          allowFontWeightCoercion: subAllowWeight,
+        });
       })
     );
   }
@@ -1244,11 +1262,13 @@ export function valuesMatch(fVal, dVal, mode = null, options = {}) {
   if (pxA !== null && pxB !== null && (bothHaveUnits || eitherZero || numericInput) && Math.abs(pxA - pxB) <= 0.05) {
     return true;
   }
-  const rawWeightA =
-    typeof fVal === "string" || typeof fVal === "number" ? normalizeWeightOrFont(String(fVal)) : normalizeWeightOrFont(normA);
-  const rawWeightB =
-    typeof dVal === "string" || typeof dVal === "number" ? normalizeWeightOrFont(String(dVal)) : normalizeWeightOrFont(normB);
-  if (normalizeWeightOrFont(normA) === normalizeWeightOrFont(normB) || rawWeightA === rawWeightB) return true;
+  if (allowFontWeightCoercion) {
+    const rawWeightA =
+      typeof fVal === "string" || typeof fVal === "number" ? normalizeWeightOrFont(String(fVal)) : normalizeWeightOrFont(normA);
+    const rawWeightB =
+      typeof dVal === "string" || typeof dVal === "number" ? normalizeWeightOrFont(String(dVal)) : normalizeWeightOrFont(normB);
+    if (normalizeWeightOrFont(normA) === normalizeWeightOrFont(normB) || rawWeightA === rawWeightB) return true;
+  }
   const normAFontSrc = typeof normA === "string" ? normA : String(fVal);
   const normBFontSrc = typeof normB === "string" ? normB : String(dVal);
   const pfA = extractPrimaryFont(normAFontSrc);
@@ -1268,10 +1288,13 @@ function unwrapExtModeLeafRaw(node) {
   return node;
 }
 
-function resolveJsonPointerInTree(refStr, rootTree, depth = 0) {
-  if (typeof refStr !== "string" || !rootTree || typeof rootTree !== "object" || depth > 16) return undefined;
+const JSON_PTR_CYCLE = Symbol("JSON_PTR_CYCLE");
+
+function resolveJsonPointerInTree(refStr, rootTree, depth = 0, visited = new Set()) {
+  if (typeof refStr !== "string" || !rootTree || typeof rootTree !== "object") return undefined;
   const s = refStr.trim();
   if (!s.startsWith("#/")) return undefined;
+  if (depth > 16 || visited.has(s)) return depth === 0 ? undefined : JSON_PTR_CYCLE;
   const segs = s
     .slice(2)
     .split("/")
@@ -1303,7 +1326,10 @@ function resolveJsonPointerInTree(refStr, rootTree, depth = 0) {
     }
   }
   if (cur && typeof cur === "object" && !Array.isArray(cur) && typeof cur.$ref === "string") {
-    const nested = resolveJsonPointerInTree(cur.$ref, rootTree, depth + 1);
+    const nextVisited = new Set(visited);
+    nextVisited.add(s);
+    const nested = resolveJsonPointerInTree(cur.$ref, rootTree, depth + 1, nextVisited);
+    if (nested === JSON_PTR_CYCLE) return depth === 0 ? undefined : JSON_PTR_CYCLE;
     return nested !== undefined ? nested : cur;
   }
   if (segs.includes("$extensions") || segs.includes("extensions")) {
@@ -1658,6 +1684,12 @@ function containsTokenRef(val) {
   return false;
 }
 
+function markFontWeightKey(outMap, key) {
+  if (!outMap || !key) return;
+  const set = outMap.__fontWeightKeys instanceof Set ? outMap.__fontWeightKeys : (outMap.__fontWeightKeys = new Set());
+  set.add(key);
+}
+
 function flattenGenericTokens(
   node,
   prefix = [],
@@ -1716,6 +1748,9 @@ function flattenGenericTokens(
   if (hasVal || hasRef || hasExtModeLeaf) {
     const recordLeafVal = (targetKey, rawV, entryType = curType) => {
       if (!targetKey) return;
+      const isFontWeightToken =
+        /^font[-._]?weight$/i.test(String(entryType || "").trim()) || isFontWeightKeyName(targetKey);
+      if (isFontWeightToken) markFontWeightKey(out, targetKey);
       if (rawV && typeof rawV === "object" && typeof rawV.$ref === "string") {
         const ptr = resolvePointerKey(rawV.$ref);
         if (ptr) rawAliases.set(targetKey, ptr);
@@ -1725,9 +1760,6 @@ function flattenGenericTokens(
       } else if ((typeof rawV === "object" && rawV !== null && containsTokenRef(rawV)) || (typeof rawV === "string" && /\{[^}]+\}/.test(rawV))) {
         compositeRaws.set(targetKey, rawV);
       } else {
-        const isFontWeightToken =
-          /^font[-._]?weight$/i.test(String(entryType || "").trim()) ||
-          /(?:^|[._-])font[-._]?weight(?:$|[._-])/i.test(targetKey);
         const norm =
           isFontWeightToken && typeof rawV === "string" && FONT_WEIGHT_NAMES[normalizeCssNumberString(rawV)]
             ? FONT_WEIGHT_NAMES[normalizeCssNumberString(rawV)]
@@ -1752,6 +1784,9 @@ function flattenGenericTokens(
     const key = normalizeKey(prefix.join("."));
     if (key) {
       if (hasRef) {
+        if (/^font[-._]?weight$/i.test(curType) || isFontWeightKeyName(key)) {
+          markFontWeightKey(out, key);
+        }
         const ptr = resolvePointerKey(node.$ref);
         if (ptr) rawAliases.set(key, ptr);
         if (node.$ref.trim().startsWith("#/")) pointerRefs.set(key, node.$ref.trim());
@@ -1855,6 +1890,9 @@ function flattenGenericTokens(
       } else {
         const norm = normalizeValue(str);
         out.set(key, norm);
+        if (key && (/^font[-._]?weight$/i.test(curType) || isFontWeightKeyName(key))) {
+          markFontWeightKey(out, key);
+        }
         if (NON_LENGTH_TOKEN_TYPE_RE.test(curType) || NON_LENGTH_TOKEN_KEY_RE.test(key)) {
           nonLengthKeys.add(key);
         }
@@ -1941,6 +1979,9 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
     const effReqMode = reqMode === "light" || reqMode === "dark" ? reqMode : null;
     const hintMode = findModeSeg(modeHintKey, true).toLowerCase();
     const trimmedRef = refStr.trim();
+    const ptrStackKey = `$ref\0${effReqMode || ""}\0${hintMode}\0${trimmedRef}`;
+    if (nextStack.includes(ptrStackKey) || nextStack.length > 32) return null;
+    const ptrStack = [...nextStack, ptrStackKey];
     const isHashPtr = trimmedRef.startsWith("#/");
     const segs = isHashPtr ? trimmedRef.slice(2).split("/").filter(Boolean) : [];
     const cutIdx = segs.findIndex(
@@ -1994,7 +2035,10 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
       }
     }
     if (ptrVal === undefined) return null;
-    const substituted = substituteRefs(ptrVal, nextStack, modeHintKey, effReqMode);
+    const substituted = substituteRefs(ptrVal, ptrStack, modeHintKey, effReqMode);
+    if (substituted && typeof substituted === "object" && !Array.isArray(substituted) && typeof substituted.$ref === "string") {
+      return null;
+    }
     const evalMode = hintMode === "light" || hintMode === "dark" ? hintMode : effReqMode;
     return normalizeValue(substituted, evalMode);
   };
@@ -2335,6 +2379,7 @@ function resolveAliases(valuesMap, aliasesMap, fallbacksMap = new Map(), composi
   };
   propagateFlagSet("__numericKeys", "__numericCanons", NON_LENGTH_TOKEN_KEY_RE);
   propagateFlagSet("__nonLengthKeys", "__nonLengthCanons", null);
+  propagateFlagSet("__fontWeightKeys", "__fontWeightCanons", null);
 }
 
 export function loadFigmaVariables(figmaPath) {
@@ -3475,6 +3520,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
   if (out.__modes) baseOut.__modes = out.__modes;
   if (out.__numericKeys) baseOut.__numericKeys = out.__numericKeys;
   if (out.__nonLengthKeys) baseOut.__nonLengthKeys = out.__nonLengthKeys;
+  if (out.__fontWeightKeys) baseOut.__fontWeightKeys = out.__fontWeightKeys;
   if (out.__rawTree) baseOut.__rawTree = out.__rawTree;
   if (out.__pointerRefs) baseOut.__pointerRefs = out.__pointerRefs;
   if (out.__extModeOrigin) baseOut.__extModeOrigin = out.__extModeOrigin;
@@ -3499,6 +3545,7 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
     if (out.__modes) mergedDarkOut.__modes = out.__modes;
     if (out.__numericKeys) mergedDarkOut.__numericKeys = out.__numericKeys;
     if (out.__nonLengthKeys) mergedDarkOut.__nonLengthKeys = out.__nonLengthKeys;
+    if (out.__fontWeightKeys) mergedDarkOut.__fontWeightKeys = out.__fontWeightKeys;
     if (out.__rawTree) mergedDarkOut.__rawTree = out.__rawTree;
     if (out.__pointerRefs) mergedDarkOut.__pointerRefs = out.__pointerRefs;
     if (out.__extModeOrigin) mergedDarkOut.__extModeOrigin = out.__extModeOrigin;
@@ -4339,6 +4386,7 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
     );
   const isNumericLengthKey = (map, k) => hasKeyOrCanonInSet(map, "__numericKeys", "__numericCanons", k);
   const isNonLengthKey = (map, k) => NON_LENGTH_TOKEN_KEY_RE.test(k) || hasKeyOrCanonInSet(map, "__nonLengthKeys", "__nonLengthCanons", k);
+  const isFontWeightKey = (map, k) => isFontWeightKeyName(k) || hasKeyOrCanonInSet(map, "__fontWeightKeys", "__fontWeightCanons", k);
 
   for (const [fKey, fVal] of [...figma.variables.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
     const found = resolveDefinedEntry(fKey);
@@ -4351,7 +4399,8 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
       const cmpMode = fModeInfo.mode === "dark" || found.fromDarkCss ? "dark" : fModeInfo.mode === "light" ? "light" : null;
       const allowUnitlessLength = isNumericLengthKey(figma.variables, fKey) || isNumericLengthKey(defined, found.key);
       const disallowNumericLength = isNonLengthKey(figma.variables, fKey) || isNonLengthKey(defined, found.key);
-      if (valuesMatch(fVal, found.value, cmpMode, { allowUnitlessLength, disallowNumericLength })) {
+      const allowFontWeightCoercion = isFontWeightKey(figma.variables, fKey) || isFontWeightKey(defined, found.key);
+      if (valuesMatch(fVal, found.value, cmpMode, { allowUnitlessLength, disallowNumericLength, allowFontWeightCoercion })) {
         matchedTokens.push({ key: fKey, value: found.value });
         matchedPairs.push({ figmaKey: fKey, definedKey: found.key, value: found.value });
       } else {
@@ -4474,7 +4523,8 @@ export function compareVertices({ figmaPath, tokensArg, codeConnectDir = null, r
         const cmpShippedMode = isDarkModeKey(ck) ? "dark" : isLightModeKey(ck) ? "light" : null;
         const allowUnitlessLength = isNumericLengthKey(figma.variables, pair.figmaKey) || isNumericLengthKey(defined, pair.definedKey);
         const disallowNumericLength = isNonLengthKey(figma.variables, pair.figmaKey) || isNonLengthKey(defined, pair.definedKey);
-        if (valuesMatch(pair.value, hit.value, cmpShippedMode, { allowUnitlessLength, disallowNumericLength })) {
+        const allowFontWeightCoercion = isFontWeightKey(figma.variables, pair.figmaKey) || isFontWeightKey(defined, pair.definedKey);
+        if (valuesMatch(pair.value, hit.value, cmpShippedMode, { allowUnitlessLength, disallowNumericLength, allowFontWeightCoercion })) {
           shippedSummary.shippedMatchedCount++;
         } else {
           shippedSummary.shippedDrift.push({
@@ -4769,7 +4819,15 @@ export function compareDefinedToShipped({ tokensArg, runtimePath, codeConnectDir
             ((defined.__nonLengthKeys instanceof Set && defined.__nonLengthKeys.has(entry.key)) ||
               (defined.__nonLengthCanons instanceof Set && defined.__nonLengthCanons.has(entry.canon)))
         );
-      if (valuesMatch(entry.value, hit.value, cmpShippedMode, { allowUnitlessLength, disallowNumericLength })) {
+      const allowFontWeightCoercion =
+        isFontWeightKeyName(entry.key) ||
+        isFontWeightKeyName(entry.canon) ||
+        Boolean(
+          defined &&
+            ((defined.__fontWeightKeys instanceof Set && defined.__fontWeightKeys.has(entry.key)) ||
+              (defined.__fontWeightCanons instanceof Set && defined.__fontWeightCanons.has(entry.canon)))
+        );
+      if (valuesMatch(entry.value, hit.value, cmpShippedMode, { allowUnitlessLength, disallowNumericLength, allowFontWeightCoercion })) {
         matchedTokens.push({ key: entry.canon, cssVar: hit.cssVar, value: entry.value });
       } else {
         valueDrift.push({
@@ -8627,6 +8685,42 @@ function runSelfTest() {
       }
       assert.equal(existsSync(resolve("--json")), false, "R100 A2-L2: --out=--json must not create literal '--json' file");
       assert.equal(existsSync(resolve("-h")), false, "R100 A2-L2: --out=-h must not create literal '-h' file");
+    }
+
+    // R102 A2-H1 (circular $ref JSON pointer cycle termination) & A2-L1 (font-weight coercion scoped to font-weight tokens)
+    {
+      const r102Dir = join(scratch, "r102");
+      mkdirSync(r102Dir, { recursive: true });
+      const circTok = join(r102Dir, "circ-tokens.json");
+      writeFileSync(
+        circTok,
+        JSON.stringify({
+          ptr1: { $ref: "#/ptr2" },
+          ptr2: { $ref: "#/ptr1" },
+          selfPtr: { $ref: "#/selfPtr" },
+          shadow: { $type: "shadow", $value: { color: { $ref: "#/shadow/$value/color" } } },
+          a: { b: { $type: "color", $value: "#111111" } },
+        })
+      );
+      const circFig = join(r102Dir, "circ-fig.json");
+      writeFileSync(circFig, JSON.stringify({ variables: { "a/b": "#111111" } }));
+      const circLoaded = loadFigmaVariables(circTok);
+      assert.equal(circLoaded.variables.get("a.b"), "#111111", "R102 A2-H1: circular $ref load must still resolve sibling token");
+      const circCmp = compareVertices({ figmaPath: circFig, tokensArg: circTok });
+      assert.equal(circCmp.summary.matchedCount, 1, `R102 A2-H1: expected a.b match without crash: ${JSON.stringify(circCmp)}`);
+      assert.equal(circCmp.summary.valueDriftCount, 0);
+
+      const wtCss = join(r102Dir, "wt-tokens.css");
+      writeFileSync(wtCss, ":root {\n  --line-height-body: normal;\n  --border-width-thin: thin;\n  --font-weight-bold: bold;\n}\n");
+      const wtFig = join(r102Dir, "wt-fig.json");
+      writeFileSync(wtFig, JSON.stringify({ variables: { "line/height/body": 400, "border/width/thin": 100, "font/weight/bold": 700 } }));
+      const wtCmp = compareVertices({ figmaPath: wtFig, tokensArg: wtCss });
+      assert.equal(wtCmp.summary.matchedCount, 1, `R102 A2-L1: only font.weight.bold should match: ${JSON.stringify(wtCmp)}`);
+      assert.equal(wtCmp.summary.valueDriftCount, 2, `R102 A2-L1: line.height.body & border.width.thin must report drift: ${JSON.stringify(wtCmp)}`);
+      assert.equal(valuesMatch({ lineHeight: "normal", fontWeight: "bold" }, { lineHeight: 400, fontWeight: 700 }), false, "R102 A2-L1: composite lineHeight 'normal' vs 400 must not match");
+      assert.equal(valuesMatch({ lineHeight: 1.5, fontWeight: "bold" }, { lineHeight: 1.5, fontWeight: 700 }), true, "R102 A2-L1: composite fontWeight 'bold' vs 700 must match");
+      assert.equal(valuesMatch("normal", 400, null, { allowFontWeightCoercion: false }), false, "R102 A2-L1: explicit disable must reject normal vs 400");
+      assert.equal(valuesMatch(900, "black"), true, "R102 A2-L1: bare valuesMatch backward compatibility must keep 900 vs black");
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

@@ -1713,6 +1713,24 @@ function runSelfTest() {
           `R100 A3-M1 CLI stderr leaked secret for ${badUrl}: ${cliRes.stderr}`
         );
       }
+
+      // R102 A3-M4: leading/trailing whitespace before valid or malformed URLs must still sanitize credentials
+      assert.throws(
+        () => analyzeUrlTarget(" https://user:secret@bad host"),
+        (err) => {
+          const msg = String(err?.message || "");
+          return msg === "Invalid URL: https://bad host" && !msg.includes("secret") && !msg.includes("user:");
+        },
+        "R102 A3-M4 analyzeUrlTarget must redact credentials when URL has leading whitespace"
+      );
+      const r102WsCli = spawnSync(process.execPath, [reconSelfPath, " https://user:secret@bad host"], { encoding: "utf8" });
+      assert.equal(r102WsCli.status, 2, `R102 A3-M4 CLI leading-whitespace malformed URL must exit 2: ${r102WsCli.stderr}`);
+      assert.ok(
+        !r102WsCli.stderr.includes("secret") && !r102WsCli.stderr.includes("user:") && r102WsCli.stderr.includes("Invalid URL target: https://bad host"),
+        `R102 A3-M4 CLI stderr must redact leading-whitespace URL credentials: ${r102WsCli.stderr}`
+      );
+      const r102WsValid = analyzeUrlTarget(" https://user:secret@example.com/app?tok=1#h");
+      assert.equal(r102WsValid.target, "https://example.com/app", "R102 A3-M4 analyzeUrlTarget must accept leading-whitespace valid URL and strip creds/query/hash");
     }
 
     console.log("RECON_SELF_TEST_PASSED (Mode S/C/P + Surface Modes + @theme + auth/hidden-dir exclusion + URL safety)");
@@ -1723,7 +1741,7 @@ function runSelfTest() {
 }
 
 function sanitizeUrlForError(rawUrl) {
-  const s = String(rawUrl ?? "");
+  const s = String(rawUrl ?? "").trim();
   try {
     const p = new URL(s);
     p.username = "";
@@ -1765,12 +1783,15 @@ function main() {
     console.error(`Error: unexpected extra positional argument '${positionals[1]}'. Pass a single <repo-dir-or-url>.`);
     process.exit(2);
   }
-  const target = positionals[0];
-  if (!target || !target.trim()) {
+  const rawTarget = positionals[0];
+  if (!rawTarget || !rawTarget.trim()) {
     console.error("Error: non-empty <repo-dir-or-url> is required unless --self-test is passed.");
     process.exit(2);
   }
-  if (/^https?:\/\//i.test(target)) {
+  const trimmedTarget = rawTarget.trim();
+  const isUrlTarget = /^https?:\/\//i.test(trimmedTarget);
+  const target = isUrlTarget ? trimmedTarget : rawTarget;
+  if (isUrlTarget) {
     let parsedUrl;
     try {
       parsedUrl = new URL(target);
@@ -1795,7 +1816,7 @@ function main() {
   }
   if (values.out !== undefined) {
     try {
-      const outOpts = /^https?:\/\//i.test(target) ? {} : { rootDir: resolve(target) };
+      const outOpts = isUrlTarget ? {} : { rootDir: resolve(target) };
       assertWritableOutputFile(values.out, "--out", outOpts);
     } catch (err) {
       console.error(`Error: ${err instanceof Error ? err.message : String(err)}`);
@@ -1804,7 +1825,7 @@ function main() {
   }
 
   try {
-    const result = /^https?:\/\//i.test(target) ? analyzeUrlTarget(target) : analyzeDirectory(target);
+    const result = isUrlTarget ? analyzeUrlTarget(target) : analyzeDirectory(target);
     const json = JSON.stringify(result, null, 2) + "\n";
     if (values.out) {
       mkdirSync(dirname(resolve(values.out)), { recursive: true });

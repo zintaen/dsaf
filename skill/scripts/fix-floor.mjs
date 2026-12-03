@@ -160,7 +160,7 @@ function maskCommentPositions(raw, options = {}) {
   return stripCommentsPreservingLines(raw, options);
 }
 
-function extractNonFocusCondPrefix(tokStr, rawTokStr = tokStr) {
+function buildOrderedFocusRingPrefix(tokStr, rawTokStr, focusSeg, remInfo) {
   const segs = [];
   let br = 0;
   let par = 0;
@@ -176,16 +176,35 @@ function extractNonFocusCondPrefix(tokStr, rawTokStr = tokStr) {
       start = i + 1;
     }
   }
-  const condSegs = segs
-    .filter(({ masked }) => {
-      const clean = masked.replace(/^!+/, "");
-      if (!clean) return false;
-      const info = splitTailwindVariants(`${clean}:outline-none`);
-      return info.targetPrefixes.size === 0 && info.focusKind === null;
-    })
-    .map(({ raw }) => raw.replace(/^!+/, ""))
-    .filter(Boolean);
-  return condSegs.length > 0 ? `${condSegs.join(":")}:` : "";
+  const orderedNonFocus = [];
+  let firstTargetSegIdx = -1;
+  let firstFocusSegIdx = -1;
+  let firstTargetOutIdx = -1;
+  for (let idx = 0; idx < segs.length; idx++) {
+    const cleanMasked = segs[idx].masked.replace(/^!+/, "");
+    const cleanRaw = segs[idx].raw.replace(/^!+/, "");
+    if (!cleanMasked || !cleanRaw) continue;
+    const info = splitTailwindVariants(`${cleanMasked}:outline-none`);
+    if (info.targetPrefixes.size > 0 && firstTargetSegIdx === -1) {
+      firstTargetSegIdx = idx;
+    }
+    if (info.focusKind !== null) {
+      if (firstFocusSegIdx === -1) firstFocusSegIdx = idx;
+      continue;
+    }
+    if (info.targetPrefixes.size > 0 && firstTargetOutIdx === -1) {
+      firstTargetOutIdx = orderedNonFocus.length;
+    }
+    orderedNonFocus.push(cleanRaw);
+  }
+  const focusBeforeTarget =
+    remInfo?.focusTargetOrder === "before" ||
+    (firstFocusSegIdx !== -1 && firstTargetSegIdx !== -1 && firstFocusSegIdx < firstTargetSegIdx);
+  const finalSegs =
+    focusBeforeTarget && firstTargetOutIdx !== -1
+      ? [...orderedNonFocus.slice(0, firstTargetOutIdx), focusSeg, ...orderedNonFocus.slice(firstTargetOutIdx)]
+      : [...orderedNonFocus, focusSeg];
+  return `${finalSegs.join(":")}:`;
 }
 
 function extractUnmaskedFocusSeg(tokStr, rawTokStr, remInfo) {
@@ -1401,19 +1420,10 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                     });
                     continue;
                   }
-                  const targetPref =
-                    remInfo.targetPrefixes.size > 0
-                      ? rem.tokStr
-                          .split(":")
-                          .slice(0, -1)
-                          .map((p) => p.replace(/^!+/, ""))
-                          .filter((p) => p === "*" || p === "**")
-                          .map((p) => `${p}:`)
-                          .join("")
-                      : "";
+                  const hasTargetPref = remInfo.targetPrefixes.size > 0;
                   const focusSeg = extractUnmaskedFocusSeg(rem.tokStr, rawTokStr, remInfo);
-                  const condPref = extractNonFocusCondPrefix(rem.tokStr, rawTokStr);
-                  const prefKey = `${condPref}|${targetPref}|${focusSeg}|${remInfo.focusTargetOrder || ""}`;
+                  const rawRingPrefix = buildOrderedFocusRingPrefix(rem.tokStr, rawTokStr, focusSeg, remInfo);
+                  const prefKey = rawRingPrefix;
                   if (seenTargetPrefs.has(prefKey)) continue;
                   const isFocusRule =
                     /(?<!\\):focus(?:-visible)?(?![a-z-])/i.test(stripNotPseudo(effSel)) ||
@@ -1460,12 +1470,16 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                     }
                     const aCond = info.condPrefixes;
                     const bCond = remInfo.condPrefixes;
+                    const negateCond = (c) => {
+                      const m = /^(__after_target_\d+:)(.+)$/.exec(c);
+                      return m ? `${m[1]}not-${m[2]}` : `not-${c}`;
+                    };
                     if ((aCond.has("dark") && bCond.has("light")) || (aCond.has("light") && bCond.has("dark"))) return false;
                     for (const c of aCond) {
-                      if (bCond.has(`not-${c}`)) return false;
+                      if (bCond.has(negateCond(c))) return false;
                     }
                     for (const c of bCond) {
-                      if (aCond.has(`not-${c}`)) return false;
+                      if (aCond.has(negateCond(c))) return false;
                     }
                     return true;
                   });
@@ -1478,30 +1492,24 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                     });
                     continue;
                   }
-                  const ringDesc =
-                    remInfo.focusTargetOrder === "before" && targetPref
-                      ? `${condPref}${focusSeg}:${targetPref}ring-2 ${condPref}${focusSeg}:${targetPref}ring-offset-2`
-                      : `${condPref}${targetPref}${focusSeg}:ring-2 ${condPref}${targetPref}${focusSeg}:ring-offset-2`;
+                  const ringDesc = `${rawRingPrefix}ring-2 ${rawRingPrefix}ring-offset-2`;
                   const ringRepl = ` ${ringDesc}`;
                   let chosenDesc = ringDesc;
                   let chosenRepl = ringRepl;
-                  if (!testCandidateRepl(rem, ringRepl, { checkParentCss: !targetPref })) {
+                  if (!testCandidateRepl(rem, ringRepl, { checkParentCss: !hasTargetPref })) {
                     const usesV4TrailingImp = !stmtImp && rem.isImportant && /!$/.test(rawTokStr);
                     const impBefore = !stmtImp && rem.isImportant && !usesV4TrailingImp ? "!" : "";
                     const impAfter = usesV4TrailingImp ? "!" : "";
-                    const outlineDesc =
-                      remInfo.focusTargetOrder === "before" && targetPref
-                        ? `${condPref}${focusSeg}:${targetPref}${impBefore}outline-2${impAfter} ${condPref}${focusSeg}:${targetPref}${impBefore}outline-offset-2${impAfter}`
-                        : `${condPref}${targetPref}${focusSeg}:${impBefore}outline-2${impAfter} ${condPref}${targetPref}${focusSeg}:${impBefore}outline-offset-2${impAfter}`;
+                    const outlineDesc = `${rawRingPrefix}${impBefore}outline-2${impAfter} ${rawRingPrefix}${impBefore}outline-offset-2${impAfter}`;
                     const outlineRepl = ` ${outlineDesc}`;
-                    if (testCandidateRepl(rem, outlineRepl, { checkParentCss: !targetPref })) {
+                    if (testCandidateRepl(rem, outlineRepl, { checkParentCss: !hasTargetPref })) {
                       chosenDesc = outlineDesc;
                       chosenRepl = outlineRepl;
                     } else {
                       skipped.push({
                         line: uLn,
                         ruleId: "dsaf/no-outline-none-naked",
-                        reason: targetPref
+                        reason: hasTargetPref
                           ? `@apply ${rawTokStr} focus indicator would remain suppressed — review focus ring manually`
                           : `@apply ${rawTokStr} focus indicator is suppressed by CSS declarations — review focus ring manually`,
                       });
@@ -1541,14 +1549,14 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                 const firstLn = offsetToLine(cleanComments, appBase + rem.tokIdx);
                 const rawTokStr = rawAppText.slice(rem.tokIdx, rem.tokIdx + rem.tokStr.length);
                 const remInfo = splitTailwindVariants(rem.tokStr);
-                const condPref = extractNonFocusCondPrefix(rem.tokStr, rawTokStr);
                 const focusSeg = extractUnmaskedFocusSeg(rem.tokStr, rawTokStr, remInfo);
+                const rawRingPrefix = buildOrderedFocusRingPrefix(rem.tokStr, rawTokStr, focusSeg, remInfo);
                 const usesV4TrailingImp = !stmtImp && rem.isImportant && /!$/.test(rawTokStr);
                 const impBefore = !stmtImp && rem.isImportant && !usesV4TrailingImp ? "!" : "";
                 const impAfter = usesV4TrailingImp ? "!" : "";
                 const candidates = [
-                  `${condPref}${focusSeg}:${impBefore}outline-2${impAfter} ${condPref}${focusSeg}:${impBefore}outline-offset-2${impAfter}`,
-                  `${condPref}${focusSeg}:ring-2 ${condPref}${focusSeg}:ring-offset-2`,
+                  `${rawRingPrefix}${impBefore}outline-2${impAfter} ${rawRingPrefix}${impBefore}outline-offset-2${impAfter}`,
+                  `${rawRingPrefix}ring-2 ${rawRingPrefix}ring-offset-2`,
                 ];
                 const winningDesc = candidates.find((desc) => testCandidateRepl(rem, ` ${desc}`));
                 if (winningDesc) {
@@ -1699,19 +1707,9 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             });
             continue;
           }
-          const targetPref =
-            remInfo.targetPrefixes.size > 0
-              ? tokStr
-                  .split(":")
-                  .slice(0, -1)
-                  .map((p) => p.replace(/^!+/, ""))
-                  .filter((p) => p === "*" || p === "**")
-                  .map((p) => `${p}:`)
-                  .join("")
-              : "";
           const focusSeg = extractUnmaskedFocusSeg(tokStr, origTokStr, remInfo);
-          const condPref = extractNonFocusCondPrefix(tokStr, origTokStr);
-          const prefKey = `${condPref}|${targetPref}|${focusSeg}|${remInfo.focusTargetOrder || ""}`;
+          const rawRingPrefix = buildOrderedFocusRingPrefix(tokStr, origTokStr, focusSeg, remInfo);
+          const prefKey = rawRingPrefix;
           if (seenTargetPrefs.has(prefKey)) continue;
           const allAttrToks = `${maskedContent} ${maskedSiblings}`.trim().split(/\s+/).filter(Boolean);
           const conflictingRingTok = allAttrToks.find((tok) => {
@@ -1747,12 +1745,16 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             }
             const aCond = info.condPrefixes;
             const bCond = remInfo.condPrefixes;
+            const negateCond = (c) => {
+              const m = /^(__after_target_\d+:)(.+)$/.exec(c);
+              return m ? `${m[1]}not-${m[2]}` : `not-${c}`;
+            };
             if ((aCond.has("dark") && bCond.has("light")) || (aCond.has("light") && bCond.has("dark"))) return false;
             for (const c of aCond) {
-              if (bCond.has(`not-${c}`)) return false;
+              if (bCond.has(negateCond(c))) return false;
             }
             for (const c of bCond) {
-              if (aCond.has(`not-${c}`)) return false;
+              if (aCond.has(negateCond(c))) return false;
             }
             return true;
           });
@@ -1765,15 +1767,11 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             });
             continue;
           }
-          const buildRingPair = (cPref, fSeg) =>
-            remInfo.focusTargetOrder === "before" && targetPref
-              ? `${cPref}${fSeg}:${targetPref}ring-2 ${cPref}${fSeg}:${targetPref}ring-offset-2`
-              : `${cPref}${targetPref}${fSeg}:ring-2 ${cPref}${targetPref}${fSeg}:ring-offset-2`;
-          const candRingPair = buildRingPair(condPref, focusSeg);
+          const candRingPair = `${rawRingPrefix}ring-2 ${rawRingPrefix}ring-offset-2`;
           const candReplText = `${origTokStr} ${candRingPair}`;
           const sanFocusSeg = extractUnmaskedFocusSeg(tokStr, sanOrigTokStr, remInfo);
-          const sanCondPref = extractNonFocusCondPrefix(tokStr, sanOrigTokStr);
-          const sanCandReplText = `${sanOrigTokStr} ${buildRingPair(sanCondPref, sanFocusSeg)}`;
+          const sanRingPrefix = buildOrderedFocusRingPrefix(tokStr, sanOrigTokStr, sanFocusSeg, remInfo);
+          const sanCandReplText = `${sanOrigTokStr} ${sanRingPrefix}ring-2 ${sanRingPrefix}ring-offset-2`;
           const maskedCandRepl = maskTailwindQuotedContentPreservingLines(sanCandReplText, "_", Boolean(attr.isJsString));
           const candMasked = maskedContent.slice(0, tokIdx) + maskedCandRepl + maskedContent.slice(tokIdx + tokStr.length);
           const candOut = analyzeTailwindOutline(candMasked, maskedSiblings);
@@ -1792,7 +1790,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             replacement: candReplText,
             ruleId: "dsaf/no-outline-none-naked",
             line: ln,
-            summary: `Pair Tailwind ${origTokStr} with ${condPref}${targetPref}${focusSeg}:ring-2 ${condPref}${targetPref}${focusSeg}:ring-offset-2`,
+            summary: `Pair Tailwind ${origTokStr} with ${candRingPair}`,
           });
         }
       }
@@ -4312,6 +4310,57 @@ function runSelfTest() {
         assert.equal(pass1.afterFloor, expAfter, `R101 A3-H1 (${label}) pass1 afterFloor: ${JSON.stringify(pass1)}`);
         const pass2 = applyFloorFixes(r101Css, { dryRun: false });
         assert.equal(pass2.patchesApplied, 0, `R101 A3-H1 (${label}) pass2 must be idempotent (0 patches): ${readFileSync(r101Css, "utf8")}`);
+      }
+
+      // R102 A3-H2: target-prefix vs conditional-prefix ordering (*:cond: vs cond:*:) must be preserved
+      for (const [label, fname, tsxBody, mustHave, mustNotHave] of [
+        [
+          "child predicates after *:",
+          "r102-child-preds.tsx",
+          '<ul className="*:first:outline-none *:aria-selected:outline-none *:data-[open=true]:outline-none" />\n',
+          [
+            "*:first:focus-visible:ring-2",
+            "*:aria-selected:focus-visible:ring-2",
+            "*:data-[open=true]:focus-visible:ring-2",
+          ],
+          ["first:*:", "aria-selected:*:", "data-[open=true]:*:"],
+        ],
+        [
+          "parent predicate before *:",
+          "r102-parent-pred.tsx",
+          '<ul className="first:*:outline-none" />\n',
+          ["first:*:focus-visible:ring-2"],
+          ["*:first:focus-visible:"],
+        ],
+        [
+          "focus-within before *:cond:",
+          "r102-fw-before-target.tsx",
+          '<ul className="focus-within:*:first:outline-none" />\n',
+          ["focus-within:*:first:ring-2", "focus-within:*:first:ring-offset-2"],
+          ["*:first:focus-within:"],
+        ],
+        [
+          "theme before *:cond:",
+          "r102-dark-target-cond.tsx",
+          '<ul className="dark:*:first:outline-none" />\n',
+          ["dark:*:first:focus-visible:ring-2"],
+          ["dark:first:*:"],
+        ],
+      ]) {
+        const fp = join(scratch, fname);
+        writeFileSync(fp, tsxBody);
+        const pass1 = applyFloorFixes(fp, { dryRun: false });
+        const fixedSrc = readFileSync(fp, "utf8");
+        assert.equal(pass1.afterFloor, 0, `R102 A3-H2 (${label}) pass1 afterFloor: ${JSON.stringify(pass1)} / ${fixedSrc}`);
+        assert.ok(pass1.patchesApplied >= 1, `R102 A3-H2 (${label}) expected >=1 patch: ${JSON.stringify(pass1)}`);
+        for (const tok of mustHave) {
+          assert.ok(fixedSrc.includes(tok), `R102 A3-H2 (${label}) expected '${tok}' in:\n${fixedSrc}`);
+        }
+        for (const badTok of mustNotHave) {
+          assert.ok(!fixedSrc.includes(badTok), `R102 A3-H2 (${label}) unexpected inverted '${badTok}' in:\n${fixedSrc}`);
+        }
+        const pass2 = applyFloorFixes(fp, { dryRun: false });
+        assert.equal(pass2.patchesApplied, 0, `R102 A3-H2 (${label}) pass2 must be idempotent: ${readFileSync(fp, "utf8")}`);
       }
     }
 

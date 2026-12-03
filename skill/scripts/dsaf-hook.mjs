@@ -1668,17 +1668,32 @@ export function splitTailwindVariants(token) {
   const DATA_SELF_FOCUS_RE = /^data-(?:\[\s*(focus-visible|focused)(?:\s*=\s*(?:["']?true["']?))?\s*\]|(focus-visible|focused))$/i;
   let partIdx = -1;
   let selfFocusIdx = -1;
+  let selfFocusTargetDepth = 0;
   let fwFocusIdx = -1;
   let hasFocusIdx = -1;
+  let hasFocusTargetDepth = 0;
   let targetIdx = -1;
+  let targetDepth = 0;
   let embeddedTargetFocus = false;
   let hasRawPrefix = null;
+  const isTargetInvariantCond = (condKey) => {
+    const raw = String(condKey || "").toLowerCase();
+    const base = raw.startsWith("not-") && raw.length > 4 ? raw.slice(4) : raw;
+    if (base.startsWith("@")) return true;
+    if (base.startsWith("[")) return /^\[@/.test(base);
+    return /^(?:dark|light|sm|md|lg|xl|[2-9]xl|(?:min|max)-[a-z0-9_[\]()-]+|motion-(?:safe|reduce)|contrast-(?:more|less)|forced-colors|inverted-colors|any-pointer-[a-z0-9_-]+|pointer-[a-z0-9_-]+|portrait|landscape|print|rtl|ltr|supports-(?:[a-z0-9_-]+|\[[^\]]+\]|\([^)]+\))|scripting-[a-z0-9_-]+)$/i.test(base);
+  };
+  const addCond = (condKey, depth = targetDepth) => {
+    const prefixed = depth > 0 && !isTargetInvariantCond(condKey) ? `__after_target_${depth}:${condKey}` : condKey;
+    condPrefixes.add(prefixed);
+  };
   const demoteHasFocusToCond = () => {
     if (focusKind === "has-focus" && hasRawPrefix && relScope === null) {
-      condPrefixes.add(hasRawPrefix);
+      addCond(hasRawPrefix, hasFocusTargetDepth);
       hasInner = null;
       hasRawPrefix = null;
       hasFocusIdx = -1;
+      hasFocusTargetDepth = 0;
       focusKind = null;
     }
   };
@@ -1688,42 +1703,53 @@ export function splitTailwindVariants(token) {
     const lv = v.toLowerCase();
     if (/^focus-visible$/i.test(v)) {
       if (relScope !== null) {
-        condPrefixes.add(`__self_${lv}`);
+        addCond(`__self_${lv}`);
       } else {
         demoteHasFocusToCond();
         selfFocusKind = lv;
+        selfFocusTargetDepth = targetDepth;
         focusKind = "focus-visible";
         if (selfFocusIdx === -1) selfFocusIdx = partIdx;
       }
     } else if (/^focus$/i.test(v)) {
       if (relScope !== null) {
-        condPrefixes.add(`__self_${lv}`);
+        addCond(`__self_${lv}`);
       } else {
         demoteHasFocusToCond();
-        if (!selfFocusKind || selfFocusKind === "focus-within") selfFocusKind = lv;
+        if (!selfFocusKind || selfFocusKind === "focus-within") {
+          selfFocusKind = lv;
+          selfFocusTargetDepth = targetDepth;
+        }
         if (!focusKind) focusKind = "focus";
         if (selfFocusIdx === -1) selfFocusIdx = partIdx;
       }
     } else if (/^focus-within$/i.test(v)) {
       if (relScope !== null) {
-        condPrefixes.add(`__self_${lv}`);
+        addCond(`__self_${lv}`);
       } else {
         demoteHasFocusToCond();
-        if (!selfFocusKind) selfFocusKind = lv;
+        if (!selfFocusKind) {
+          selfFocusKind = lv;
+          selfFocusTargetDepth = targetDepth;
+        }
         if (!focusKind) focusKind = "focus-within";
         if (fwFocusIdx === -1) fwFocusIdx = partIdx;
       }
     } else if (DATA_SELF_FOCUS_RE.test(v)) {
       const dfKind = lv.includes("focus-visible") ? "focus-visible" : "focus";
       if (relScope !== null) {
-        condPrefixes.add(`__self_${dfKind}`);
+        addCond(`__self_${dfKind}`);
       } else {
         demoteHasFocusToCond();
         if (dfKind === "focus-visible") {
           selfFocusKind = "focus-visible";
+          selfFocusTargetDepth = targetDepth;
           focusKind = "focus-visible";
         } else {
-          if (!selfFocusKind || selfFocusKind === "focus-within") selfFocusKind = "focus";
+          if (!selfFocusKind || selfFocusKind === "focus-within") {
+            selfFocusKind = "focus";
+            selfFocusTargetDepth = targetDepth;
+          }
           if (!focusKind) focusKind = "focus";
         }
         if (selfFocusIdx === -1) selfFocusIdx = partIdx;
@@ -1758,13 +1784,14 @@ export function splitTailwindVariants(token) {
           hasInner = hasM ? (hasM[1] ?? hasM[2]) : `:${hasShorthandM[1].toLowerCase()}`;
           hasRawPrefix = lv;
           hasFocusIdx = partIdx;
+          hasFocusTargetDepth = targetDepth;
         } else {
-          condPrefixes.add(lv);
+          addCond(lv);
         }
       } else if (relHasNamedM) {
         demoteHasFocusToCond();
         if (selfFocusKind) {
-          condPrefixes.add(`__self_${selfFocusKind}`);
+          addCond(`__self_${selfFocusKind}`, selfFocusTargetDepth);
           selfFocusKind = null;
         }
         const gp = relHasNamedM[1].toLowerCase();
@@ -1780,7 +1807,7 @@ export function splitTailwindVariants(token) {
       ) {
         demoteHasFocusToCond();
         if (selfFocusKind) {
-          condPrefixes.add(`__self_${selfFocusKind}`);
+          addCond(`__self_${selfFocusKind}`, selfFocusTargetDepth);
           selfFocusKind = null;
         }
         const gp = relHasArbM[1].toLowerCase();
@@ -1792,7 +1819,7 @@ export function splitTailwindVariants(token) {
       } else if (relNamedM) {
         demoteHasFocusToCond();
         if (selfFocusKind) {
-          condPrefixes.add(`__self_${selfFocusKind}`);
+          addCond(`__self_${selfFocusKind}`, selfFocusTargetDepth);
           selfFocusKind = null;
         }
         const gp = relNamedM[1].toLowerCase();
@@ -1814,7 +1841,7 @@ export function splitTailwindVariants(token) {
       ) {
         demoteHasFocusToCond();
         if (selfFocusKind) {
-          condPrefixes.add(`__self_${selfFocusKind}`);
+          addCond(`__self_${selfFocusKind}`, selfFocusTargetDepth);
           selfFocusKind = null;
         }
         const gp = relArbM[1].toLowerCase();
@@ -1833,10 +1860,11 @@ export function splitTailwindVariants(token) {
         relFocusPrefix = v;
         const extraPred = arbRaw.replace(/(?<!\\):focus(?:-visible|-within)?(?![a-z-])/gi, "").replace(/[&\s,]/g, "");
         if (extraPred) {
-          condPrefixes.add(`${gp}-[${extraPred}]${nm ? `/${nm}` : ""}`);
+          addCond(`${gp}-[${extraPred}]${nm ? `/${nm}` : ""}`);
         }
       } else if (isTargetVariant(v)) {
         if (targetIdx === -1) targetIdx = partIdx;
+        targetDepth++;
         const targNotFv = isTargetNotFvGuarded(v);
         isSafeNotFocusVisible = targNotFv;
         if (!targNotFv && lv.startsWith("[") && lv.endsWith("]") && !lv.slice(1, -1).trimStart().startsWith("@")) {
@@ -1874,13 +1902,14 @@ export function splitTailwindVariants(token) {
             hasInner = hasExt.hasFocusArgs.join(",");
             hasRawPrefix = lv;
             hasFocusIdx = partIdx;
+            hasFocusTargetDepth = targetDepth;
           } else {
-            condPrefixes.add(lv);
+            addCond(lv);
           }
           const rawHasExt = extractTopLevelHasFocusArgs(inner);
           const remRaw = rawHasExt.outsideHasStr.trim();
           if (remRaw.replace(/[&\s,]/g, "") !== "") {
-            condPrefixes.add(`[${remRaw}]`);
+            addCond(`[${remRaw}]`);
           }
         } else {
           const innerHasDataFv = DATA_FV_ATTR_RE.test(innerNoNot);
@@ -1909,17 +1938,17 @@ export function splitTailwindVariants(token) {
             });
             if (!hasPureFocusBranch) {
               const remKey = `[${inner.replace(/(?<!\\):focus(?:-visible|-within)?(?![a-z-])/gi, "").replace(DATA_FOCUS_ATTR_GLOBAL_RE, "")}]`;
-              condPrefixes.add(remKey);
+              addCond(remKey);
             } else if ((innerHasDataFv || innerHasDataF) && relScope === null && !relFocusPrefix) {
               relFocusPrefix = v;
             }
           } else {
-            condPrefixes.add(lv);
+            addCond(lv);
           }
         }
       } else {
         if (isNotFvVariant(v)) isSafeNotFocusVisible = true;
-        condPrefixes.add(lv);
+        addCond(lv);
       }
     }
   }
@@ -2641,14 +2670,30 @@ function classifyTwRingOrBorder(tok) {
     if (family === "border" && /^border-(?:collapse|separate|spacing-)/i.test(util)) return null;
     if (family === "outline" && /^outline-offset-/i.test(util)) return null;
   }
+  const hasStyleKeywordToken = (toks) =>
+    toks.some((t) => /^(?:solid|dashed|dotted|double|groove|ridge|inset|outset|auto)$/i.test(t));
+  const isMathFnToken = (innerStr, toks) =>
+    /\b(?:calc|min|max|clamp)\s*\(/i.test(innerStr) && toks.some((t) => /^(?:calc|min|max|clamp)$/i.test(t));
+  const isTopDynamicToken = (innerStr, toks) =>
+    (/\bvar\s*\(/i.test(innerStr) && toks.some((t) => /^var$/i.test(t))) ||
+    toks.some((t) => /^(?:#\{|\$[a-zA-Z0-9_-]+)/.test(t));
+  const isMathLenKeyword = (hasMathLen, tokStr) => hasMathLen && /^(?:calc|min|max|clamp)$/i.test(tokStr);
+  const parseArbShorthandFlags = (innerStr) => {
+    const tokens = stripCssParens(innerStr).split(/\s+/).filter(Boolean);
+    const hasStyleKw = hasStyleKeywordToken(tokens);
+    const hasTopDyn = isTopDynamicToken(innerStr, tokens);
+    const shorthandKillsStyle = (family === "border" || family === "outline") && !subProp && !hasStyleKw && !hasTopDyn;
+    return { tokens, hasStyleKw, hasTopDyn, shorthandKillsStyle };
+  };
   if (isInvisibleTwFocusUtility(tok)) {
     if (arbPm) {
       const inner = arbPm[4].replace(/_/g, " ").trim();
+      const { shorthandKillsStyle } = parseArbShorthandFlags(inner);
       const hasZeroCol = hasZeroAlphaColor(inner) || /\btransparent\b/i.test(inner);
       const hasNoneKw = /(?:^|\s)(?:none|hidden)(?=$|\s)/i.test(inner);
       const hasZeroLen = hasProvablyZeroMathLength(inner) || /(?:^|\s)(?:0(?:\.0+)?|\.0+)(?:px|rem|em|vw|vh|%)?(?=$|\s)/i.test(inner);
       const killsColor = subProp === "color" || (!subProp && hasZeroCol);
-      const killsStyle = subProp === "style" || (!subProp && hasNoneKw);
+      const killsStyle = subProp === "style" || (!subProp && (hasNoneKw || shorthandKillsStyle));
       const killsWidth = subProp === "width" || (!subProp && (hasZeroLen || hasNoneKw || (!hasZeroCol && !hasNoneKw)));
       return { family, side, isArbitraryProp, killsWidth, killsStyle, killsColor, setsWidth: false, setsStyle: false, setsColor: false };
     }
@@ -2683,26 +2728,17 @@ function classifyTwRingOrBorder(tok) {
     if (!killsWidth && !killsColor && !killsStyle) killsWidth = true;
     return { family, side, isArbitraryProp, killsWidth, killsStyle, killsColor, setsWidth: false, setsStyle: false, setsColor: false };
   }
-  const isMathFnToken = (innerStr, toks) =>
-    /\b(?:calc|min|max|clamp)\s*\(/i.test(innerStr) && toks.some((t) => /^(?:calc|min|max|clamp)$/i.test(t));
-  const isTopDynamicToken = (innerStr, toks) =>
-    (/\bvar\s*\(/i.test(innerStr) && toks.some((t) => /^var$/i.test(t))) ||
-    toks.some((t) => /^(?:#\{|\$[a-zA-Z0-9_-]+)/.test(t));
-  const isMathLenKeyword = (hasMathLen, tokStr) => hasMathLen && /^(?:calc|min|max|clamp)$/i.test(tokStr);
   if (arbPm) {
     if (subProp === "style") return { family, side, isArbitraryProp, killsWidth: false, killsStyle: false, killsColor: false, setsWidth: false, setsStyle: true, setsColor: false };
     if (subProp === "width") return { family, side, isArbitraryProp, killsWidth: false, killsStyle: false, killsColor: false, setsWidth: true, setsStyle: false, setsColor: false };
     if (subProp === "color") return { family, side, isArbitraryProp, killsWidth: false, killsStyle: false, killsColor: false, setsWidth: false, setsStyle: false, setsColor: true };
     const inner = arbPm[4].replace(/_/g, " ").trim();
-    const tokens = stripCssParens(inner).split(/\s+/).filter(Boolean);
-    const hasStyleKw = tokens.some((t) => /^(?:solid|dashed|dotted|double|groove|ridge|inset|outset|auto)$/i.test(t));
+    const { tokens, hasStyleKw, hasTopDyn: hasTopDynamicVal, shorthandKillsStyle } = parseArbShorthandFlags(inner);
     const hasMathLen = isMathFnToken(inner, tokens);
-    const hasTopDynamicVal = isTopDynamicToken(inner, tokens);
     const hasLen = /^length:/i.test(inner) || tokens.some((t) => /^(?:\d|\.\d)/.test(t)) || hasMathLen;
     const hasCol =
       /^color:/i.test(inner) ||
       tokens.some((t) => !/^(?:length:|\d|\.\d|solid|dashed|dotted|double|groove|ridge|inset|outset|auto)$/i.test(t) && !isMathLenKeyword(hasMathLen, t));
-    const shorthandKillsStyle = family === "border" && !subProp && !hasStyleKw && !hasTopDynamicVal;
     return {
       family,
       side,
@@ -2907,11 +2943,15 @@ export function analyzeTailwindOutline(classes, extraReplacementClasses = "", pr
   const condsConflict = (aConds, bConds) => {
     if (!aConds || !bConds || aConds.size === 0 || bConds.size === 0) return false;
     if ((aConds.has("dark") && bConds.has("light")) || (aConds.has("light") && bConds.has("dark"))) return true;
+    const negateCond = (c) => {
+      const m = /^(__after_target_\d+:)(.+)$/.exec(c);
+      return m ? `${m[1]}not-${m[2]}` : `not-${c}`;
+    };
     for (const c of aConds) {
-      if (bConds.has(`not-${c}`)) return true;
+      if (bConds.has(negateCond(c))) return true;
     }
     for (const c of bConds) {
-      if (aConds.has(`not-${c}`)) return true;
+      if (aConds.has(negateCond(c))) return true;
     }
     return false;
   };
@@ -3799,8 +3839,35 @@ export function extractClassAttributes(src, options = {}) {
     return false;
   };
 
-  const normalizeJsEscapedWsPreservingLen = (rawStr) =>
-    String(rawStr || "").replace(/\\([\\nrtfv])/g, (m, ch) => (ch === "\\" ? m : "  "));
+  const normalizeJsEscapedWsPreservingLen = (rawStr) => {
+    const raw = String(rawStr || "");
+    if (!raw.includes("\\")) return raw;
+    let out = "";
+    for (let i = 0; i < raw.length; ) {
+      if (raw[i] === "\\" && i + 1 < raw.length) {
+        const nxt = raw[i + 1];
+        if (nxt === "\\") {
+          out += "\\\\";
+          i += 2;
+          continue;
+        }
+        if (/[nrtfv]/.test(nxt)) {
+          out += "  ";
+          i += 2;
+          continue;
+        }
+        const hexEsc = parseJsHexEscapeAt(raw, i);
+        if (hexEsc && /\s/.test(hexEsc.ch)) {
+          out += " ".repeat(hexEsc.len);
+          i += hexEsc.len;
+          continue;
+        }
+      }
+      out += raw[i];
+      i++;
+    }
+    return out;
+  };
 
   function skipOptionalTsGenericAt(idx) {
     let gp = idx;
@@ -4964,6 +5031,78 @@ export function isStaticallyFalsySvelteExpr(rawExpr) {
   return false;
 }
 
+function parseJsHexEscapeAt(str, idx) {
+  if (idx < 0 || idx + 1 >= str.length || str[idx] !== "\\") return null;
+  const kind = str[idx + 1];
+  if (kind === "x") {
+    const hex = str.slice(idx + 2, idx + 4);
+    if (!/^[0-9a-fA-F]{2}$/.test(hex)) return null;
+    return { ch: String.fromCodePoint(Number.parseInt(hex, 16)), len: 4 };
+  }
+  if (kind === "u") {
+    if (str[idx + 2] === "{") {
+      const closeB = str.indexOf("}", idx + 3);
+      if (closeB === -1 || closeB === idx + 3 || closeB - (idx + 3) > 6) return null;
+      const hex = str.slice(idx + 3, closeB);
+      if (!/^[0-9a-fA-F]+$/.test(hex)) return null;
+      const cp = Number.parseInt(hex, 16);
+      if (cp > 0x10ffff) return null;
+      return { ch: String.fromCodePoint(cp), len: closeB - idx + 1 };
+    }
+    const hex = str.slice(idx + 2, idx + 6);
+    if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
+    const hi = Number.parseInt(hex, 16);
+    if (hi >= 0xd800 && hi <= 0xdbff && str[idx + 6] === "\\" && str[idx + 7] === "u") {
+      const loHex = str.slice(idx + 8, idx + 12);
+      if (/^[0-9a-fA-F]{4}$/.test(loHex)) {
+        const lo = Number.parseInt(loHex, 16);
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
+          const cp = 0x10000 + ((hi - 0xd800) << 10) + (lo - 0xdc00);
+          return { ch: String.fromCodePoint(cp), len: 12 };
+        }
+      }
+    }
+    return { ch: String.fromCodePoint(hi), len: 6 };
+  }
+  return null;
+}
+
+function decodeJsTwEscapesPerLinePreservingLen(str) {
+  const raw = String(str || "");
+  if (!/\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\{[0-9a-fA-F]+\})/.test(raw)) return raw;
+  return raw
+    .split("\n")
+    .map((line) => {
+      if (!/\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\{[0-9a-fA-F]+\})/.test(line)) return line;
+      let out = "";
+      for (let i = 0; i < line.length; ) {
+        if (line[i] === "\\" && i + 1 < line.length) {
+          const hexEsc = parseJsHexEscapeAt(line, i);
+          if (hexEsc) {
+            out += /\s/.test(hexEsc.ch) ? " " : hexEsc.ch;
+            i += hexEsc.len;
+            continue;
+          }
+          const nxt = line[i + 1];
+          if (nxt === "\\" || nxt === '"' || nxt === "'" || nxt === "`") {
+            out += nxt;
+            i += 2;
+            continue;
+          }
+          if (/[nrtfv]/.test(nxt)) {
+            out += " ";
+            i += 2;
+            continue;
+          }
+        }
+        out += line[i];
+        i++;
+      }
+      return out.length < line.length ? out + " ".repeat(line.length - out.length) : out.slice(0, line.length);
+    })
+    .join("\n");
+}
+
 export function maskTailwindQuotedContentPreservingLines(src, fillChar = "_", isJsString = false) {
   const raw = String(src || "");
   if (!raw) return raw;
@@ -4974,6 +5113,13 @@ export function maskTailwindQuotedContentPreservingLines(src, fillChar = "_", is
   while (idx < raw.length) {
     const ch = raw[idx];
     if (isJsString && ch === "\\" && idx + 1 < raw.length) {
+      const hexEsc = parseJsHexEscapeAt(raw, idx);
+      if (hexEsc) {
+        const decodedCh = /\s/.test(hexEsc.ch) ? " " : hexEsc.ch;
+        dec.push({ ch: decodedCh, rawStart: idx, rawEnd: idx + hexEsc.len });
+        idx += hexEsc.len;
+        continue;
+      }
       const nxt = raw[idx + 1];
       const decodedCh =
         nxt === "\\" || nxt === '"' || nxt === "'" || nxt === "`"
@@ -5203,7 +5349,8 @@ export function buildTailwindScanSurfacePreservingLines(surface, isStyle = false
           typeof sp.content === "string" && sp.content.length === sp.contentEnd - sp.contentStart
             ? sp.content
             : s.slice(sp.contentStart, sp.contentEnd);
-        const maskedTxt = maskTailwindQuotedContentPreservingLines(baseTxt, "_", Boolean(sp.isJsString));
+        const maskedRaw = maskTailwindQuotedContentPreservingLines(baseTxt, "_", Boolean(sp.isJsString));
+        const maskedTxt = sp.isJsString ? decodeJsTwEscapesPerLinePreservingLen(maskedRaw) : maskedRaw;
         copySlice(sp.contentStart, sp.contentEnd, maskedTxt);
       }
     }
@@ -5240,19 +5387,217 @@ export function buildDynColorRawSource(maskedSurface, commentCleanSrc, isStyle, 
   return chars.join("");
 }
 
+function parseStaticJsColorBranchLiteral(branchText) {
+  const t = String(branchText || "").trim();
+  if (!t) return null;
+  if ((t.startsWith('"') && t.endsWith('"')) || (t.startsWith("'") && t.endsWith("'"))) {
+    const q = t[0];
+    let inner = "";
+    for (let i = 1; i < t.length - 1; i++) {
+      if (t[i] === "\\" && i + 1 < t.length - 1) {
+        const nc = t[i + 1];
+        inner += nc === "\n" ? "\n" : nc === "n" ? " " : nc === "r" ? "" : nc === "t" ? "\t" : nc;
+        i++;
+        continue;
+      }
+      if (t[i] === q) return null;
+      inner += t[i];
+    }
+    return inner;
+  }
+  if (t.startsWith("`") && t.endsWith("`")) {
+    let hasInterp = false;
+    for (let i = 1; i < t.length - 1; i++) {
+      if (t[i] === "\\" && i + 1 < t.length - 1) { i++; continue; }
+      if (t[i] === "$" && t[i + 1] === "{") { hasInterp = true; break; }
+    }
+    if (!hasInterp) return t.slice(1, -1);
+  }
+  return null;
+}
+
+function extractJsValueBranches(expr, allowJsx = false) {
+  const unwrap = (rawStr) => {
+    let cur = stripCommentsPreservingLines(String(rawStr || ""), { allowJsx }).trim();
+    while (cur.startsWith("(")) {
+      const endP = findBalancedDelimEndSimple(cur, 0, "(", ")", allowJsx);
+      if (endP === cur.length - 1) {
+        cur = cur.slice(1, -1).trim();
+        continue;
+      }
+      break;
+    }
+    return cur;
+  };
+  const collect = (rawStr, out) => {
+    const cur = unwrap(rawStr);
+    if (!cur) return;
+    let p = 0;
+    let b = 0;
+    let c = 0;
+    let q = null;
+    let lastSig = "";
+    let ternDepth = 0;
+    let firstQ = -1;
+    let matchColon = -1;
+    let lastOr = -1;
+    let lastAnd = -1;
+    let i = 0;
+    while (i < cur.length) {
+      const ch = cur[i];
+      if (q) {
+        if (ch === "\\" && i + 1 < cur.length) { i += 2; continue; }
+        if (q === "`" && ch === "$" && cur[i + 1] === "{") {
+          const be = findBalancedDelimEndSimple(cur, i + 1, "{", "}", allowJsx);
+          if (be !== -1) { i = be + 1; continue; }
+        }
+        if (ch === q || (q !== "`" && ch === "\n")) {
+          q = null;
+          lastSig = ch;
+        }
+        i++;
+        continue;
+      }
+      const reEnd = skipJsRegexInExpr(cur, i, lastSig, 0, true, allowJsx);
+      if (reEnd !== -1) {
+        lastSig = "/";
+        i = reEnd;
+        continue;
+      }
+      if (allowJsx) {
+        const jsxEnd = skipJsxElementIfAllowed(cur, i, cur.length, lastSig, 0);
+        if (jsxEnd !== -1) {
+          lastSig = ">";
+          i = jsxEnd;
+          continue;
+        }
+      }
+      if (ch === '"' || ch === "'" || ch === "`") { q = ch; i++; continue; }
+      if (ch === "(") { p++; lastSig = "("; i++; continue; }
+      if (ch === ")") { p = Math.max(0, p - 1); lastSig = ")"; i++; continue; }
+      if (ch === "[") { b++; lastSig = "["; i++; continue; }
+      if (ch === "]") { b = Math.max(0, b - 1); lastSig = "]"; i++; continue; }
+      if (ch === "{") { c++; lastSig = "{"; i++; continue; }
+      if (ch === "}") { c = Math.max(0, c - 1); lastSig = "}"; i++; continue; }
+      if (p === 0 && b === 0 && c === 0) {
+        if (ch === "?" && cur[i + 1] === "?" && cur[i + 2] !== "=") {
+          if (ternDepth === 0) lastOr = i;
+          lastSig = "?";
+          i += 2;
+          continue;
+        }
+        if (ch === "?" && cur[i + 1] === ".") {
+          i += 2;
+          continue;
+        }
+        if (ch === "?") {
+          if (firstQ === -1) firstQ = i;
+          ternDepth++;
+          lastSig = "?";
+          i++;
+          continue;
+        }
+        if (ch === ":" && ternDepth > 0) {
+          if (ternDepth === 1 && matchColon === -1) matchColon = i;
+          ternDepth--;
+          lastSig = ":";
+          i++;
+          continue;
+        }
+        if (ternDepth === 0) {
+          if (ch === "|" && cur[i + 1] === "|" && cur[i + 2] !== "=") {
+            lastOr = i;
+            lastSig = "|";
+            i += 2;
+            continue;
+          }
+          if (ch === "&" && cur[i + 1] === "&" && cur[i + 2] !== "=") {
+            lastAnd = i;
+            lastSig = "&";
+            i += 2;
+            continue;
+          }
+        }
+      }
+      if (!/\s/.test(ch)) lastSig = ch;
+      i++;
+    }
+    if (firstQ !== -1 && matchColon !== -1) {
+      collect(cur.slice(firstQ + 1, matchColon), out);
+      collect(cur.slice(matchColon + 1), out);
+      return;
+    }
+    if (lastOr !== -1) {
+      collect(cur.slice(0, lastOr), out);
+      collect(cur.slice(lastOr + 2), out);
+      return;
+    }
+    if (lastAnd !== -1) {
+      collect(cur.slice(lastAnd + 2), out);
+      return;
+    }
+    out.push(cur);
+  };
+  const out = [];
+  collect(expr, out);
+  return out;
+}
+
+function isStaticColorBranchPureTokenized(unq) {
+  const txt = String(unq || "").trim();
+  if (!isTokenizedColorFn(txt)) return false;
+  if (/\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)\s*\(/i.test(txt)) return true;
+  const noVars = txt.replace(/\bvar\s*\([^()]*\)/gi, " ");
+  return !/\d/.test(noVars);
+}
+
+function pickWorstCaseColorExprValue(innerExpr, allowJsx = false) {
+  const trimmed = String(innerExpr || "").trim();
+  if (!trimmed) return "";
+  const branches = extractJsValueBranches(trimmed, allowJsx);
+  const untokenizedStatic = [];
+  const tokenizedStatic = [];
+  for (const br of branches) {
+    const litStr = parseStaticJsColorBranchLiteral(br);
+    if (litStr !== null) {
+      if (isStaticColorBranchPureTokenized(litStr)) {
+        tokenizedStatic.push(litStr);
+      } else if (litStr.trim()) {
+        untokenizedStatic.push(litStr);
+      }
+      continue;
+    }
+    if (/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)%?$/.test(br)) {
+      untokenizedStatic.push(br);
+    }
+  }
+  if (untokenizedStatic.length > 0) {
+    const preferred =
+      untokenizedStatic.find(
+        (u) =>
+          /#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/.test(u) ||
+          /\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)\s*\(/i.test(u) ||
+          /^\d+(?:\.\d+)?%?(?:(?:\s*,\s*|\s+)\d+(?:\.\d+)?%?){1,3}/.test(u.trim())
+      ) || untokenizedStatic[0];
+    return ` ${preferred} `;
+  }
+  if (tokenizedStatic.length > 0) {
+    return ` ${tokenizedStatic[0]} `;
+  }
+  return " var(--_) ";
+}
+
 export function isDynamicColorFnMatchTokenized(m, rawSource, options = {}) {
   if (!m || typeof m.text !== "string") return { tokenized: false, displayText: "" };
-  if (isTokenizedColorFn(m.text)) return { tokenized: true, displayText: m.text };
   if (options.isStyle || !rawSource || m.index < 0 || m.index + m.text.length > rawSource.length) {
-    return { tokenized: false, displayText: m.text };
+    return { tokenized: isTokenizedColorFn(m.text), displayText: m.text };
   }
   const rawSlice = rawSource.slice(m.index, m.index + m.text.length);
-  if (rawSlice === m.text) return { tokenized: false, displayText: m.text };
+  if (rawSlice === m.text) return { tokenized: isTokenizedColorFn(m.text), displayText: m.text };
   const allowJsx = Boolean(options.allowJsx);
   const isSvelte = Boolean(options.isSvelte);
   let hydrated = "";
   let display = "";
-  let changed = false;
   let i = 0;
   while (i < rawSlice.length) {
     const ch = rawSlice[i];
@@ -5264,32 +5609,8 @@ export function isDynamicColorFnMatchTokenized(m, rawSource, options = {}) {
       if (closeBrace > openBrace) {
         const maskedSlot = m.text.slice(i, closeBrace + 1);
         const rawExpr = rawSlice.slice(i, closeBrace + 1);
-        if (!/\S/.test(maskedSlot)) {
-          const innerExpr = rawSlice.slice(openBrace + 1, closeBrace).trim();
-          const litMatches = innerExpr && /["'`]/.test(innerExpr) ? innerExpr.match(/["'`](?:\\[\s\S]|[^"'`])*["'`]/g) || [] : [];
-          const hardcodedLit = litMatches.find((lit) => {
-            const unq = lit.slice(1, -1).trim();
-            return (
-              /#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{4}|[0-9a-fA-F]{3})(?![0-9a-fA-F_-])/.test(unq) ||
-              /^\d+(?:\.\d+)?%?(?:\s*,\s*\d+(?:\.\d+)?%?){1,3}$/.test(unq) ||
-              /\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color|color-mix|light-dark)\s*\(/i.test(unq)
-            );
-          });
-          if (!innerExpr) {
-            hydrated += maskedSlot;
-          } else if (/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)%?$/.test(innerExpr)) {
-            hydrated += ` ${innerExpr} `;
-          } else if (hardcodedLit) {
-            hydrated += ` ${hardcodedLit.slice(1, -1)} `;
-          } else {
-            hydrated += " var(--_) ";
-            changed = true;
-          }
-          display += rawExpr;
-          i = closeBrace + 1;
-          continue;
-        }
-        hydrated += maskedSlot;
+        const innerExpr = rawSlice.slice(openBrace + 1, closeBrace).trim();
+        hydrated += innerExpr ? pickWorstCaseColorExprValue(innerExpr, allowJsx) : maskedSlot;
         display += rawExpr;
         i = closeBrace + 1;
         continue;
@@ -5302,11 +5623,11 @@ export function isDynamicColorFnMatchTokenized(m, rawSource, options = {}) {
       let innerQ = null;
       let reopenIdx = -1;
       let k = i + 1;
-      while (k < rawSlice.length && !/\S/.test(m.text[k])) {
+      while (k < rawSlice.length) {
         const rc = rawSlice[k];
         if (innerQ) {
           if (rc === "\\" && k + 1 < rawSlice.length) {
-            k += 2;
+            k += k + 2 < rawSlice.length && rawSlice[k + 1] === "\r" && rawSlice[k + 2] === "\n" ? 3 : 2;
             continue;
           }
           if (rc === innerQ || (innerQ !== "`" && rc === "\n")) innerQ = null;
@@ -5353,19 +5674,8 @@ export function isDynamicColorFnMatchTokenized(m, rawSource, options = {}) {
         const between = rawSlice.slice(i + 1, reopenIdx).trim();
         const pm = /^\+(?!\+)([\s\S]+?)(?<!\+)\+$/.exec(between);
         if (pm) {
-          const rawExprBody = pm[1].trim();
-          let exprStripped = rawExprBody;
-          while (exprStripped.startsWith("(") && findBalancedDelimEndSimple(exprStripped, 0, "(", ")", allowJsx) === exprStripped.length - 1) {
-            exprStripped = exprStripped.slice(1, -1).trim();
-          }
-          if (!exprStripped) {
-            hydrated += m.text.slice(i, reopenIdx + 1);
-          } else if (/^[+-]?(?:\d+(?:\.\d+)?|\.\d+)%?$/.test(exprStripped)) {
-            hydrated += ` ${exprStripped} `;
-          } else {
-            hydrated += " var(--_) ";
-            changed = true;
-          }
+          const exprBody = pm[1].trim();
+          hydrated += exprBody ? pickWorstCaseColorExprValue(exprBody, allowJsx) : m.text.slice(i, reopenIdx + 1);
           display += rawSlice.slice(i, reopenIdx + 1);
           i = reopenIdx + 1;
           continue;
@@ -5376,7 +5686,6 @@ export function isDynamicColorFnMatchTokenized(m, rawSource, options = {}) {
     display += m.text[i];
     i++;
   }
-  if (!changed) return { tokenized: false, displayText: display };
   return { tokenized: isTokenizedColorFn(hydrated), displayText: display };
 }
 
@@ -6994,8 +7303,8 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     const hasFv = /(?<!\\):focus-visible(?![a-z-])/i.test(outerNoNot);
     const hasFocus = /(?<!\\):focus(?![a-z-])/i.test(outerNoNot) && !hasFv;
     const hasFw = /(?<!\\):focus-within(?![a-z-])/i.test(outerNoNot);
-    const hasHover = /(?<!\\):hover(?![a-zA-Z0-9_-])/i.test(outerNoNot);
-    const hasActive = /(?<!\\):active(?![a-zA-Z0-9_-])/i.test(outerNoNot);
+    const hasHover = isPointerGatedCandidate(outerNoNot, false, true);
+    const hasActive = isPointerGatedCandidate(outerNoNot, true, false);
     const { segs: rawSegs, combs: rawCombs } = splitSelectorChain(rawStr);
     const base =
       rawSegs.length === 0
@@ -7609,51 +7918,55 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
       const isEarlierOnSameLayer =
         layerCmp === 0 &&
         ((otherOrder !== null && blkOrder !== null && otherOrder <= blkOrder) || isOtherExternal);
-      return getBlockBranches(other).some((os) => {
-        const trimSel = os.trim();
-        const normTrim = collapseFocusFv(trimSel);
-        let effOtherSpec = null;
-        let applyFocusOnly = false;
-        if (normTrim === targetSel || (isOtherExternal && targetPlainFocusSel && normTrim === targetPlainFocusSel)) {
-          effOtherSpec = computeSelectorSpecificity(trimSel);
-        } else if (allowBaseCoverage && pMeta.base) {
-          if (/(?:disabled\b|aria-disabled\s*=\s*["']?true)/i.test(trimSel)) return false;
-          const osSubjNoNot = extractSubjectSelector(stripNotPseudo(trimSel));
-          if (!pSubjHasPseudoEl && /(?<!\\)::[a-z-]/i.test(osSubjNoNot)) return false;
-          const osMeta = parseFocusMeta(trimSel);
-          if (isPointerGatedCandidate(osMeta.noNot, pMeta.hasHover, pMeta.hasActive)) return false;
-          if (
-            !osMeta.base ||
-            (osMeta.base !== pMeta.base && !selectorCoversBranchChain(osMeta.base, pMeta.base)) ||
-            !notClausesCover(osMeta.notClauses, pMeta.notClauses)
-          ) {
-            return false;
-          }
-          if (osMeta.hasFv) {
-            effOtherSpec = osMeta.spec;
-          } else if (otherHasTwFocus && !osMeta.hasFv && !osMeta.hasFocus && !osMeta.hasFw) {
-            effOtherSpec = [osMeta.spec[0], osMeta.spec[1] + 1, osMeta.spec[2]];
-            applyFocusOnly = true;
+      return getBlockBranches(other).some((rawOs) => {
+        const rawOsTrim = rawOs.trim();
+        const rawOsSpec = computeSelectorSpecificity(rawOsTrim);
+        return expandTopLevelIsWhereBranches(rawOsTrim).some((os) => {
+          const trimSel = os.trim();
+          const normTrim = collapseFocusFv(trimSel);
+          let effOtherSpec = null;
+          let applyFocusOnly = false;
+          if (normTrim === targetSel || (isOtherExternal && targetPlainFocusSel && normTrim === targetPlainFocusSel)) {
+            effOtherSpec = rawOsSpec;
+          } else if (allowBaseCoverage && pMeta.base) {
+            if (/(?:disabled\b|aria-disabled\s*=\s*["']?true)/i.test(trimSel)) return false;
+            const osSubjNoNot = extractSubjectSelector(stripNotPseudo(trimSel));
+            if (!pSubjHasPseudoEl && /(?<!\\)::[a-z-]/i.test(osSubjNoNot)) return false;
+            const osMeta = parseFocusMeta(trimSel);
+            if (isPointerGatedCandidate(osMeta.noNot, pMeta.hasHover, pMeta.hasActive)) return false;
+            if (
+              !osMeta.base ||
+              (osMeta.base !== pMeta.base && !selectorCoversBranchChain(osMeta.base, pMeta.base)) ||
+              !notClausesCover(osMeta.notClauses, pMeta.notClauses)
+            ) {
+              return false;
+            }
+            if (osMeta.hasFv) {
+              effOtherSpec = rawOsSpec;
+            } else if (otherHasTwFocus && !osMeta.hasFv && !osMeta.hasFocus && !osMeta.hasFw) {
+              effOtherSpec = [rawOsSpec[0], rawOsSpec[1] + 1, rawOsSpec[2]];
+              applyFocusOnly = true;
+            } else {
+              return false;
+            }
           } else {
             return false;
           }
-        } else {
-          return false;
-        }
-        const specCmp = compareSpecificity(effOtherSpec, effPSpec);
-        const otherLosesNormalOutline = layerCmp < 0 || (layerCmp === 0 && (specCmp < 0 || (specCmp === 0 && isEarlierOnSameLayer)));
-        const otherLosesImpOutline = layerCmp > 0 || (layerCmp === 0 && (specCmp < 0 || (specCmp === 0 && isEarlierOnSameLayer)));
-        const outlineUnrecoverable = blkHasImportantSup && otherLosesImpOutline;
-        const requireImportantOutlineOnly = !blkHasImportantSup && otherLosesNormalOutline;
-        const bSupp = getBorderSuppressionForRule(trimSel, other, blk);
-        return hasVisibleFocusIndicator(other.body, trimSel, {
-          ...bSupp,
-          srcSuppressedProps: suppressedProps,
-          suppressedProps: [...new Set([...suppressedProps, ...(bSupp.extraOutlineSuppressedProps || [])])],
-          importantSuppressedProps: [...new Set([...importantSuppressedProps, ...(bSupp.extraOutlineImportantSuppressedProps || [])])],
-          requireImportantOutlineOnly,
-          outlineUnrecoverable: outlineUnrecoverable || Boolean(bSupp.extraOutlineUnrecoverable),
-          ...(applyFocusOnly ? { applyFocusOnly: true } : {}),
+          const specCmp = compareSpecificity(effOtherSpec, effPSpec);
+          const otherLosesNormalOutline = layerCmp < 0 || (layerCmp === 0 && (specCmp < 0 || (specCmp === 0 && isEarlierOnSameLayer)));
+          const otherLosesImpOutline = layerCmp > 0 || (layerCmp === 0 && (specCmp < 0 || (specCmp === 0 && isEarlierOnSameLayer)));
+          const outlineUnrecoverable = blkHasImportantSup && otherLosesImpOutline;
+          const requireImportantOutlineOnly = !blkHasImportantSup && otherLosesNormalOutline;
+          const bSupp = getBorderSuppressionForRule(trimSel, other, blk);
+          return hasVisibleFocusIndicator(other.body, trimSel, {
+            ...bSupp,
+            srcSuppressedProps: suppressedProps,
+            suppressedProps: [...new Set([...suppressedProps, ...(bSupp.extraOutlineSuppressedProps || [])])],
+            importantSuppressedProps: [...new Set([...importantSuppressedProps, ...(bSupp.extraOutlineImportantSuppressedProps || [])])],
+            requireImportantOutlineOnly,
+            outlineUnrecoverable: outlineUnrecoverable || Boolean(bSupp.extraOutlineUnrecoverable),
+            ...(applyFocusOnly ? { applyFocusOnly: true } : {}),
+          });
         });
       });
     });
@@ -7790,14 +8103,93 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     return ancestors;
   };
 
-  const isPointerGatedCandidate = (cleanS, pHasHover, pHasActive) =>
-    (!pHasHover && /(?<!\\):hover(?![a-zA-Z0-9_-])/i.test(cleanS)) ||
-    (!pHasActive && /(?<!\\):active(?![a-zA-Z0-9_-])/i.test(cleanS));
+  const isPointerGatedCandidate = (cleanS, pHasHover, pHasActive) => {
+    const s = String(cleanS || "");
+    if (!/(?<!\\):(?:hover|active)(?![a-zA-Z0-9_-])/i.test(s)) return false;
+    if (!/:(?:is|where)\(/i.test(s)) {
+      return (
+        (!pHasHover && /(?<!\\):hover(?![a-zA-Z0-9_-])/i.test(s)) ||
+        (!pHasActive && /(?<!\\):active(?![a-zA-Z0-9_-])/i.test(s))
+      );
+    }
+    let outer = "";
+    const wrapperInners = [];
+    let q = null;
+    let br = 0;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      if (q) {
+        outer += ch;
+        if (ch === "\\" && i + 1 < s.length) outer += s[++i];
+        else if (ch === q) q = null;
+        continue;
+      }
+      if (ch === "\\") {
+        outer += ch;
+        if (i + 1 < s.length) outer += s[++i];
+        continue;
+      }
+      if (ch === '"' || ch === "'") { q = ch; outer += ch; continue; }
+      if (ch === "[") { br++; outer += ch; continue; }
+      if (ch === "]" && br > 0) { br--; outer += ch; continue; }
+      if (br === 0 && ch === ":") {
+        const wm = /^:(?:is|where)\(/i.exec(s.slice(i, i + 8));
+        if (wm) {
+          const openP = i + wm[0].length - 1;
+          let d = 1;
+          let pq = null;
+          let pbr = 0;
+          let k = openP + 1;
+          while (k < s.length && d > 0) {
+            const pc = s[k];
+            if (pq) {
+              if (pc === "\\" && k + 1 < s.length) k++;
+              else if (pc === pq) pq = null;
+            } else if (pc === "\\" && k + 1 < s.length) {
+              k++;
+            } else if (pc === '"' || pc === "'") {
+              pq = pc;
+            } else if (pc === "[") {
+              pbr++;
+            } else if (pc === "]" && pbr > 0) {
+              pbr--;
+            } else if (pbr === 0) {
+              if (pc === "(") d++;
+              else if (pc === ")") d--;
+            }
+            k++;
+          }
+          if (d === 0) {
+            wrapperInners.push(s.slice(openP + 1, k - 1));
+            i = k - 1;
+            continue;
+          }
+        }
+      }
+      outer += ch;
+    }
+    if (
+      (!pHasHover && /(?<!\\):hover(?![a-zA-Z0-9_-])/i.test(outer)) ||
+      (!pHasActive && /(?<!\\):active(?![a-zA-Z0-9_-])/i.test(outer))
+    ) {
+      return true;
+    }
+    for (const inner of wrapperInners) {
+      const branches = splitTopLevelCommas(inner).map((b) => b.trim()).filter(Boolean);
+      if (branches.length === 0) continue;
+      const focusBranches = branches.filter((b) => /(?<!\\):focus(?:-visible|-within)?(?![a-z-])/i.test(b));
+      const checkSet = focusBranches.length > 0 ? focusBranches : branches;
+      if (checkSet.every((b) => isPointerGatedCandidate(b, pHasHover, pHasActive))) {
+        return true;
+      }
+    }
+    return false;
+  };
 
   const hasBranchParentFocusWithin = (p, blk = null) => {
     const pClean = stripNotPseudo(p);
-    const pHasHover = /(?<!\\):hover(?![a-zA-Z0-9_-])/i.test(pClean);
-    const pHasActive = /(?<!\\):active(?![a-zA-Z0-9_-])/i.test(pClean);
+    const pHasHover = isPointerGatedCandidate(pClean, false, true);
+    const pHasActive = isPointerGatedCandidate(pClean, true, false);
     const extractHasArgs = (selStr) => {
       const args = [];
       let searchPos = 0;
@@ -7847,22 +8239,24 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
         combinedFocusBlocks.some(
           (other) =>
             conditionsCover(other, blk) &&
-            getBlockBranches(other).some((os) => {
-              const s = os.trim();
-              const cleanS = stripNotPseudo(s);
-              if (isPointerGatedCandidate(cleanS, pHasHover, pHasActive)) return false;
-              const topNoHas = cleanS.replace(/:has\([^;]*\)/gi, "");
-              if (isPointerGatedCandidate(topNoHas, pHasHover, pHasActive)) return false;
-              const hasArgs = extractHasArgs(extractSubjectSelector(cleanS));
-              return (
-                hasArgs.length > 0 &&
-                hasArgs.some((ha) => hasArgCoversSubject(ha, bareBase, false)) &&
-                hasVisibleFocusIndicator(other.body, s, {
-                  forWrapperChildFocus: true,
-                  ...getBorderSuppressionForRule(s, other, blk),
-                })
-              );
-            })
+            getBlockBranches(other).some((rawOs) =>
+              expandTopLevelIsWhereBranches(rawOs.trim()).some((os) => {
+                const s = os.trim();
+                const cleanS = stripNotPseudo(s);
+                if (isPointerGatedCandidate(cleanS, pHasHover, pHasActive)) return false;
+                const topNoHas = cleanS.replace(/:has\([^;]*\)/gi, "");
+                if (isPointerGatedCandidate(topNoHas, pHasHover, pHasActive)) return false;
+                const hasArgs = extractHasArgs(extractSubjectSelector(cleanS));
+                return (
+                  hasArgs.length > 0 &&
+                  hasArgs.some((ha) => hasArgCoversSubject(ha, bareBase, false)) &&
+                  hasVisibleFocusIndicator(other.body, s, {
+                    forWrapperChildFocus: true,
+                    ...getBorderSuppressionForRule(s, other, blk),
+                  })
+                );
+              })
+            )
         )
       ) {
         return true;
@@ -7906,38 +8300,40 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     return combinedFocusBlocks.some(
       (other) =>
         conditionsCover(other, blk) &&
-        getBlockBranches(other).some((os) => {
-          const s = os.trim();
-          const cleanS = stripNotPseudo(s);
-          if (isPointerGatedCandidate(cleanS, pHasHover, pHasActive)) return false;
-          const cleanSubj = extractSubjectSelector(cleanS);
-          const hasFocusWithin = /(?<!\\):focus-within(?![a-zA-Z0-9_-])/i.test(cleanSubj);
-          const hasFocusHas = /:has\(/i.test(cleanSubj);
-          if (!hasFocusWithin && !hasFocusHas) return false;
-          const wrapHostBase = stripWrapperHas(cleanSubj)
-            .replace(/(?<!\\):focus(?:-visible|-within)?(?![a-zA-Z0-9_-])/gi, "")
-            .trim()
-            .toLowerCase();
-          if (!wrapHostBase || !ancestors.some((anc) => branchSubjectsCoversTarget(wrapHostBase, anc))) {
-            return false;
-          }
-          if (
-            !hasVisibleFocusIndicator(other.body, s, {
-              forWrapperChildFocus: true,
-              ...getBorderSuppressionForRule(s, other, blk),
-            })
-          ) {
-            return false;
-          }
-          if (hasFocusWithin) return true;
-          return extractHasArgs(cleanSubj).some((ha) => hasArgCoversSubject(ha, subjectCore));
-        })
+        getBlockBranches(other).some((rawOs) =>
+          expandTopLevelIsWhereBranches(rawOs.trim()).some((os) => {
+            const s = os.trim();
+            const cleanS = stripNotPseudo(s);
+            if (isPointerGatedCandidate(cleanS, pHasHover, pHasActive)) return false;
+            const cleanSubj = extractSubjectSelector(cleanS);
+            const hasFocusWithin = /(?<!\\):focus-within(?![a-zA-Z0-9_-])/i.test(cleanSubj);
+            const hasFocusHas = /:has\(/i.test(cleanSubj);
+            if (!hasFocusWithin && !hasFocusHas) return false;
+            const wrapHostBase = stripWrapperHas(cleanSubj)
+              .replace(/(?<!\\):focus(?:-visible|-within)?(?![a-zA-Z0-9_-])/gi, "")
+              .trim()
+              .toLowerCase();
+            if (!wrapHostBase || !ancestors.some((anc) => branchSubjectsCoversTarget(wrapHostBase, anc))) {
+              return false;
+            }
+            if (
+              !hasVisibleFocusIndicator(other.body, s, {
+                forWrapperChildFocus: true,
+                ...getBorderSuppressionForRule(s, other, blk),
+              })
+            ) {
+              return false;
+            }
+            if (hasFocusWithin) return true;
+            return extractHasArgs(cleanSubj).some((ha) => hasArgCoversSubject(ha, subjectCore));
+          })
+        )
     );
   };
   const isBranchTargetOnlySafe = (p, blk = null, allowHasWrapper = true) => {
     const pClean = stripNotPseudo(p);
-    const pHasHover = /(?<!\\):hover(?![a-zA-Z0-9_-])/i.test(pClean);
-    const pHasActive = /(?<!\\):active(?![a-zA-Z0-9_-])/i.test(pClean);
+    const pHasHover = isPointerGatedCandidate(pClean, false, true);
+    const pHasActive = isPointerGatedCandidate(pClean, true, false);
     const selfWrapRe = allowHasWrapper
       ? /(?<!\\)(?::focus-within(?![a-z-])|:has\(\s*(?:[>*]+\s*)*:focus(?:-visible)?\s*\))/i
       : /(?<!\\):focus-within(?![a-z-])/i;
@@ -7981,23 +8377,25 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
           otherOrder <= blkOrder;
         const outlineUnrecoverable = blkHasImportantSup && (layerCmp > 0 || sameLayerEarlier);
         const requireImportantOutlineOnly = !blkHasImportantSup && (layerCmp < 0 || sameLayerEarlier);
-        return getBlockBranches(other).some((os) => {
-          const s = os.trim();
-          const cleanS = stripNotPseudo(s);
-          if (isPointerGatedCandidate(cleanS, pHasHover, pHasActive)) return false;
-          return (
-            wrapRe.test(normSel(cleanS)) &&
-            hasVisibleFocusIndicator(other.body, s, {
-              srcSuppressedProps: suppressedProps,
-              suppressedProps,
-              importantSuppressedProps,
-              requireImportantOutlineOnly,
-              outlineUnrecoverable,
-              forWrapperChildFocus: true,
-              ...getBorderSuppressionForRule(s, other, blk),
-            })
-          );
-        });
+        return getBlockBranches(other).some((rawOs) =>
+          expandTopLevelIsWhereBranches(rawOs.trim()).some((os) => {
+            const s = os.trim();
+            const cleanS = stripNotPseudo(s);
+            if (isPointerGatedCandidate(cleanS, pHasHover, pHasActive)) return false;
+            return (
+              wrapRe.test(normSel(cleanS)) &&
+              hasVisibleFocusIndicator(other.body, s, {
+                srcSuppressedProps: suppressedProps,
+                suppressedProps,
+                importantSuppressedProps,
+                requireImportantOutlineOnly,
+                outlineUnrecoverable,
+                forWrapperChildFocus: true,
+                ...getBorderSuppressionForRule(s, other, blk),
+              })
+            );
+          })
+        );
       }
     );
   };
@@ -8851,11 +9249,15 @@ export function scanUiContent(raw, filePath, options = {}) {
     const markupCtx = styleRanges.length > 0 ? scanMarkupContexts(nonStyleClean, markupOpts) : fullMarkupCtx;
     const inTagSpan = (idx, spans) => spans.some(([ss, se]) => idx >= ss && idx < se);
     const isRealOpenTagAttrPos = (idx) => ciIsRealOpenTagAttrPos(markupCtx, idx);
+    const scanTwFloorSpan = (span) => {
+      const masked = maskTailwindQuotedContentPreservingLines(span.content, "_", Boolean(span.isJsString));
+      return span.isJsString ? decodeJsTwEscapesPerLinePreservingLen(masked) : masked;
+    };
     const tailwindSpans = extractTailwindClassSpans(nonStyleClean, { ...markupOpts, markupCtx, includeAllCvaArgs: true });
     // 1b. Tailwind transition-all / transition-[all] / [transition:all]
     const seenTransOffsets = new Set();
     for (const span of tailwindSpans) {
-      const maskedSpan = maskTailwindQuotedContentPreservingLines(span.content, "_", Boolean(span.isJsString));
+      const maskedSpan = scanTwFloorSpan(span);
       for (const { tok, index: tokIdx } of scanTwTokensWithOffsets(maskedSpan)) {
         const parts = splitTwTokenParts(tok);
         if (!parts.valid || !isTwTransitionAllCore(parts.core)) continue;
@@ -8875,7 +9277,7 @@ export function scanUiContent(raw, filePath, options = {}) {
     // 3b. Tailwind w-[100vw] / math 100vw / [inline-size:100vw]
     const seenVwOffsets = new Set();
     for (const span of tailwindSpans) {
-      const maskedSpan = maskTailwindQuotedContentPreservingLines(span.content, "_", Boolean(span.isJsString));
+      const maskedSpan = scanTwFloorSpan(span);
       for (const { tok, index: tokIdx } of scanTwTokensWithOffsets(maskedSpan)) {
         const parts = splitTwTokenParts(tok);
         if (!parts.valid || !isTw100vwCore(parts.core)) continue;
@@ -8895,7 +9297,7 @@ export function scanUiContent(raw, filePath, options = {}) {
     // 4b. Tailwind outline-none / outline-0 / outline-hidden / [outline:none] without visible replacement
     const extractedAttrs = extractTailwindClassSpans(nonStyleClean, { ...markupOpts, markupCtx, includeAllCvaArgs: true });
     for (const attr of extractedAttrs) {
-      const maskedContent = maskTailwindQuotedContentPreservingLines(attr.content, "_", Boolean(attr.isJsString));
+      const maskedContent = scanTwFloorSpan(attr);
       const maskedSiblings = maskTailwindQuotedContentPreservingLines(attr.siblingClasses || "", "_", false);
       const twOut = analyzeTailwindOutline(maskedContent, maskedSiblings);
       if (twOut.hasRemoval && twOut.naked) {
@@ -18303,6 +18705,61 @@ function runSelfTest() {
       ]) {
         const res = scanUiContent(src, fname, { tier: "floor" });
         assert.equal(res.counts.floor, 1, `R101 floor (${label}): ${JSON.stringify(res.active)}`);
+      }
+
+      // R102 A3-H1 ([outline:...] style reset), A3-H2 (*:cond: vs cond:*:), A3-M3 (:is/:where focus disjunction)
+      for (const [label, fname, src] of [
+        ["arbitrary outline with style after", "r102-out-ok.tsx", '<button className="outline-none focus-visible:[outline:2px_#1d4ed8] focus-visible:outline-solid">x</button>\n'],
+        ["*:first matches *:first", "r102-ord-ok1.tsx", '<ul className="*:first:outline-none *:first:focus-visible:ring-2" />\n'],
+        ["first:* matches first:*", "r102-ord-ok2.tsx", '<ul className="first:*:outline-none first:*:focus-visible:ring-2" />\n'],
+        ["*:first covered by *", "r102-ord-ok3.tsx", '<ul className="*:first:outline-none *:focus-visible:ring-2" />\n'],
+        ["*:first covered by focus-within", "r102-ord-ok4.tsx", '<ul className="*:first:outline-none focus-within:ring-2" />\n'],
+        ["dark:*:first matches *:dark:first", "r102-ord-ok5.tsx", '<ul className="dark:*:first:outline-none *:dark:first:focus-visible:ring-2" />\n'],
+        [":is(:focus-visible, :hover) safe", "r102-is-ok.css", ".b { outline: none; }\n.b:is(:focus-visible, :hover) { outline: 2px solid red; }\n"],
+        [":where(:focus-visible, :hover) safe", "r102-where-ok.css", ".b { outline: none; }\n.b:where(:focus-visible, :hover) { outline: 2px solid red; }\n"],
+      ]) {
+        const res = scanUiContent(src, fname, { tier: "floor" });
+        assert.equal(res.counts.floor, 0, `R102 safe (${label}): ${JSON.stringify(res.active)}`);
+      }
+      for (const [label, fname, src] of [
+        ["[outline:2px_#1d4ed8] wipes outline-solid", "r102-out-bad1.tsx", '<button className="outline-none focus-visible:outline-solid focus-visible:[outline:2px_#1d4ed8]">x</button>\n'],
+        ["[outline:2px_#1d4ed8] wipes outline-2 outline-blue-600", "r102-out-bad2.tsx", '<button className="outline-none focus-visible:outline-2 focus-visible:outline-blue-600 focus-visible:[outline:2px_#1d4ed8]">x</button>\n'],
+        ["[outline:2px_transparent] wipes outline-solid", "r102-out-bad3.tsx", '<button className="outline-none focus-visible:outline-solid focus-visible:[outline:2px_transparent] focus-visible:outline-blue-600">x</button>\n'],
+        ["*:first vs first:* mismatch", "r102-ord-bad1.tsx", '<ul className="*:first:outline-none first:*:focus-visible:ring-2" />\n'],
+        ["*:aria-selected vs aria-selected:* mismatch", "r102-ord-bad2.tsx", '<div className="*:aria-selected:outline-none aria-selected:*:focus-visible:ring-2" />\n'],
+        ["first:* vs *:first mismatch", "r102-ord-bad3.tsx", '<ul className="first:*:outline-none *:first:focus-visible:ring-2" />\n'],
+        ["earlier :where(:focus-visible, :hover) loses", "r102-where-bad.css", ".b:where(:focus-visible, :hover) { outline: 2px solid red; }\n.b { outline: none; }\n"],
+        [":is(:focus-visible:hover, :active) pointer-gated", "r102-is-bad1.css", ".b { outline: none; }\n.b:is(:focus-visible:hover, :active) { outline: 2px solid red; }\n"],
+        [":is(:focus-visible, :hover):hover pointer-gated", "r102-is-bad2.css", ".b { outline: none; }\n.b:is(:focus-visible, :hover):hover { outline: 2px solid red; }\n"],
+      ]) {
+        const res = scanUiContent(src, fname, { tier: "floor" });
+        assert.equal(res.counts.floor, 1, `R102 floor (${label}): ${JSON.stringify(res.active)}`);
+      }
+
+      // R102 A3-M2 (mixed hardcoded literal + var(--*) branch) & A3-L1 (JS \uXXXX/\u{}/\xXX className escapes)
+      for (const [label, fname, src] of [
+        ["tpl mixed rgb", "r102-col-bad1.tsx", 'export const A = ({ x }) => <div style={{ color: `rgb(${x ? "255, 0, 0" : "var(--a)"})` }} />;\n'],
+        ["tpl mixed oklch", "r102-col-bad2.tsx", 'export const B = ({ x }) => <div style={{ color: `oklch(${x ? "0.7 0.2 120" : "var(--a)"})` }} />;\n'],
+        ["concat mixed rgb", "r102-col-bad3.tsx", 'export const C = ({ x }) => <div style={{ color: "rgb(" + (x ? "255, 0, 0" : "var(--a)") + ")" }} />;\n'],
+      ]) {
+        const res = scanUiContent(src, fname, { tier: "reflex" });
+        assert.equal(res.active.filter((f) => f.ruleId === "dsaf/hardcoded-color").length, 1, `R102 reflex (${label}): ${JSON.stringify(res.active)}`);
+      }
+      for (const [label, fname, src] of [
+        ["tpl both var", "r102-col-ok1.tsx", 'export const Ok1 = ({ x }) => <div style={{ color: `rgb(${x ? "var(--a)" : "var(--b)"})` }} />;\n'],
+        ["tpl var + dyn", "r102-col-ok2.tsx", 'export const Ok2 = ({ x, tok }) => <div style={{ color: `rgb(${x ? "var(--a)" : tok})` }} />;\n'],
+        ["tpl rgba(var(--rgb), alpha)", "r102-col-ok3.tsx", 'export const Ok3 = ({ ok }) => <div style={{ color: `rgba(var(--rgb), ${ok ? "0.5" : "var(--a)"})` }} />;\n'],
+      ]) {
+        const res = scanUiContent(src, fname, { tier: "reflex" });
+        assert.equal(res.active.length, 0, `R102 safe color (${label}): ${JSON.stringify(res.active)}`);
+      }
+      for (const [label, fname, src] of [
+        ["\\u0020 escapes", "r102-esc1.tsx", '<div className={"\\u0020outline-none \\u0020p-[13px]"} />\n'],
+        ["\\x20 \\u002d \\u{20} escapes", "r102-esc2.tsx", '<div className={"\\x20outline\\u002dnone \\u{20}p\\x2d[13px]"} />\n'],
+      ]) {
+        const res = scanUiContent(src, fname, { tier: "all" });
+        assert.equal(res.counts.floor, 1, `R102 A3-L1 floor (${label}): ${JSON.stringify(res.active)}`);
+        assert.equal(res.counts.reflex, 1, `R102 A3-L1 reflex (${label}): ${JSON.stringify(res.active)}`);
       }
     }
 
