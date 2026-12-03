@@ -1873,13 +1873,14 @@ export function splitTailwindVariants(token) {
           const sufHasHoverOrActive = /(?<!\\):(?:hover|active)(?![a-zA-Z0-9_-])/i.test(sufNoNot);
           const sufHasFv = /(?<!\\):focus-visible(?![a-z-])/i.test(sufNoNot) || DATA_FV_ATTR_RE.test(sufNoNot);
           const sufHasF = !sufHasFv && (/(?<!\\):focus(?![a-z-])/i.test(sufNoNot) || DATA_FOCUSED_ATTR_RE.test(sufNoNot));
-          if (!sufHasHoverOrActive && (sufHasFv || sufHasF)) {
+          const sufHasFw = !sufHasFv && !sufHasF && /(?<!\\):focus-within(?![a-z-])/i.test(sufNoNot);
+          if (!sufHasHoverOrActive && (sufHasFv || sufHasF || sufHasFw)) {
             demoteHasFocusToCond();
             if (sufHasFv) focusKind = "focus-visible";
-            else if (!focusKind) focusKind = "focus";
+            else if (!focusKind) focusKind = sufHasF ? "focus" : "focus-within";
             embeddedTargetFocus = true;
             const cleanSuffix = suffix
-              .replace(/(?<!\\):focus(?:-visible)?(?![a-z-])/gi, "")
+              .replace(/(?<!\\):focus(?:-visible|-within)?(?![a-z-])/gi, "")
               .replace(DATA_FOCUS_ATTR_GLOBAL_RE, "");
             targetPrefixes.add(`[${prefix}${cleanSuffix}]`);
           } else {
@@ -4131,7 +4132,11 @@ export function extractClassAttributes(src, options = {}) {
             for (const lit of brLits) {
               const peers = lit.unconditional ? brUncond.filter((u) => u !== lit) : brUncond;
               const peerStr = peers
-                .map((x) => (x.isJsString ? maskTailwindQuotedContentPreservingLines(x.content, "_", true) : x.content))
+                .map((x) =>
+                  x.isJsString
+                    ? decodeJsTwEscapesPerLinePreservingLen(maskTailwindQuotedContentPreservingLines(x.content, "_", true))
+                    : x.content
+                )
                 .filter(Boolean)
                 .join(" ");
               lit.localSiblingClasses = [lit.localSiblingClasses, peerStr].filter(Boolean).join(" ");
@@ -4295,7 +4300,9 @@ export function extractClassAttributes(src, options = {}) {
   }
   const joinSibs = (...parts) => parts.filter(Boolean).join(" ").trim();
   const maskedLitText = (x) =>
-    x && x.isJsString ? maskTailwindQuotedContentPreservingLines(x.content, "_", true) : x?.content || "";
+    x && x.isJsString
+      ? decodeJsTwEscapesPerLinePreservingLen(maskTailwindQuotedContentPreservingLines(x.content, "_", true))
+      : x?.content || "";
 
   const emitExprLits = (exprLits, extraUncond = "") => {
     const dirSib = activeTagForEmit ? (svelteSiblingsByTag.get(activeTagForEmit) || []).join(" ") : "";
@@ -4483,7 +4490,10 @@ export function extractClassAttributes(src, options = {}) {
               maskJsCommentsInSpan(seg.start, seg.end);
               return { ...seg, lits: collectExprLits(seg.start, seg.end) };
             });
-          const litText = (x) => (x && x.isJsString ? maskTailwindQuotedContentPreservingLines(x.content, "_", true) : x?.content || "");
+          const litText = (x) =>
+            x && x.isJsString
+              ? decodeJsTwEscapesPerLinePreservingLen(maskTailwindQuotedContentPreservingLines(x.content, "_", true))
+              : x?.content || "";
           const allUncondExpr = exprGroups
             .flatMap((g) => g.lits.filter((x) => x.unconditional).map((x) => litText(x)))
             .join(" ")
@@ -5067,40 +5077,88 @@ function parseJsHexEscapeAt(str, idx) {
   return null;
 }
 
-function decodeJsTwEscapesPerLinePreservingLen(str) {
+export function decodeJsTwEscapesWithMap(str) {
   const raw = String(str || "");
-  if (!/\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\{[0-9a-fA-F]+\})/.test(raw)) return raw;
-  return raw
-    .split("\n")
-    .map((line) => {
-      if (!/\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\{[0-9a-fA-F]+\})/.test(line)) return line;
-      let out = "";
-      for (let i = 0; i < line.length; ) {
-        if (line[i] === "\\" && i + 1 < line.length) {
-          const hexEsc = parseJsHexEscapeAt(line, i);
-          if (hexEsc) {
-            out += /\s/.test(hexEsc.ch) ? " " : hexEsc.ch;
-            i += hexEsc.len;
-            continue;
-          }
-          const nxt = line[i + 1];
-          if (nxt === "\\" || nxt === '"' || nxt === "'" || nxt === "`") {
-            out += nxt;
-            i += 2;
-            continue;
-          }
-          if (/[nrtfv]/.test(nxt)) {
-            out += " ";
-            i += 2;
-            continue;
-          }
-        }
-        out += line[i];
-        i++;
+  if (!/\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\{[0-9a-fA-F]+\})/.test(raw)) {
+    return { text: raw, rawStarts: null, rawEnds: null };
+  }
+  const lines = raw.split("\n");
+  const outLines = [];
+  const rawStarts = [];
+  const rawEnds = [];
+  let lineOffset = 0;
+  for (let li = 0; li < lines.length; li++) {
+    const line = lines[li];
+    if (li > 0) {
+      rawStarts.push(lineOffset - 1);
+      rawEnds.push(lineOffset);
+    }
+    if (!/\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\{[0-9a-fA-F]+\})/.test(line)) {
+      for (let k = 0; k < line.length; k++) {
+        rawStarts.push(lineOffset + k);
+        rawEnds.push(lineOffset + k + 1);
       }
-      return out.length < line.length ? out + " ".repeat(line.length - out.length) : out.slice(0, line.length);
-    })
-    .join("\n");
+      outLines.push(line);
+      lineOffset += line.length + 1;
+      continue;
+    }
+    let out = "";
+    const lineStarts = [];
+    const lineEnds = [];
+    for (let i = 0; i < line.length; ) {
+      if (line[i] === "\\" && i + 1 < line.length) {
+        const hexEsc = parseJsHexEscapeAt(line, i);
+        if (hexEsc) {
+          const emit = /\s/.test(hexEsc.ch) ? " " : hexEsc.ch;
+          out += emit;
+          for (let u = 0; u < emit.length; u++) {
+            lineStarts.push(lineOffset + i);
+            lineEnds.push(lineOffset + i + hexEsc.len);
+          }
+          i += hexEsc.len;
+          continue;
+        }
+        const nxt = line[i + 1];
+        if (nxt === "\\" || nxt === '"' || nxt === "'" || nxt === "`") {
+          out += nxt;
+          lineStarts.push(lineOffset + i);
+          lineEnds.push(lineOffset + i + 2);
+          i += 2;
+          continue;
+        }
+        if (/[nrtfv]/.test(nxt)) {
+          out += " ";
+          lineStarts.push(lineOffset + i);
+          lineEnds.push(lineOffset + i + 2);
+          i += 2;
+          continue;
+        }
+      }
+      out += line[i];
+      lineStarts.push(lineOffset + i);
+      lineEnds.push(lineOffset + i + 1);
+      i++;
+    }
+    while (out.length < line.length) {
+      out += " ";
+      lineStarts.push(lineOffset + line.length);
+      lineEnds.push(lineOffset + line.length);
+    }
+    if (out.length > line.length) {
+      out = out.slice(0, line.length);
+      lineStarts.length = line.length;
+      lineEnds.length = line.length;
+    }
+    rawStarts.push(...lineStarts);
+    rawEnds.push(...lineEnds);
+    outLines.push(out);
+    lineOffset += line.length + 1;
+  }
+  return { text: outLines.join("\n"), rawStarts, rawEnds };
+}
+
+function decodeJsTwEscapesPerLinePreservingLen(str) {
+  return decodeJsTwEscapesWithMap(str).text;
 }
 
 export function maskTailwindQuotedContentPreservingLines(src, fillChar = "_", isJsString = false) {
@@ -9327,7 +9385,7 @@ export function scanUiContent(raw, filePath, options = {}) {
           if (isTwOutlineRemoval(dir.cls)) {
             const sibAttrClasses = extractedAttrs
               .filter((a) => a.unconditional !== false && a.contentStart > enc.start && a.contentStart < enc.end)
-              .map((a) => maskTailwindQuotedContentPreservingLines(a.content, "_", Boolean(a.isJsString)));
+              .map((a) => scanTwFloorSpan(a));
             const sibDirectiveClasses = dirs
               .filter(
                 (other) =>
@@ -18761,6 +18819,24 @@ function runSelfTest() {
         assert.equal(res.counts.floor, 1, `R102 A3-L1 floor (${label}): ${JSON.stringify(res.active)}`);
         assert.equal(res.counts.reflex, 1, `R102 A3-L1 reflex (${label}): ${JSON.stringify(res.active)}`);
       }
+
+      // R103 A3-M3 (sibling JS escapes) & A3-M4 (:focus-within inside arbitrary target variants)
+      for (const [label, fname, src] of [
+        ["cn sibling escape", "r103-m3-cn.tsx", 'export const M = () => <button className={cn("outline-none", "focus-visible\\x3aring-2")}>x</button>;\n'],
+        ["ternary + sibling escape", "r103-m3-tern.tsx", 'export const A = ({x}) => <button className={x ? "outline-none" + " " + "focus-visible\\x3aring-2" : ""}>x</button>;\n'],
+        ["svelte mixed escape", "r103-m3-mix.svelte", '<button class="outline-none {\'focus-visible\\x3aring-2\'}">x</button>\n'],
+        ["svelte class: directive sibling escape", "r103-m3-dir.svelte", '<button class={"focus-visible\\x3aring-2"} class:outline-none={true}>x</button>\n'],
+        ["arb target focus-within pair 1", "r103-m4-1.tsx", '<div className="[&>button:focus-within]:outline-none [&>button:focus-within]:ring-2" />\n'],
+        ["arb target focus-within pair 2", "r103-m4-2.tsx", '<div className="[&>button:focus-within]:outline-none [&>button]:focus-within:ring-2" />\n'],
+        ["arb target focus-within pair 3", "r103-m4-3.tsx", '<div className="[&>button]:focus-within:outline-none [&>button:focus-within]:ring-2" />\n'],
+      ]) {
+        const res = scanUiContent(src, fname, { tier: "floor" });
+        assert.equal(res.counts.floor, 0, `R103 (${label}) expected 0 floor findings: ${JSON.stringify(res.active)}`);
+      }
+      const r103FwInfo = splitTailwindVariants("[&>button:focus-within]:outline-none");
+      assert.equal(r103FwInfo.focusKind, "focus-within");
+      assert.equal(r103FwInfo.targetPrefixes.has("[&>button]"), true);
+      assert.equal(r103FwInfo.focusTargetOrder, "after");
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

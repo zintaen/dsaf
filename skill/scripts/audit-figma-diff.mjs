@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { assertWritableOutputFile, computeJsOuterStringSpans, isDirectCliEntry, splitTopLevelCommas, stripCommentsPreservingLines } from "./ci-report.mjs";
+import { assertWritableOutputFile, computeJsOuterStringSpans, isDirectCliEntry, maskCssQuotedStringsPreservingLines, quotedEscLen, splitTopLevelCommas, stripCommentsPreservingLines } from "./ci-report.mjs";
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { colorSpaceInSrgbGamutToRgba, evalCssNumericExpr, hwbToSrgb, labToSrgb, parseCssColorToRgba, parseCssColorToSpaceColor, resolveDtcgExtends, splitCssTopLevel, splitCssTopLevelSpaces, wideColorInSrgbGamutToRgba } from "./audit-tokens.mjs";
 
@@ -2716,12 +2716,14 @@ function extractSplitCssText(cssText) {
         curHeader += ch;
       }
       if (ch === "\\" && idx + 1 < cleaned.length) {
-        idx++;
+        const step = quotedEscLen(cleaned, idx, cleaned.length);
         if (skipDepth === null) {
-          pending += cleaned[idx];
-          curHeader += cleaned[idx];
+          const rest = cleaned.slice(idx + 1, idx + step);
+          pending += rest;
+          curHeader += rest;
         }
-        if (cleaned[idx] === "\n") quote = null;
+        idx += step;
+        continue;
       } else if (ch === quote || ch === "\n") {
         quote = null;
       }
@@ -2827,7 +2829,7 @@ function parseOuterVarCall(rawVal) {
   for (let i = openIdx; i < s.length; i++) {
     const ch = s[i];
     if (quote) {
-      if (ch === "\\" && i + 1 < s.length) i++;
+      if (ch === "\\" && i + 1 < s.length) i += quotedEscLen(s, i, s.length) - 1;
       else if (ch === quote) quote = null;
       continue;
     }
@@ -2869,42 +2871,34 @@ function parseVarFallbackChain(rawVal) {
   return chain;
 }
 
-function maskCssQuotedStringsPreservingLines(src) {
-  const s = String(src || "");
-  const chars = s.split("");
-  let quote = null;
-  for (let i = 0; i < s.length; i++) {
-    const ch = s[i];
-    if (quote) {
-      if (ch === "\\" && i + 1 < s.length) {
-        if (chars[i] !== "\n") chars[i] = " ";
-        if (chars[i + 1] !== "\n") chars[i + 1] = " ";
-        i++;
-        continue;
-      }
-      if (ch === quote || ch === "\n") {
-        if (chars[i] !== "\n") chars[i] = " ";
-        quote = null;
-        continue;
-      }
-      if (chars[i] !== "\n") chars[i] = " ";
-      continue;
-    }
-    if (ch === "\\" && i + 1 < s.length) {
-      i++;
-      continue;
-    }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      chars[i] = " ";
-    }
-  }
-  return chars.join("");
-}
-
 function extractCustomPropsFromSplitSlice(defaultCss, outMap, aliasesMap, fallbacksMap = new Map(), compositesMap = null, lockedKeys = new Set()) {
   const maskedCss = maskCssQuotedStringsPreservingLines(defaultCss);
   const canWrite = (k) => !lockedKeys.has(canonKey(k));
+  const keysByCanon = new Map();
+  const trackCanonKey = (k) => {
+    const ck = canonKey(k);
+    let set = keysByCanon.get(ck);
+    if (!set) {
+      set = new Set();
+      keysByCanon.set(ck, set);
+    }
+    set.add(k);
+  };
+  for (const k of outMap.keys()) trackCanonKey(k);
+  for (const k of aliasesMap.keys()) trackCanonKey(k);
+  for (const k of fallbacksMap.keys()) trackCanonKey(k);
+  if (compositesMap) for (const k of compositesMap.keys()) trackCanonKey(k);
+  const purgeCanon = (ck) => {
+    const existing = keysByCanon.get(ck);
+    if (!existing) return;
+    for (const ek of existing) {
+      outMap.delete(ek);
+      aliasesMap.delete(ek);
+      fallbacksMap.delete(ek);
+      if (compositesMap) compositesMap.delete(ek);
+    }
+    existing.clear();
+  };
   const setAlias = (k, targetDot, fbChain) => {
     if (!canWrite(k)) return;
     aliasesMap.set(k, targetDot);
@@ -2912,6 +2906,7 @@ function extractCustomPropsFromSplitSlice(defaultCss, outMap, aliasesMap, fallba
     if (compositesMap) compositesMap.delete(k);
     if (fbChain) fallbacksMap.set(k, fbChain);
     else fallbacksMap.delete(k);
+    trackCanonKey(k);
   };
   const setComposite = (k, rawVal) => {
     if (!canWrite(k)) return;
@@ -2919,6 +2914,7 @@ function extractCustomPropsFromSplitSlice(defaultCss, outMap, aliasesMap, fallba
     outMap.delete(k);
     aliasesMap.delete(k);
     fallbacksMap.delete(k);
+    trackCanonKey(k);
   };
   const setLiteral = (k, norm) => {
     if (!canWrite(k)) return;
@@ -2926,6 +2922,7 @@ function extractCustomPropsFromSplitSlice(defaultCss, outMap, aliasesMap, fallba
     aliasesMap.delete(k);
     fallbacksMap.delete(k);
     if (compositesMap) compositesMap.delete(k);
+    trackCanonKey(k);
   };
   for (const m of maskedCss.matchAll(/(?<![a-zA-Z0-9_.&-])--([a-zA-Z0-9_-]+)\s*:(?!:)/g)) {
     const varName = m[1];
@@ -2937,7 +2934,7 @@ function extractCustomPropsFromSplitSlice(defaultCss, outMap, aliasesMap, fallba
       const ch = defaultCss[idx];
       if (quote) {
         if (ch === "\\" && idx + 1 < defaultCss.length) {
-          idx += 2;
+          idx += quotedEscLen(defaultCss, idx, defaultCss.length);
           continue;
         }
         if (ch === quote || ch === "\n") quote = null;
@@ -2969,17 +2966,20 @@ function extractCustomPropsFromSplitSlice(defaultCss, outMap, aliasesMap, fallba
       const targetDot = normalizeKey(varParsed.name.replaceAll("-", "."));
       const fbChain = varParsed.fallback ? parseVarFallbackChain(varParsed.fallback) : null;
       const validFb = fbChain && fbChain.length > 0 ? fbChain : null;
+      if (canWrite(dotKey)) purgeCanon(canonKey(dotKey));
       setAlias(dotKey, targetDot, validFb);
       if (rawKey !== dotKey) setAlias(rawKey, targetDot, validFb);
       continue;
     }
     if (compositesMap && /\bvar\(\s*--[a-zA-Z0-9_-]+/i.test(rawVal)) {
+      if (canWrite(dotKey)) purgeCanon(canonKey(dotKey));
       setComposite(dotKey, rawVal);
       if (rawKey !== dotKey) setComposite(rawKey, rawVal);
       continue;
     }
     const norm = normalizeValue(rawVal);
     if (norm === null) continue;
+    if (canWrite(dotKey)) purgeCanon(canonKey(dotKey));
     setLiteral(dotKey, norm);
     if (rawKey !== dotKey) setLiteral(rawKey, norm);
   }
@@ -3541,18 +3541,30 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
       extractCustomPropsFromSplitSlice(darkScopedCssChunks.join("\n"), darkOut, darkAliases, darkFallbacks, darkComposites, lockedAfterDarkRoot);
     }
     const darkKeys = new Set([...darkOut.keys(), ...darkAliases.keys(), ...darkComposites.keys()]);
-    const mergedDarkOut = new Map([...baseOut, ...darkOut]);
+    const darkOverrideCanons = new Set([...darkKeys].map(canonKey));
+    const filterNotDarkOverridden = (map) => {
+      const next = new Map();
+      for (const [k, v] of map.entries()) {
+        if (!darkOverrideCanons.has(canonKey(k))) next.set(k, v);
+      }
+      return next;
+    };
+    const mergedDarkOut = filterNotDarkOverridden(baseOut);
+    for (const [k, v] of darkOut.entries()) mergedDarkOut.set(k, v);
     if (out.__modes) mergedDarkOut.__modes = out.__modes;
     if (out.__numericKeys) mergedDarkOut.__numericKeys = out.__numericKeys;
     if (out.__nonLengthKeys) mergedDarkOut.__nonLengthKeys = out.__nonLengthKeys;
     if (out.__fontWeightKeys) mergedDarkOut.__fontWeightKeys = out.__fontWeightKeys;
     if (out.__rawTree) mergedDarkOut.__rawTree = out.__rawTree;
-    if (out.__pointerRefs) mergedDarkOut.__pointerRefs = out.__pointerRefs;
+    if (out.__pointerRefs instanceof Map) mergedDarkOut.__pointerRefs = filterNotDarkOverridden(out.__pointerRefs);
     if (out.__extModeOrigin) mergedDarkOut.__extModeOrigin = out.__extModeOrigin;
     if (out.__extModeLightTwins) mergedDarkOut.__extModeLightTwins = out.__extModeLightTwins;
-    const mergedDarkAliases = new Map([...aliases, ...darkAliases]);
-    const mergedDarkFallbacks = new Map([...fallbacks, ...darkFallbacks]);
-    const mergedDarkComposites = new Map([...composites, ...darkComposites]);
+    const mergedDarkAliases = filterNotDarkOverridden(aliases);
+    for (const [k, v] of darkAliases.entries()) mergedDarkAliases.set(k, v);
+    const mergedDarkFallbacks = filterNotDarkOverridden(fallbacks);
+    for (const [k, v] of darkFallbacks.entries()) mergedDarkFallbacks.set(k, v);
+    const mergedDarkComposites = filterNotDarkOverridden(composites);
+    for (const [k, v] of darkComposites.entries()) mergedDarkComposites.set(k, v);
     for (const dk of darkKeys) {
       if (darkOut.has(dk)) {
         mergedDarkAliases.delete(dk);
@@ -3616,11 +3628,24 @@ export function loadDefinedTokens(tokensArg, excludeFiles = new Set()) {
         }
       }
     }
+    const outKeysByCanon = new Map();
+    for (const ok of out.keys()) {
+      const ck = canonKey(ok);
+      let arr = outKeysByCanon.get(ck);
+      if (!arr) {
+        arr = [];
+        outKeysByCanon.set(ck, arr);
+      }
+      arr.push(ok);
+    }
     const resolvedDarkCss = new Map();
     for (const [dk, val] of mergedDarkOut.entries()) {
       if (/^light\./i.test(dk)) continue;
-      if (darkAffectedCanons.has(canonKey(dk)) || !out.has(dk) || val !== out.get(dk)) {
-        if (/^dark\./i.test(dk) && out.has(dk)) out.set(dk, val);
+      const dck = canonKey(dk);
+      if (darkAffectedCanons.has(dck) || !out.has(dk) || val !== out.get(dk)) {
+        if (/^dark\./i.test(dk)) {
+          for (const ok of outKeysByCanon.get(dck) || []) out.set(ok, val);
+        }
         resolvedDarkCss.set(dk, val);
       }
     }
@@ -3703,9 +3728,9 @@ export function scanCodeConnect(codeConnectDir) {
         while (cur < cleanTxt.length && angle > 0) {
           const ch = cleanTxt[cur];
           if (q) {
-            if (ch === "\\" && cur + 1 < cleanTxt.length) cur += 2;
+            if (ch === "\\" && cur + 1 < cleanTxt.length) cur += quotedEscLen(cleanTxt, cur, cleanTxt.length);
             else {
-              if (ch === q) q = null;
+              if (ch === q || (q !== "`" && ch === "\n")) q = null;
               cur++;
             }
             continue;
@@ -3732,7 +3757,7 @@ export function scanCodeConnect(codeConnectDir) {
           const ch = cleanTxt[j];
           if (q) {
             if (ch === "\\" && j + 1 < cleanTxt.length) {
-              j += 2;
+              j += quotedEscLen(cleanTxt, j, cleanTxt.length);
               continue;
             }
             if (ch === q || (q !== "`" && ch === "\n")) q = null;
@@ -3751,7 +3776,7 @@ export function scanCodeConnect(codeConnectDir) {
           for (let ci = cur; ci < j; ci++) {
             const c = cleanTxt[ci];
             if (cq) {
-              if (c === "\\" && ci + 1 < j) { ci++; continue; }
+              if (c === "\\" && ci + 1 < j) { ci += quotedEscLen(cleanTxt, ci, j) - 1; continue; }
               if (c === cq || (cq !== "`" && c === "\n")) cq = null;
             } else if (c === '"' || c === "'" || c === "`") cq = c;
             else if (c === ",") return ci;
@@ -3791,7 +3816,7 @@ export function scanCodeConnect(codeConnectDir) {
           const ic = cleanTxt[j];
           if (iq) {
             if (ic === "\\" && j + 1 < cleanTxt.length) {
-              j += 2;
+              j += quotedEscLen(cleanTxt, j, cleanTxt.length);
               continue;
             }
             if (iq === "`" && ic === "$" && j + 1 < cleanTxt.length && cleanTxt[j + 1] === "{") {
@@ -3813,7 +3838,7 @@ export function scanCodeConnect(codeConnectDir) {
         const ch = cleanTxt[cur];
         if (q) {
           if (ch === "\\" && cur + 1 < cleanTxt.length) {
-            cur += 2;
+            cur += quotedEscLen(cleanTxt, cur, cleanTxt.length);
             continue;
           }
           if (q === "`" && ch === "$" && cur + 1 < cleanTxt.length && cleanTxt[cur + 1] === "{") {
@@ -8721,6 +8746,70 @@ function runSelfTest() {
       assert.equal(valuesMatch({ lineHeight: 1.5, fontWeight: "bold" }, { lineHeight: 1.5, fontWeight: 700 }), true, "R102 A2-L1: composite fontWeight 'bold' vs 700 must match");
       assert.equal(valuesMatch("normal", 400, null, { allowFontWeightCoercion: false }), false, "R102 A2-L1: explicit disable must reject normal vs 400");
       assert.equal(valuesMatch(900, "black"), true, "R102 A2-L1: bare valuesMatch backward compatibility must keep 900 vs black");
+    }
+
+    // R103 A2-H1 (dark override canonKey purge) & A2-M2 (CSS/CodeConnect CRLF + LF continuations)
+    {
+      const r103Dir = join(scratch, "r103");
+      mkdirSync(r103Dir, { recursive: true });
+
+      const dtcgDarkDir = join(r103Dir, "dtcg-dark");
+      mkdirSync(dtcgDarkDir, { recursive: true });
+      writeFileSync(
+        join(dtcgDarkDir, "tokens.json"),
+        JSON.stringify({
+          surface: { "card-bg": { $type: "color", $value: "#ffffff" } },
+          ptr: { $ref: "#/surface/card-bg" },
+          ali: { $type: "color", $value: "{surface.card-bg}" },
+        })
+      );
+      writeFileSync(
+        join(dtcgDarkDir, "theme.css"),
+        ".dark {\n  --surface-card-bg: #0f172a;\n  --ptr: #020617;\n}\n"
+      );
+      const figA = join(r103Dir, "fig-a.json");
+      writeFileSync(figA, JSON.stringify({ variables: { "dark/surface/card-bg": "#0f172a" } }));
+      const defA = loadDefinedTokens(dtcgDarkDir);
+      assert.equal(defA.get("ali"), "#ffffff", "R103 A2-H1c: light alias remains #ffffff");
+      assert.equal(defA.__darkCssTokens.get("ali"), "#0f172a", "R103 A2-H1c: dark alias must resolve overridden dark #0f172a");
+      assert.equal(defA.get("ptr"), "#ffffff", "R103 A2-H1c: light $ref stays #ffffff and unmutated");
+      assert.equal(defA.__darkCssTokens.get("ptr"), "#020617", "R103 A2-H1c: overridden dark $ref resolves #020617");
+      const cmpA = compareVertices({ figmaPath: figA, tokensArg: dtcgDarkDir });
+      assert.equal(cmpA.summary.valueDriftCount, 0, `R103 A2-H1a: expected 0 drift on dark DTCG kebab override: ${JSON.stringify(cmpA)}`);
+      assert.equal(cmpA.summary.matchedCount, 1);
+
+      const camelCssDir = join(r103Dir, "camel-dark");
+      mkdirSync(camelCssDir, { recursive: true });
+      writeFileSync(
+        join(camelCssDir, "tokens.css"),
+        ":root { --surface-card: #ffffff; --dark-bg: #0f172a; }\n.dark { --surfaceCard: var(--dark-bg); }\n"
+      );
+      const defB = loadDefinedTokens(camelCssDir);
+      assert.equal(defB.__darkCssTokens.get("surface.card"), "#0f172a", "R103 A2-H1b: camelCase .dark alias override must resolve #0f172a");
+      assert.equal(defB.__darkCssTokens.has("surface-card"), false, "R103 A2-H1b: stale hyphen sibling must be purged from dark tokens");
+
+      const crlfCont = "\\" + "\r\n";
+      const crlfCssDir = join(r103Dir, "crlf-css");
+      mkdirSync(crlfCssDir, { recursive: true });
+      writeFileSync(
+        join(crlfCssDir, "crlf.css"),
+        `:root {\r\n  content: "note ${crlfCont} --phantom-primary: #ff0000;";\r\n  --real-primary: #1d4ed8;\r\n}\r\n:root {\n  content: "a \\\n }";\n  --after-lf: #2563eb;\n}\n`
+      );
+      const defCrlf = loadDefinedTokens(crlfCssDir);
+      assert.equal(defCrlf.get("real.primary"), "#1d4ed8", "R103 A2-M2: real token after CRLF string continuation must be extracted");
+      assert.equal(defCrlf.has("phantom.primary"), false, "R103 A2-M2: phantom token inside CRLF string continuation must not be extracted");
+      assert.equal(defCrlf.has("phantom-primary"), false, "R103 A2-M2: phantom hyphen token inside CRLF string continuation must not be extracted");
+      assert.equal(defCrlf.get("after.lf"), "#2563eb", "R103 A2-M2: brace inside LF-continued string must not prematurely close :root");
+
+      const ccCrlfDir = join(r103Dir, "cc-crlf");
+      mkdirSync(ccCrlfDir, { recursive: true });
+      writeFileSync(
+        join(ccCrlfDir, "RealBtn.figma.tsx"),
+        `figma.connect("https://example.com/${crlfCont}node", { example: () => <RealBtn /> });\r\nexport default {\r\n  label: \`\${"a${crlfCont},x"}\`,\r\n  id: "AliasChip",\r\n};\r\n`
+      );
+      const ccCrlfRes = scanCodeConnect(ccCrlfDir);
+      assert.equal(ccCrlfRes.files[0].connections.includes("RealBtn"), true, `R103 A2-M2: Code Connect CRLF string must preserve RealBtn: ${JSON.stringify(ccCrlfRes)}`);
+      assert.equal(ccCrlfRes.files[0].connections.includes("AliasChip"), true, `R103 A2-M2: Code Connect CRLF export default entry must preserve AliasChip: ${JSON.stringify(ccCrlfRes)}`);
     }
 
     console.log("AUDIT_FIGMA_DIFF_SELF_TEST_PASSED (alias resolve + value drift + 2/3-vertex shipped + Code Connect v2)");

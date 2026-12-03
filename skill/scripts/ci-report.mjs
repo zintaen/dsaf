@@ -25,7 +25,7 @@ export function isCtrlParenBefore(prefix) {
   return !(p >= 0 && trimmed[p] === ".");
 }
 
-function quotedEscLen(str, idx, limit = str.length) {
+export function quotedEscLen(str, idx, limit = str.length) {
   return idx + 2 < limit && str[idx + 1] === "\r" && str[idx + 2] === "\n" ? 3 : 2;
 }
 
@@ -202,11 +202,17 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
   const prevBlockOpen = str.lastIndexOf("/*", lineStart);
   const prevBlockClose = str.lastIndexOf("*/", lineStart);
   const maybeInBlock = prevBlockOpen >= minStart && prevBlockOpen > prevBlockClose;
+  const hasStyleClose = allowJsx && /<\/style\s*>/i.test(str.slice(lineStart, lineEnd));
+  const prevStyleOpen = hasStyleClose ? str.slice(minStart, lineStart).toLowerCase().lastIndexOf("<style") : -1;
+  const prevStyleOpenAbs = prevStyleOpen !== -1 ? minStart + prevStyleOpen : -1;
   let scanStart = lineStart;
-  if (hasBt || hasBlockClose || maybeInBlock) {
+  if (hasBt || hasBlockClose || maybeInBlock || prevStyleOpenAbs !== -1) {
     let anchor = Math.max(minStart, lineStart - 4096);
     if (maybeInBlock && prevBlockOpen < anchor) {
       anchor = prevBlockOpen;
+    }
+    if (prevStyleOpenAbs !== -1 && prevStyleOpenAbs < anchor) {
+      anchor = prevStyleOpenAbs;
     }
     if (anchor > minStart) {
       const prevNl = str.lastIndexOf("\n", anchor);
@@ -214,12 +220,29 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
     } else {
       scanStart = minStart;
     }
+    if (hasBt && scanStart > minStart && str.lastIndexOf("`", scanStart - 1) >= minStart) {
+      scanStart = minStart;
+    }
+  }
+  while (scanStart > minStart) {
+    let prevEnd = scanStart - 1;
+    if (str[prevEnd] === "\n") prevEnd--;
+    if (prevEnd >= minStart && str[prevEnd] === "\r") prevEnd--;
+    if (prevEnd >= minStart && str[prevEnd] === "\\") {
+      const prevNl = str.lastIndexOf("\n", prevEnd);
+      scanStart = prevNl !== -1 && prevNl + 1 >= minStart ? prevNl + 1 : minStart;
+    } else {
+      break;
+    }
   }
   const scanSimpleJsxTagEnd = (src, ltPos, limit) => {
     const nameM = /^[A-Za-z][A-Za-z0-9_.:-]*/.exec(src.slice(ltPos + 1, Math.min(limit, ltPos + 64)));
     if (!nameM) return null;
     const rawTag = nameM[0];
     let j = ltPos + 1 + rawTag.length;
+    let afterName = j;
+    while (afterName < limit && /\s/.test(src[afterName])) afterName++;
+    if (src[afterName] === "=") return null;
     let attrQ = null;
     let sawAttr = false;
     while (j < limit) {
@@ -249,20 +272,19 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
         const selfClosing = src[pChk] === "/";
         const rawAttrs = src.slice(ltPos + 1 + rawTag.length, selfClosing ? pChk : j).trim();
         const safeTag = rawTag.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&");
-        const hasCloseTag = new RegExp("</" + safeTag + "\\s*>", "i").test(src.slice(j + 1, limit));
+        const closeTagRe = new RegExp("</" + safeTag + "\\s*>", "i");
+        const hasCloseTag = closeTagRe.test(src.slice(j + 1));
         if (rawAttrs && !sawAttr && !selfClosing && !hasCloseTag) {
-          if (/^(?:const|in|out)\b/.test(rawAttrs) || /\bextends\b/.test(rawAttrs)) return null;
+          if (/^(?:const|in|out)$/.test(rawTag) || /^(?:const|in|out)\b/.test(rawAttrs) || /\bextends\b/.test(rawAttrs)) return null;
         }
-        if (!selfClosing && !rawAttrs) {
-          let afterGt = j + 1;
-          while (afterGt < limit && /\s/.test(src[afterGt])) afterGt++;
+        if (!selfClosing && (!rawAttrs || (/^(?:const|in|out)$/.test(rawTag) && !sawAttr))) {
+          const afterGt = skipJsWsAndComments(src, j + 1);
           if (src[afterGt] === "(") {
             const rpEnd = findBalancedDelimEndSimple(src, afterGt, "(", ")");
-            if (rpEnd !== -1 && rpEnd < limit) {
-              let afterRp = rpEnd + 1;
-              while (afterRp < limit && /\s/.test(src[afterRp])) afterRp++;
+            if (rpEnd !== -1) {
+              const afterRp = skipJsWsAndComments(src, rpEnd + 1);
               if (src.startsWith("=>", afterRp) || src[afterRp] === ":" || src[afterRp] === "{") {
-                if (!new RegExp("</" + safeTag + "\\s*>", "i").test(src.slice(rpEnd + 1, limit))) return null;
+                if (!closeTagRe.test(src.slice(rpEnd + 1))) return null;
               }
             }
           }
@@ -296,6 +318,15 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
   const pStack = [];
   const tplBraceStack = [];
   const jsxStack = [];
+  const pushJsxOpenTag = (openRes) => {
+    if (!openRes.selfClosing && !(openRes.isLower && VOID_HTML_TAGS.has(openRes.tagLower))) {
+      let afterOpen = openRes.end + 1;
+      while (afterOpen < lineEnd && /\s/.test(str[afterOpen])) afterOpen++;
+      const isRawStyleTag = openRes.tagLower === "style" && str[afterOpen] !== "{";
+      jsxStack.push({ kind: "jsx", tag: openRes.tagLower, rawText: isRawStyleTag });
+    }
+    lastSig = ">";
+  };
   for (let k = scanStart; k < lineEnd; k++) {
     const ch = str[k];
     if (q) {
@@ -334,7 +365,8 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
       }
     }
     if (jsxStack.length > 0 && jsxStack[jsxStack.length - 1].kind === "jsx") {
-      if (ch === "{") {
+      const topJsx = jsxStack[jsxStack.length - 1];
+      if (!topJsx.rawText && ch === "{") {
         jsxStack.push({ kind: "expr", braceDepth: 0 });
         lastSig = "{";
         continue;
@@ -344,24 +376,33 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
           const closeM = /^<\/\s*([A-Za-z][A-Za-z0-9_.:-]*)?\s*>/.exec(str.slice(k, Math.min(lineEnd, k + 80)));
           if (closeM) {
             const ct = (closeM[1] || "").toLowerCase();
-            if (!ct) {
-              if (jsxStack[jsxStack.length - 1].kind === "jsx") jsxStack.pop();
-            } else {
-              for (let sIdx = jsxStack.length - 1; sIdx >= 0; sIdx--) {
-                if (jsxStack[sIdx].kind !== "jsx") break;
-                if (jsxStack[sIdx].tag === ct) {
-                  jsxStack.length = sIdx;
-                  break;
+            if (!topJsx.rawText) {
+              if (!ct) {
+                if (topJsx.kind === "jsx") jsxStack.pop();
+              } else {
+                for (let sIdx = jsxStack.length - 1; sIdx >= 0; sIdx--) {
+                  if (jsxStack[sIdx].kind !== "jsx") break;
+                  if (jsxStack[sIdx].tag === ct) {
+                    jsxStack.length = sIdx;
+                    break;
+                  }
                 }
               }
+              lastSig = ">";
+              k += closeM[0].length - 1;
+              continue;
             }
-            lastSig = ">";
-            k += closeM[0].length - 1;
-            continue;
+            if (ct === topJsx.tag) {
+              jsxStack.pop();
+              lastSig = ">";
+              k += closeM[0].length - 1;
+              continue;
+            }
           }
         }
+        if (topJsx.rawText) continue;
         if (str[k + 1] === ">") {
-          jsxStack.push({ kind: "jsx", tag: "" });
+          jsxStack.push({ kind: "jsx", tag: "", rawText: false });
           lastSig = ">";
           k++;
           continue;
@@ -369,10 +410,7 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
         if (/[A-Za-z]/.test(str[k + 1] || "")) {
           const openRes = scanSimpleJsxTagEnd(str, k, lineEnd);
           if (openRes) {
-            if (!openRes.selfClosing && !(openRes.isLower && VOID_HTML_TAGS.has(openRes.tagLower))) {
-              jsxStack.push({ kind: "jsx", tag: openRes.tagLower });
-            }
-            lastSig = ">";
+            pushJsxOpenTag(openRes);
             k = openRes.end;
             continue;
           }
@@ -405,17 +443,14 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
         /(?:^|[^\w$])(?:return|throw|case|yield|await|else|do)\s*$/.test(str.slice(Math.max(scanStart, k - 16), k));
       if (canJsxHere) {
         if (str[k + 1] === ">") {
-          jsxStack.push({ kind: "jsx", tag: "" });
+          jsxStack.push({ kind: "jsx", tag: "", rawText: false });
           lastSig = ">";
           k++;
           continue;
         }
         const openRes = scanSimpleJsxTagEnd(str, k, lineEnd);
         if (openRes) {
-          if (!openRes.selfClosing && !(openRes.isLower && VOID_HTML_TAGS.has(openRes.tagLower))) {
-            jsxStack.push({ kind: "jsx", tag: openRes.tagLower });
-          }
-          lastSig = ">";
+          pushJsxOpenTag(openRes);
           k = openRes.end;
           continue;
         }
@@ -4502,19 +4537,10 @@ export function isTokenizedTwArbitraryColor(tok) {
   return isTokenizedColorFn(normFn);
 }
 
-function stripTrailingBlockCommentsForJsx(str) {
-  let cur = String(str || "").trimEnd();
-  while (cur.endsWith("*/")) {
-    const open = cur.lastIndexOf("/*");
-    if (open === -1) break;
-    cur = cur.slice(0, open).trimEnd();
-  }
-  return cur;
-}
-
 function isJsxStartAllowedAt(src, ltIdx, lastSig, minStart = 0) {
-  if (lastSig === "" || lastSig === "control)") return true;
-  const pre96 = stripTrailingBlockCommentsForJsx(src.slice(Math.max(minStart, ltIdx - 512), ltIdx));
+  if (lastSig === "" || lastSig === "control)" || lastSig === "=>" || /[=([,:;?&|{}]/.test(lastSig)) return true;
+  const prevEnd = skipWsAndJsCommentsBack(src, ltIdx - 1, minStart, true);
+  const pre96 = prevEnd >= minStart ? src.slice(Math.max(minStart, prevEnd - 95), prevEnd + 1) : "";
   if (lastSig === ">") {
     return /(?:=>|\/>|<\/[A-Za-z0-9_.:-]*\s*>)\s*$/.test(pre96);
   }
@@ -4523,7 +4549,10 @@ function isJsxStartAllowedAt(src, ltIdx, lastSig, minStart = 0) {
     return lastSig === "+";
   }
   if (lastSig === "!") {
-    const beforeBang = pre96.replace(/!+\s*$/, "").trimEnd();
+    let bangEnd = prevEnd;
+    while (bangEnd >= minStart && src[bangEnd] === "!") bangEnd--;
+    const beforeBangEnd = skipWsAndJsCommentsBack(src, bangEnd, minStart, true);
+    const beforeBang = beforeBangEnd >= minStart ? src.slice(Math.max(minStart, beforeBangEnd - 95), beforeBangEnd + 1) : "";
     if (
       beforeBang &&
       /[A-Za-z0-9_$\])'"`]$/.test(beforeBang) &&
@@ -4533,7 +4562,6 @@ function isJsxStartAllowedAt(src, ltIdx, lastSig, minStart = 0) {
     }
     return true;
   }
-  if (/[=([,:;?&|{}]/.test(lastSig)) return true;
   return /(?:^|[^\w$.])(?:return|case|throw|else|default|yield|await|void)\s*$|=>\s*$/.test(pre96.slice(-24));
 }
 
@@ -4678,7 +4706,7 @@ export function findBalancedDelimEndSimple(s, openIdx, openCh, closeCh, allowJsx
       if (depth === 0) return i;
       lastSig = ch;
     } else if (!/\s/.test(ch)) {
-      lastSig = ch;
+      lastSig = ch === ">" && i > openIdx + 1 && s[i - 1] === "=" ? "=>" : ch;
     }
   }
   return -1;
@@ -13594,6 +13622,61 @@ function runSelfTest() {
       const r102AstroStyles = extractRealStyleBlocks(r102AstroSrc, null, { filePath: "a.astro", isAstro: true, isMarkupSfc: true });
       assert.equal(r102AstroStyles.length, 1, "R102 sister: Astro frontmatter CRLF continuation must not close frontmatter early");
       assert.equal(r102AstroStyles[0].text, ".b{color:#ff00aa}", "R102 sister: real Astro <style> after frontmatter must be extracted cleanly");
+    }
+
+    // R103 regression tests (Area 4 A4-H1..A4-M3)
+    {
+      const r103GenArrow = 'export const f = <Foo>(\n  a = x! // note `tick`\n  / fn(`a / g`)\n) => a;\nconst z = <svg><path /></svg>;';
+      assert.deepEqual(
+        scanMarkupContexts(r103GenArrow, { filePath: "A.tsx" }).openTags.map((t) => t.tag),
+        ["svg", "path"],
+        "R103 A4-H1: multiline TS generic arrow with ! // `tick` must not swallow subsequent <svg>"
+      );
+      assert.equal(findSvgBlockRanges(r103GenArrow, { filePath: "A.tsx" }).length, 1, "R103 A4-H1: findSvgBlockRanges must detect <svg> after multiline generic arrow");
+
+      const r103ScriptSfc = `<script lang="tsx">\n${r103GenArrow}\n</script>\n<template><div>hi</div></template>`;
+      assert.equal(
+        scanMarkupContexts(r103ScriptSfc, { filePath: "A.vue", isMarkupSfc: true, braceExprs: true }).openTags.some((t) => t.tag === "div"),
+        true,
+        "R103 A4-H1: SFC <script lang='tsx'> must close cleanly after multiline generic arrow"
+      );
+
+      const r103ConstGenArrow = 'const g = <const T>(\n  a = x! // note `tick`\n  / fn(`a / g`)\n) => a;\nconst z = <svg><path /></svg>;';
+      assert.equal(findSvgBlockRanges(r103ConstGenArrow, { filePath: "A.tsx" }).length, 1, "R103 A4-H1: <const T>(...) => a generic arrow must not break SVG scan");
+
+      const r103LongTpl = `const msg = \`\n${"x".repeat(4200)}\n\`; const r = (x + a)! // note\n/ fn(\`a / g\`);\nexport const Icon = () => <svg><path /></svg>;`;
+      assert.equal(findSvgBlockRanges(r103LongTpl, { filePath: "A.tsx" }).length, 1, "R103 A4-M1: >4096-byte multiline template literal must not break ! // rescan");
+
+      const r103AwaitSvg = 'async function f() {\n  return (await // wait\n    <svg><path /></svg>);\n}';
+      assert.equal(findSvgBlockRanges(r103AwaitSvg, { filePath: "A.tsx" }).length, 1, "R103 A4-M2: await // comment before <svg> must still detect SVG");
+
+      const r103YieldDiv = 'function* g() {\n  const x = (yield // comment\n  <div>hello ) world</div>);\n}';
+      assert.equal(
+        scanMarkupContexts(r103YieldDiv, { filePath: "A.tsx" }).openTags.some((t) => t.tag === "div"),
+        true,
+        "R103 A4-M2: yield // comment before <div> must still detect JSX open tag"
+      );
+
+      const r103ArrowCmt = 'fn((x) => // arrow comment\n  <div>hello ) world</div>\n)';
+      assert.equal(
+        findBalancedDelimEndSimple(r103ArrowCmt, r103ArrowCmt.indexOf("("), "(", ")", true),
+        r103ArrowCmt.lastIndexOf(")"),
+        "R103 A4-M3: => // comment before JSX must keep JSX balanced inside parens"
+      );
+
+      const r103ArrowGap = `fn((x) => /* ${" ".repeat(520)} */ <div>hello ) world</div>)`;
+      assert.equal(
+        findBalancedDelimEndSimple(r103ArrowGap, r103ArrowGap.indexOf("("), "(", ")", true),
+        r103ArrowGap.lastIndexOf(")"),
+        "R103 A4-M3: => /* >512 spaces */ before JSX must preserve => lastSig"
+      );
+
+      const r103MultiStyleUrl = '<style lang="scss">\n  .hero { background: url(https://cdn.example.com/bg.png); }</style>\n<template><p>hi</p></template>';
+      assert.deepEqual(
+        scanMarkupContexts(r103MultiStyleUrl).openTags.map((t) => t.tag),
+        ["style", "template", "p"],
+        "R103 A4-M2: multiline <style> closing on url(https://...) line must still parse following <template>"
+      );
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

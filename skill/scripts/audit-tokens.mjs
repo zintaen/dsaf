@@ -50,6 +50,7 @@ import {
   maskRangePreservingLines,
   normalizeJsCssQuoteEscapesPreservingOffsets,
   offsetToLine,
+  quotedEscLen,
   scanMarkupContexts,
   skipJsRegexInExpr,
   skipJsxElementIfAllowed,
@@ -3107,7 +3108,7 @@ function findBalancedCssParenEnd(str, openIdx) {
     const ch = str[k];
     if (quote) {
       if (ch === "\\" && k + 1 < str.length) {
-        k++;
+        k += quotedEscLen(str, k, str.length) - 1;
         continue;
       }
       if (ch === quote) quote = null;
@@ -3141,7 +3142,7 @@ function findBalIdx(srcStr, openIdx, openCh, closeCh, maxLimit = srcStr.length, 
     const c = srcStr[k];
     if (q) {
       if (c === "\\" && k + 1 < limit) {
-        k++;
+        k += quotedEscLen(srcStr, k, limit) - 1;
         continue;
       }
       if (q === "`" && c === "$" && k + 1 < limit && srcStr[k + 1] === "{") {
@@ -3194,7 +3195,7 @@ function maskCssSelectorHeadersInRange(chars, src, start, end, allowJsx = false,
     const ch = src[i];
     if (quote) {
       if (ch === "\\" && i + 1 < end) {
-        i++;
+        i += quotedEscLen(src, i, end) - 1;
         continue;
       }
       if (ch === quote || ch === "\n") quote = null;
@@ -3285,9 +3286,11 @@ function maskCssTemplateStringsPreservingLines(src, allowJsx = true) {
     const ch = s[i];
     if (quote) {
       if (ch === "\\" && i + 1 < s.length) {
-        if (chars[i] !== "\n") chars[i] = " ";
-        if (chars[i + 1] !== "\n") chars[i + 1] = " ";
-        i += 2;
+        const step = quotedEscLen(s, i, s.length);
+        for (let k = i; k < i + step; k++) {
+          if (chars[k] !== "\n") chars[k] = " ";
+        }
+        i += step;
         continue;
       }
       if (ch === "$" && s[i + 1] === "{") {
@@ -3351,7 +3354,7 @@ function maskNonColorHashContextsPreservingLines(src, isStyle, styleRanges = [],
           const uc = workSrc[p];
           if (uq) {
             if (uc === "\\" && p + 1 < workSrc.length) {
-              p++;
+              p += quotedEscLen(workSrc, p, workSrc.length) - 1;
               continue;
             }
             if (uc === "$" && p + 1 < workSrc.length && workSrc[p + 1] === "{") {
@@ -3445,7 +3448,7 @@ function extractAtThemeVars(cssText) {
       const ch = cleaned[idx];
       if (quote) {
         if (ch === "\\" && idx + 1 < cleaned.length) {
-          idx += 2;
+          idx += quotedEscLen(cleaned, idx, cleaned.length);
           continue;
         }
         if (ch === quote || ch === "\n") quote = null;
@@ -3480,7 +3483,7 @@ function extractStyleQueryVarsAndMaskPreludes(maskedCss, usedVars) {
     while (j < s.length) {
       const c = s[j];
       if (q) {
-        if (c === "\\" && j + 1 < s.length) { j += 2; continue; }
+        if (c === "\\" && j + 1 < s.length) { j += quotedEscLen(s, j, s.length); continue; }
         if (c === q || c === "\n") q = null;
         j++;
         continue;
@@ -3573,7 +3576,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
     for (let k = openIdx; k < limit; k++) {
       const c = s[k];
       if (q) {
-        if (c === "\\" && k + 1 < limit) { k++; continue; }
+        if (c === "\\" && k + 1 < limit) { k += quotedEscLen(s, k, limit) - 1; continue; }
         if (q === "`" && c === "$" && k + 1 < limit && s[k + 1] === "{") {
           const se = findBalLocal(s, k + 1, "{", "}", limit);
           if (se === -1) return -1;
@@ -3630,7 +3633,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
     for (let k = bs; k < be; k++) {
       const c = expr[k];
       if (q) {
-        if (c === "\\" && k + 1 < be) { k++; continue; }
+        if (c === "\\" && k + 1 < be) { k += quotedEscLen(expr, k, be) - 1; continue; }
         if (q === "`" && c === "$" && k + 1 < be && expr[k + 1] === "{") {
           const se = findBalLocal(expr, k + 1, "{", "}", be);
           if (se === -1) break;
@@ -3665,7 +3668,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
     for (let k = bs; k < be; k++) {
       const c = expr[k];
       if (q) {
-        if (c === "\\" && k + 1 < be) { k++; continue; }
+        if (c === "\\" && k + 1 < be) { k += quotedEscLen(expr, k, be) - 1; continue; }
         if (q === "`" && c === "$" && k + 1 < be && expr[k + 1] === "{") {
           const se = findBalLocal(expr, k + 1, "{", "}", be);
           if (se === -1) break;
@@ -3699,7 +3702,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
       for (let k = l; k < r - 1; k++) {
         const c = expr[k];
         if (q) {
-          if (c === "\\" && k + 1 < r) { k++; continue; }
+          if (c === "\\" && k + 1 < r) { k += quotedEscLen(expr, k, r) - 1; continue; }
           if (q === "`" && c === "$" && k + 1 < r && expr[k + 1] === "{") {
             const se = findBalLocal(expr, k + 1, "{", "}", r);
             if (se === -1) break;
@@ -3733,7 +3736,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
           for (let rk = bl + 1; rk < brEnd - 1; rk++) {
             const rc = expr[rk];
             if (rq) {
-              if (rc === "\\" && rk + 1 < brEnd) { rk++; continue; }
+              if (rc === "\\" && rk + 1 < brEnd) { rk += quotedEscLen(expr, rk, brEnd) - 1; continue; }
               if (rq === "`" && rc === "$" && rk + 1 < brEnd && expr[rk + 1] === "{") {
                 const se = findBalLocal(expr, rk + 1, "{", "}", brEnd);
                 if (se === -1) break;
@@ -3767,7 +3770,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
               while (rExprEnd < brEnd - 1) {
                 const ec = expr[rExprEnd];
                 if (eq) {
-                  if (ec === "\\" && rExprEnd + 1 < brEnd) { rExprEnd += 2; continue; }
+                  if (ec === "\\" && rExprEnd + 1 < brEnd) { rExprEnd += quotedEscLen(expr, rExprEnd, brEnd); continue; }
                   if (eq === "`" && ec === "$" && rExprEnd + 1 < brEnd && expr[rExprEnd + 1] === "{") {
                     const se = findBalLocal(expr, rExprEnd + 1, "{", "}", brEnd);
                     if (se === -1) break;
@@ -3806,7 +3809,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
       for (let k = l; k < r; k++) {
         const c = expr[k];
         if (q) {
-          if (c === "\\" && k + 1 < r) { k++; continue; }
+          if (c === "\\" && k + 1 < r) { k += quotedEscLen(expr, k, r) - 1; continue; }
           if (q === "`" && c === "$" && k + 1 < r && expr[k + 1] === "{") {
             const se = findBalLocal(expr, k + 1, "{", "}", r);
             if (se === -1) break;
@@ -3851,7 +3854,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
       for (let k = l; k < r; k++) {
         const c = expr[k];
         if (q) {
-          if (c === "\\" && k + 1 < r) { k++; continue; }
+          if (c === "\\" && k + 1 < r) { k += quotedEscLen(expr, k, r) - 1; continue; }
           if (q === "`" && c === "$" && k + 1 < r && expr[k + 1] === "{") {
             const se = findBalLocal(expr, k + 1, "{", "}", r);
             if (se === -1) break;
@@ -3904,7 +3907,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
       for (let k = l; k < r; k++) {
         const c = expr[k];
         if (q) {
-          if (c === "\\" && k + 1 < r) { k++; continue; }
+          if (c === "\\" && k + 1 < r) { k += quotedEscLen(expr, k, r) - 1; continue; }
           if (q === "`" && c === "$" && k + 1 < r && expr[k + 1] === "{") {
             const se = findBalLocal(expr, k + 1, "{", "}", r);
             if (se === -1) break;
@@ -3942,7 +3945,7 @@ function extractSpacingValueBranches(rawExpr, { includeUnitlessPx = false } = {}
       let tStart = tk;
       while (tk < r - 1) {
         if (expr[tk] === "\\" && tk + 1 < r - 1) {
-          tk += 2;
+          tk += quotedEscLen(expr, tk, r - 1);
           continue;
         }
         if (expr[tk] === "$" && expr[tk + 1] === "{") {
@@ -4025,7 +4028,7 @@ function blankJsCustomPropEntriesPreservingLines(src, scanOptions = null, markup
       const c = s[j];
       if (q) {
         if (c === "\\" && j + 1 < s.length) {
-          j += 2;
+          j += quotedEscLen(s, j, s.length);
           continue;
         }
         if (q === "`" && c === "$" && j + 1 < s.length && s[j + 1] === "{") {
@@ -4111,7 +4114,7 @@ function extractCssInJsTemplateRanges(src, markupCtx = null, allowJsx = true) {
     while (cur < limit && ang > 0) {
       const c = s[cur];
       if (q) {
-        if (c === "\\" && cur + 1 < limit) { cur += 2; continue; }
+        if (c === "\\" && cur + 1 < limit) { cur += quotedEscLen(s, cur, limit); continue; }
         if (c === q || (q !== "`" && c === "\n")) q = null;
       } else if (c === '"' || c === "'" || c === "`") q = c;
       else if (c === "{") brace++;
@@ -4207,7 +4210,7 @@ function collectCssInJsCallStyleArgSpans(srcText, markupCtx = null, allowJsx = t
     while (cur < limit && ang > 0) {
       const c = s[cur];
       if (q) {
-        if (c === "\\" && cur + 1 < limit) { cur += 2; continue; }
+        if (c === "\\" && cur + 1 < limit) { cur += quotedEscLen(s, cur, limit); continue; }
         if (c === q || (q !== "`" && c === "\n")) q = null;
       } else if (c === '"' || c === "'" || c === "`") q = c;
       else if (c === "{") brace++;
@@ -4298,7 +4301,7 @@ function collectTopLevelJsCssStringSpans(srcStr, lStart, lEnd, allowJsx = true) 
     for (let k = bStart; k < bEnd; k++) {
       const c = srcStr[k];
       if (q) {
-        if (c === "\\" && k + 1 < bEnd) { k++; continue; }
+        if (c === "\\" && k + 1 < bEnd) { k += quotedEscLen(srcStr, k, bEnd) - 1; continue; }
         if (q === "`" && c === "$" && k + 1 < bEnd && srcStr[k + 1] === "{") {
           const se = findBalIdx(srcStr, k + 1, "{", "}", bEnd, allowJsx);
           if (se === -1 || se >= bEnd) break;
@@ -4336,7 +4339,7 @@ function collectTopLevelJsCssStringSpans(srcStr, lStart, lEnd, allowJsx = true) 
           while (exprE < bEnd) {
             const ec = srcStr[exprE];
             if (rq) {
-              if (ec === "\\" && exprE + 1 < bEnd) { exprE += 2; continue; }
+              if (ec === "\\" && exprE + 1 < bEnd) { exprE += quotedEscLen(srcStr, exprE, bEnd); continue; }
               if (rq === "`" && ec === "$" && exprE + 1 < bEnd && srcStr[exprE + 1] === "{") {
                 const se = findBalIdx(srcStr, exprE + 1, "{", "}", bEnd, allowJsx);
                 if (se === -1 || se >= bEnd) break;
@@ -4406,7 +4409,7 @@ function collectTopLevelJsCssStringSpans(srcStr, lStart, lEnd, allowJsx = true) 
         let ek = k + 1;
         let closed = false;
         while (ek < e0) {
-          if (srcStr[ek] === "\\" && ek + 1 < e0) { ek += 2; continue; }
+          if (srcStr[ek] === "\\" && ek + 1 < e0) { ek += quotedEscLen(srcStr, ek, e0); continue; }
           if (srcStr[ek] === q) { closed = true; break; }
           if (srcStr[ek] === "\n") break;
           ek++;
@@ -4428,7 +4431,7 @@ function collectTopLevelJsCssStringSpans(srcStr, lStart, lEnd, allowJsx = true) 
         let tEnd = -1;
         while (ti < e0) {
           const tc = srcStr[ti];
-          if (tc === "\\" && ti + 1 < e0) { ti += 2; continue; }
+          if (tc === "\\" && ti + 1 < e0) { ti += quotedEscLen(srcStr, ti, e0); continue; }
           if (tc === "$" && ti + 1 < e0 && srcStr[ti + 1] === "{") {
             const eEnd = findBalIdx(srcStr, ti + 1, "{", "}", e0, allowJsx);
             if (eEnd === -1 || eEnd >= e0) break;
@@ -4509,7 +4512,7 @@ function extractJsStyleSpacingEntries(src, baseOffset = 0, allowJsx = true) {
             let tk = k + 1;
             let segS = tk;
             while (tk < endIdx) {
-              if (sStr[tk] === "\\" && tk + 1 < endIdx) { tk += 2; continue; }
+              if (sStr[tk] === "\\" && tk + 1 < endIdx) { tk += quotedEscLen(sStr, tk, endIdx); continue; }
               if (sStr[tk] === "$" && tk + 1 < endIdx && sStr[tk + 1] === "{") {
                 if (tk > segS) innerStrSpans.push([segS - 1, tk]);
                 const endE = findBalIdx(sStr, tk + 1, "{", "}", endIdx, allowJsx);
@@ -4532,7 +4535,7 @@ function extractJsStyleSpacingEntries(src, baseOffset = 0, allowJsx = true) {
           }
           let qEnd = k + 1;
           while (qEnd < endIdx) {
-            if (sStr[qEnd] === "\\" && qEnd + 1 < endIdx) { qEnd += 2; continue; }
+            if (sStr[qEnd] === "\\" && qEnd + 1 < endIdx) { qEnd += quotedEscLen(sStr, qEnd, endIdx); continue; }
             if (sStr[qEnd] === ch || sStr[qEnd] === "\n") {
               if (sStr[qEnd] === ch) qEnd++;
               break;
@@ -4578,7 +4581,7 @@ function extractJsStyleSpacingEntries(src, baseOffset = 0, allowJsx = true) {
       const ch = src[i];
       if (quote) {
         if (ch === "\\" && i + 1 < src.length) {
-          i += 2;
+          i += quotedEscLen(src, i, src.length);
           continue;
         }
         if (quote === "`" && ch === "$" && i + 1 < src.length && src[i + 1] === "{") {
@@ -4677,7 +4680,7 @@ function splitCssStyleDecls(attrText) {
   for (let i = 0; i <= s.length; i++) {
     const ch = i < s.length ? s[i] : ";";
     if (i < s.length && quote) {
-      if (ch === "\\" && i + 1 < s.length) i++;
+      if (ch === "\\" && i + 1 < s.length) i += quotedEscLen(s, i, s.length) - 1;
       else if (quote === "`" && ch === "$" && i + 1 < s.length && s[i + 1] === "{") {
         const se = findBalIdx(s, i + 1, "{", "}");
         if (se !== -1) {
@@ -4827,7 +4830,7 @@ function stripSvgColorBlocksPreservingLines(src, markupOpts = null, markupCtx = 
     while (i < masked.length) {
       const ch = masked[i];
       if (quote) {
-        if (ch === "\\" && i + 1 < masked.length) i += 2;
+        if (ch === "\\" && i + 1 < masked.length) i += quotedEscLen(masked, i, masked.length);
         else {
           if (ch === quote) quote = null;
           i++;
@@ -4869,7 +4872,7 @@ function stripSwatchTablesPreservingLines(src) {
     while (idx < src.length) {
       const ch = src[idx];
       if (quote) {
-        if (ch === "\\" && idx + 1 < src.length) idx += 2;
+        if (ch === "\\" && idx + 1 < src.length) idx += quotedEscLen(src, idx, src.length);
         else {
           if (ch === quote) quote = null;
           idx++;
@@ -5593,8 +5596,9 @@ export function scanTarget(targetPath, options = {}) {
                 const ch = val[si];
                 if (cssQ) {
                   if (ch === "\\" && si + 1 < val.length) {
-                    maskRangePreservingLines(charsArr, valStart + si, valStart + si + 2);
-                    si += 2;
+                    const step = quotedEscLen(val, si, val.length);
+                    maskRangePreservingLines(charsArr, valStart + si, valStart + si + step);
+                    si += step;
                     continue;
                   }
                   if (ch === "{") {
@@ -6374,7 +6378,7 @@ export function scanTarget(targetPath, options = {}) {
         while (cur < limit && ang > 0) {
           const c = srcStr[cur];
           if (q) {
-            if (c === "\\" && cur + 1 < limit) { cur += 2; continue; }
+            if (c === "\\" && cur + 1 < limit) { cur += quotedEscLen(srcStr, cur, limit); continue; }
             if (c === q || (q !== "`" && c === "\n")) q = null;
           } else if (c === '"' || c === "'" || c === "`") q = c;
           else if (c === "{") brace++;
@@ -11301,6 +11305,27 @@ function runSelfTest() {
       assert.equal(Object.prototype.hasOwnProperty.call(Object.prototype, "dsafPolluted"), false);
       assert.equal(Object.prototype.hasOwnProperty.call(Object.prototype, "$extends"), false);
       assert.equal(r101ProtoRes.dtcg.blockingIssues.length, 0, `R101 A2-M1: expected 0 blockingIssues, got ${JSON.stringify(r101ProtoRes.dtcg.blockingIssues)}`);
+    }
+
+    // R103 A2-M1: CRLF line continuations in JS/TSX/CSS-in-JS/Svelte quoted strings
+    {
+      const r103CrlfDir = join(scratch, "r103-crlf");
+      mkdirSync(r103CrlfDir, { recursive: true });
+      const crlfCont = "\\" + "\r\n";
+      const customPropSrc = `export const Demo = () => <div style={{ "--brand": "a ${crlfCont}, hello", color: "#00ff00" }} />;\n`;
+      const tplContentSrc = `import styled from "styled-components";\nexport const Box = styled.div\`content: "line1 ${crlfCont} #ff0000";\`;\n`;
+      const spacingTernSrc = `export const Pad = ({ label }) => <div style={{ paddingTop: label === "a ${crlfCont}}" ? "13px" : "8px" }} />;\n`;
+      const svelteStyleSrc = `<div style="font-family: 'a${crlfCont}{x}'; padding: 13px;" />\n`;
+      writeFileSync(join(r103CrlfDir, "a.tsx"), customPropSrc, "utf8");
+      writeFileSync(join(r103CrlfDir, "b.tsx"), tplContentSrc, "utf8");
+      writeFileSync(join(r103CrlfDir, "c.tsx"), spacingTernSrc, "utf8");
+      writeFileSync(join(r103CrlfDir, "d.svelte"), svelteStyleSrc, "utf8");
+      const r103Res = scanTarget(r103CrlfDir);
+      const activeRules = (f) => r103Res.ciFindings.active.filter((x) => x.file === f).map((x) => x.ruleId);
+      assert.equal(activeRules("a.tsx").includes("dsaf/hardcoded-color"), true, "R103 A2-M1: CRLF continuation inside custom prop string must still flag sibling #00ff00");
+      assert.deepEqual(activeRules("b.tsx"), [], "R103 A2-M1: CRLF continuation inside CSS-in-JS content string must stay masked");
+      assert.deepEqual(activeRules("c.tsx"), ["dsaf/off-grid-spacing"], "R103 A2-M1: CRLF continuation with } in condition must still flag 13px off-grid spacing");
+      assert.deepEqual(activeRules("d.svelte"), ["dsaf/off-grid-spacing"], "R103 A2-M1: CRLF continuation inside Svelte style='...' must not corrupt quoted brace parity");
     }
 
     console.log("AUDIT_TOKENS_SELF_TEST_PASSED (DTCG + scoped CSS/@theme/Tailwind + fixture/OG + SVG/swatch + SARIF/waivers)");

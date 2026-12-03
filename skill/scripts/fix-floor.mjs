@@ -36,6 +36,7 @@ import {
   collectUiFiles,
   createCascadeLayerComparator,
   createFocusSafetyChecker,
+  decodeJsTwEscapesWithMap,
   discoverExternalDsCss,
   extractAtApplyStatements,
   extractClassAttributes,
@@ -160,7 +161,7 @@ function maskCommentPositions(raw, options = {}) {
   return stripCommentsPreservingLines(raw, options);
 }
 
-function buildOrderedFocusRingPrefix(tokStr, rawTokStr, focusSeg, remInfo) {
+function buildOrderedFocusRingPrefix(tokStr, rawTokStr, focusSeg, remInfo, sliceRawSeg = null) {
   const segs = [];
   let br = 0;
   let par = 0;
@@ -172,7 +173,12 @@ function buildOrderedFocusRingPrefix(tokStr, rawTokStr, focusSeg, remInfo) {
     else if (ch === "(") par++;
     else if (ch === ")") par = Math.max(0, par - 1);
     else if (ch === ":" && br === 0 && par === 0) {
-      segs.push({ masked: tokStr.slice(start, i), raw: rawTokStr.slice(start, i) });
+      segs.push({
+        masked: tokStr.slice(start, i),
+        raw: sliceRawSeg ? sliceRawSeg(start, i) : rawTokStr.slice(start, i),
+        segStart: start,
+        segEnd: i,
+      });
       start = i + 1;
     }
   }
@@ -182,7 +188,10 @@ function buildOrderedFocusRingPrefix(tokStr, rawTokStr, focusSeg, remInfo) {
   let firstTargetOutIdx = -1;
   for (let idx = 0; idx < segs.length; idx++) {
     const cleanMasked = segs[idx].masked.replace(/^!+/, "");
-    const cleanRaw = segs[idx].raw.replace(/^!+/, "");
+    const bangCount = segs[idx].masked.length - cleanMasked.length;
+    const cleanRaw = sliceRawSeg
+      ? sliceRawSeg(segs[idx].segStart + bangCount, segs[idx].segEnd)
+      : segs[idx].raw.replace(/^!+/, "");
     if (!cleanMasked || !cleanRaw) continue;
     const info = splitTailwindVariants(`${cleanMasked}:outline-none`);
     if (info.targetPrefixes.size > 0 && firstTargetSegIdx === -1) {
@@ -190,6 +199,10 @@ function buildOrderedFocusRingPrefix(tokStr, rawTokStr, focusSeg, remInfo) {
     }
     if (info.focusKind !== null) {
       if (firstFocusSegIdx === -1) firstFocusSegIdx = idx;
+      if (info.targetPrefixes.size > 0) {
+        if (firstTargetOutIdx === -1) firstTargetOutIdx = orderedNonFocus.length;
+        for (const tp of info.targetPrefixes) orderedNonFocus.push(tp);
+      }
       continue;
     }
     if (info.targetPrefixes.size > 0 && firstTargetOutIdx === -1) {
@@ -207,12 +220,15 @@ function buildOrderedFocusRingPrefix(tokStr, rawTokStr, focusSeg, remInfo) {
   return `${finalSegs.join(":")}:`;
 }
 
-function extractUnmaskedFocusSeg(tokStr, rawTokStr, remInfo) {
+function extractUnmaskedFocusSeg(tokStr, rawTokStr, remInfo, sliceRawSeg = null) {
   const isWrapperFocus = remInfo.focusKind === "has-focus" || remInfo.focusKind === "focus-within";
   if (!remInfo.relFocusPrefix) return isWrapperFocus ? "focus-within" : "focus-visible";
   const idx = tokStr.indexOf(remInfo.relFocusPrefix);
-  if (idx !== -1 && idx + remInfo.relFocusPrefix.length <= rawTokStr.length) {
-    return rawTokStr.slice(idx, idx + remInfo.relFocusPrefix.length);
+  if (idx !== -1 && idx + remInfo.relFocusPrefix.length <= tokStr.length) {
+    if (sliceRawSeg) return sliceRawSeg(idx, idx + remInfo.relFocusPrefix.length);
+    if (idx + remInfo.relFocusPrefix.length <= rawTokStr.length) {
+      return rawTokStr.slice(idx, idx + remInfo.relFocusPrefix.length);
+    }
   }
   return remInfo.relFocusPrefix;
 }
@@ -1599,26 +1615,43 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
   }
 
   if (!isStyle) {
+    const decodeTwSpan = (content, isJsString) => {
+      const masked = maskTailwindQuotedContentPreservingLines(content, "_", Boolean(isJsString));
+      return isJsString ? decodeJsTwEscapesWithMap(masked) : { text: masked, rawStarts: null, rawEnds: null };
+    };
+    const mapDecRange = (decMap, decStart, decEnd) => {
+      if (!decMap.rawStarts) return [decStart, decEnd];
+      if (decStart >= decEnd) {
+        const pos = decStart < decMap.rawStarts.length ? decMap.rawStarts[decStart] : decMap.text.length;
+        return [pos, pos];
+      }
+      return [decMap.rawStarts[decStart], decMap.rawEnds[decEnd - 1]];
+    };
     const tailwindSpans = (transLines.size > 0 || vwLines.size > 0) ? extractTailwindClassSpans(nonStyleClean, { ...markupOpts, includeAllCvaArgs: true }) : [];
     if (transLines.size > 0) {
       const seenTrans = new Set();
       for (const span of tailwindSpans) {
-        const maskedContent = maskTailwindQuotedContentPreservingLines(span.content, "_", Boolean(span.isJsString));
-        for (const { tok, index, end } of scanTwTokensWithOffsets(maskedContent)) {
+        const decMap = decodeTwSpan(span.content, span.isJsString);
+        for (const { tok, index, end } of scanTwTokensWithOffsets(decMap.text)) {
           const parts = splitTwTokenParts(tok);
           if (!parts.valid || !isTwTransitionAllCore(parts.core)) continue;
-          const absOff = span.contentStart + index;
+          const [rawTokStart, rawTokEnd] = mapDecRange(decMap, index, end);
+          const absOff = span.contentStart + rawTokStart;
+          const absEnd = span.contentStart + rawTokEnd;
           if (seenTrans.has(absOff)) continue;
           const ln = offsetToLine(nonStyleClean, absOff);
           if (!transLines.has(ln)) continue;
           seenTrans.add(absOff);
-          const rawPref = raw.slice(absOff, absOff + parts.coreStart);
-          const rawCore = raw.slice(absOff + parts.coreStart, absOff + parts.coreEnd);
-          const rawSuf = raw.slice(absOff + parts.coreEnd, span.contentStart + end);
-          if (/^(?:transition-all|transition-\[all\]|\[transition(?:-property)?:all\])$/i.test(rawCore)) {
+          const [rawPrefStart, rawPrefEnd] = mapDecRange(decMap, index, index + parts.coreStart);
+          const [rawCoreStart, rawCoreEnd] = mapDecRange(decMap, index + parts.coreStart, index + parts.coreEnd);
+          const [rawSufStart, rawSufEnd] = mapDecRange(decMap, index + parts.coreEnd, end);
+          const rawPref = raw.slice(span.contentStart + rawPrefStart, span.contentStart + rawPrefEnd);
+          const rawCore = raw.slice(span.contentStart + rawCoreStart, span.contentStart + rawCoreEnd);
+          const rawSuf = raw.slice(span.contentStart + rawSufStart, span.contentStart + rawSufEnd);
+          if (/^(?:transition-all|transition-\[all\]|\[transition(?:-property)?:all\])$/i.test(parts.core)) {
             edits.push({
               start: absOff,
-              end: span.contentStart + end,
+              end: absEnd,
               replacement: `${rawPref}transition-colors${rawSuf}`,
               ruleId: "dsaf/no-transition-all",
               line: ln,
@@ -1638,24 +1671,29 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     if (vwLines.size > 0) {
       const seenVw = new Set();
       for (const span of tailwindSpans) {
-        const maskedContent = maskTailwindQuotedContentPreservingLines(span.content, "_", Boolean(span.isJsString));
-        for (const { tok, index, end } of scanTwTokensWithOffsets(maskedContent)) {
+        const decMap = decodeTwSpan(span.content, span.isJsString);
+        for (const { tok, index, end } of scanTwTokensWithOffsets(decMap.text)) {
           const parts = splitTwTokenParts(tok);
           if (!parts.valid || !isTw100vwCore(parts.core)) continue;
-          const absOff = span.contentStart + index;
+          const [rawTokStart, rawTokEnd] = mapDecRange(decMap, index, end);
+          const absOff = span.contentStart + rawTokStart;
+          const absEnd = span.contentStart + rawTokEnd;
           if (seenVw.has(absOff)) continue;
           const ln = offsetToLine(nonStyleClean, absOff);
           if (!vwLines.has(ln)) continue;
           seenVw.add(absOff);
-          const rawPref = raw.slice(absOff, absOff + parts.coreStart);
-          const rawCore = raw.slice(absOff + parts.coreStart, absOff + parts.coreEnd);
-          const rawSuf = raw.slice(absOff + parts.coreEnd, span.contentStart + end);
-          const stdM = /^((?:min-|max-)?w)-(?:\[100vw\]|screen)$/i.exec(rawCore);
-          const arbM = /^\[((?:min-|max-)?(?:width|inline-size)):100vw\]$/i.exec(rawCore);
+          const [rawPrefStart, rawPrefEnd] = mapDecRange(decMap, index, index + parts.coreStart);
+          const [rawCoreStart, rawCoreEnd] = mapDecRange(decMap, index + parts.coreStart, index + parts.coreEnd);
+          const [rawSufStart, rawSufEnd] = mapDecRange(decMap, index + parts.coreEnd, end);
+          const rawPref = raw.slice(span.contentStart + rawPrefStart, span.contentStart + rawPrefEnd);
+          const rawCore = raw.slice(span.contentStart + rawCoreStart, span.contentStart + rawCoreEnd);
+          const rawSuf = raw.slice(span.contentStart + rawSufStart, span.contentStart + rawSufEnd);
+          const stdM = /^((?:min-|max-)?w)-(?:\[100vw\]|screen)$/i.exec(parts.core);
+          const arbM = /^\[((?:min-|max-)?(?:width|inline-size)):100vw\]$/i.exec(parts.core);
           if (stdM) {
             edits.push({
               start: absOff,
-              end: span.contentStart + end,
+              end: absEnd,
               replacement: `${rawPref}${stdM[1].toLowerCase()}-full${rawSuf}`,
               ruleId: "dsaf/no-100vw",
               line: ln,
@@ -1664,7 +1702,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           } else if (arbM) {
             edits.push({
               start: absOff,
-              end: span.contentStart + end,
+              end: absEnd,
               replacement: `${rawPref}[${arbM[1].toLowerCase()}:100%]${rawSuf}`,
               ruleId: "dsaf/no-100vw",
               line: ln,
@@ -1683,20 +1721,33 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
 
     if (outLines.size > 0) {
       for (const attr of extractTailwindClassSpans(nonStyleClean, { ...markupOpts, includeAllCvaArgs: true })) {
-        const maskedContent = maskTailwindQuotedContentPreservingLines(attr.content, "_", Boolean(attr.isJsString));
+        const decMap = decodeTwSpan(attr.content, attr.isJsString);
+        const maskedContent = decMap.text;
         const maskedSiblings = maskTailwindQuotedContentPreservingLines(attr.siblingClasses || "", "_", false);
         const twOut = analyzeTailwindOutline(maskedContent, maskedSiblings);
         const twUncovered = twOut.uncovered || (twOut.firstRemoval ? [twOut.firstRemoval] : []);
         if (!twOut.hasRemoval || !twOut.naked || twUncovered.length === 0) continue;
-        const firstLn = offsetToLine(nonStyleClean, attr.contentStart + twOut.firstRemoval.tokIdx);
-        const anyInOutLines = twUncovered.some((u) => outLines.has(offsetToLine(nonStyleClean, attr.contentStart + u.tokIdx))) || outLines.has(firstLn);
+        const firstLn = offsetToLine(nonStyleClean, attr.contentStart + mapDecRange(decMap, twOut.firstRemoval.tokIdx, twOut.firstRemoval.tokIdx)[0]);
+        const anyInOutLines =
+          twUncovered.some((u) => outLines.has(offsetToLine(nonStyleClean, attr.contentStart + mapDecRange(decMap, u.tokIdx, u.tokIdx)[0]))) ||
+          outLines.has(firstLn);
         if (!anyInOutLines) continue;
         const seenTargetPrefs = new Set();
         for (const rem of twUncovered) {
           const { tokStr, tokIdx } = rem;
-          const start = attr.contentStart + tokIdx;
-          const origTokStr = raw.slice(start, start + tokStr.length);
-          const sanOrigTokStr = attr.content.slice(tokIdx, tokIdx + tokStr.length);
+          const [rawTokStart, rawTokEnd] = mapDecRange(decMap, tokIdx, tokIdx + tokStr.length);
+          const start = attr.contentStart + rawTokStart;
+          const end = attr.contentStart + rawTokEnd;
+          const origTokStr = raw.slice(start, end);
+          const sanOrigTokStr = attr.content.slice(rawTokStart, rawTokEnd);
+          const sliceRawSeg = (a, b) => {
+            const [rs, re] = mapDecRange(decMap, tokIdx + a, tokIdx + b);
+            return raw.slice(attr.contentStart + rs, attr.contentStart + re);
+          };
+          const sliceSanSeg = (a, b) => {
+            const [rs, re] = mapDecRange(decMap, tokIdx + a, tokIdx + b);
+            return attr.content.slice(rs, re);
+          };
           const ln = offsetToLine(nonStyleClean, start);
           const remInfo = splitTailwindVariants(tokStr);
           if (remInfo.targetPrefixes.size > 0 && [...remInfo.targetPrefixes].some((tp) => tp.startsWith("["))) {
@@ -1707,8 +1758,8 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             });
             continue;
           }
-          const focusSeg = extractUnmaskedFocusSeg(tokStr, origTokStr, remInfo);
-          const rawRingPrefix = buildOrderedFocusRingPrefix(tokStr, origTokStr, focusSeg, remInfo);
+          const focusSeg = extractUnmaskedFocusSeg(tokStr, origTokStr, remInfo, sliceRawSeg);
+          const rawRingPrefix = buildOrderedFocusRingPrefix(tokStr, origTokStr, focusSeg, remInfo, sliceRawSeg);
           const prefKey = rawRingPrefix;
           if (seenTargetPrefs.has(prefKey)) continue;
           const allAttrToks = `${maskedContent} ${maskedSiblings}`.trim().split(/\s+/).filter(Boolean);
@@ -1769,10 +1820,10 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           }
           const candRingPair = `${rawRingPrefix}ring-2 ${rawRingPrefix}ring-offset-2`;
           const candReplText = `${origTokStr} ${candRingPair}`;
-          const sanFocusSeg = extractUnmaskedFocusSeg(tokStr, sanOrigTokStr, remInfo);
-          const sanRingPrefix = buildOrderedFocusRingPrefix(tokStr, sanOrigTokStr, sanFocusSeg, remInfo);
+          const sanFocusSeg = extractUnmaskedFocusSeg(tokStr, sanOrigTokStr, remInfo, sliceSanSeg);
+          const sanRingPrefix = buildOrderedFocusRingPrefix(tokStr, sanOrigTokStr, sanFocusSeg, remInfo, sliceSanSeg);
           const sanCandReplText = `${sanOrigTokStr} ${sanRingPrefix}ring-2 ${sanRingPrefix}ring-offset-2`;
-          const maskedCandRepl = maskTailwindQuotedContentPreservingLines(sanCandReplText, "_", Boolean(attr.isJsString));
+          const maskedCandRepl = decodeTwSpan(sanCandReplText, attr.isJsString).text;
           const candMasked = maskedContent.slice(0, tokIdx) + maskedCandRepl + maskedContent.slice(tokIdx + tokStr.length);
           const candOut = analyzeTailwindOutline(candMasked, maskedSiblings);
           if (candOut.uncovered.some((u) => u.tokIdx === tokIdx)) {
@@ -1786,7 +1837,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           seenTargetPrefs.add(prefKey);
           edits.push({
             start,
-            end: start + origTokStr.length,
+            end,
             replacement: candReplText,
             ruleId: "dsaf/no-outline-none-naked",
             line: ln,
@@ -4362,6 +4413,66 @@ function runSelfTest() {
         const pass2 = applyFloorFixes(fp, { dryRun: false });
         assert.equal(pass2.patchesApplied, 0, `R102 A3-H2 (${label}) pass2 must be idempotent: ${readFileSync(fp, "utf8")}`);
       }
+    }
+
+    // R103 A3-M1 (JS hex/unicode escape mapping in Tailwind Floor remediation) & A3-M2 (buildOrderedFocusRingPrefix target preservation)
+    {
+      const r103OutEsc = join(scratch, "r103-esc-out.tsx");
+      writeFileSync(r103OutEsc, 'export const A = () => <button className={"outline\\x2dnone"}>x</button>;\n');
+      const r103OutRes = applyFloorFixes(r103OutEsc, { dryRun: false });
+      assert.equal(r103OutRes.afterFloor, 0, `R103 A3-M1a outline\\x2dnone must remediate to afterFloor 0: ${JSON.stringify(r103OutRes)}`);
+      assert.equal(r103OutRes.patchesApplied, 1);
+
+      const r103TwEsc = join(scratch, "r103-esc-tw.tsx");
+      writeFileSync(r103TwEsc, 'export const B = () => <button className={"hover\\x3atransition\\x2dall w\\x2dscreen [width\\x3a100vw]"}>x</button>;\n');
+      const r103TwRes = applyFloorFixes(r103TwEsc, { dryRun: false });
+      const r103TwFixed = readFileSync(r103TwEsc, "utf8");
+      assert.equal(r103TwRes.afterFloor, 0, `R103 A3-M1a transition/100vw escapes must remediate cleanly: ${r103TwFixed}`);
+      assert.match(r103TwFixed, /hover\\x3atransition-colors/, `Expected preserved hover\\x3a prefix in: ${r103TwFixed}`);
+      assert.match(r103TwFixed, /\bw-full\b/, `Expected w-full in: ${r103TwFixed}`);
+      assert.match(r103TwFixed, /\[width:100%\]/, `Expected [width:100%] in: ${r103TwFixed}`);
+
+      const r103VarEsc = join(scratch, "r103-esc-var.tsx");
+      writeFileSync(r103VarEsc, 'export const C = () => <button className={"d\\x61rk\\x3aoutline\\x2dnone"}>x</button>;\n');
+      const r103VarRes = applyFloorFixes(r103VarEsc, { dryRun: false });
+      const r103VarFixed = readFileSync(r103VarEsc, "utf8");
+      assert.equal(r103VarRes.afterFloor, 0, `R103 A3-M1a dark variant escape must remediate cleanly: ${r103VarFixed}`);
+      assert.ok(r103VarFixed.includes("d\\x61rk:focus-visible:ring-2"), `Expected intact d\\x61rk escape in: ${r103VarFixed}`);
+
+      const r103SafePair = join(scratch, "r103-esc-safe.tsx");
+      writeFileSync(
+        r103SafePair,
+        'export const E = () => <><button className={"outline-none focus-visible\\x3aring-2"} /><button className="outline-none" /></>;\n'
+      );
+      const r103SafePlan = planFloorFixes(r103SafePair);
+      assert.equal(r103SafePlan.patchesPlanned, 1, `R103 A3-M1b must plan only 1 patch (skipping safe first button): ${JSON.stringify(r103SafePlan)}`);
+      const r103SafeRes = applyFloorFixes(r103SafePair, { dryRun: false });
+      const r103SafeFixed = readFileSync(r103SafePair, "utf8");
+      assert.equal(r103SafeRes.afterFloor, 0);
+      assert.ok(
+        r103SafeFixed.includes('className={"outline-none focus-visible\\x3aring-2"}'),
+        `R103 A3-M1b must not mutate safe first button: ${r103SafeFixed}`
+      );
+
+      assert.equal(
+        buildOrderedFocusRingPrefix(
+          "[&>button:focus]:outline-none",
+          "[&>button:focus]:outline-none",
+          "focus-visible",
+          splitTailwindVariants("[&>button:focus]:outline-none")
+        ),
+        "[&>button]:focus-visible:",
+        "R103 A3-M2: buildOrderedFocusRingPrefix must retain target selector from combined target+focus variant"
+      );
+      const r103ArbTarg = join(scratch, "r103-arb-target.tsx");
+      writeFileSync(r103ArbTarg, 'export const F = () => <div className="[&>button:focus]:outline-none" />;\n');
+      const r103ArbPlan = planFloorFixes(r103ArbTarg);
+      assert.equal(r103ArbPlan.patchesPlanned, 0);
+      assert.equal(
+        r103ArbPlan.manualSkipped.some((sk) => /arbitrary descendant/i.test(sk.reason)),
+        true,
+        "R103 A3-M2: arbitrary target outline removal still stays skipped for manual review"
+      );
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");
