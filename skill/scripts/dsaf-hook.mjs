@@ -3384,11 +3384,39 @@ export function extractClassAttributes(src, options = {}) {
   let cursor = 0;
   let ctx = null;
   const openTagByStart = new Map();
+  const openNonSelfClosingTagNames = new Set();
   const proseEndAt = (pos) => {
     for (const [ps, pe] of ctx?.proseSpans || []) {
       if (pos >= ps && pos < pe) return pe;
     }
     return -1;
+  };
+  const skipJsxAt = (pos, limit, { skipChildExpr = false } = {}) => {
+    if (s[pos] === "<") {
+      if (openTagByStart.has(pos)) {
+        const tEnd = openTagByStart.get(pos).end;
+        if (tEnd > pos) return { next: Math.min(limit, tEnd), lastSig: ">" };
+      }
+      if (s.startsWith("<>", pos) && openNonSelfClosingTagNames.has("")) {
+        return { next: Math.min(limit, pos + 2), lastSig: ">" };
+      }
+      if (s.startsWith("</>", pos) && openNonSelfClosingTagNames.has("")) {
+        return { next: Math.min(limit, pos + 3), lastSig: ">" };
+      }
+      if (s[pos + 1] === "/") {
+        const cm = /^<\/([A-Za-z][A-Za-z0-9_.:-]*)\s*>/.exec(s.slice(pos, Math.min(limit, pos + 160)));
+        if (cm && openNonSelfClosingTagNames.has(cm[1])) {
+          return { next: Math.min(limit, pos + cm[0].length), lastSig: ">" };
+        }
+      }
+    }
+    if (skipChildExpr && s[pos] === "{" && ctx?.jsxChildBraceStarts?.has(pos)) {
+      const cb = findBalancedDelimEnd(pos, "{", "}");
+      if (cb !== -1 && cb < limit) return { next: cb + 1, lastSig: "}" };
+    }
+    const pe = proseEndAt(pos);
+    if (pe !== -1) return { next: Math.max(pos + 1, Math.min(limit, pe)), lastSig: null };
+    return null;
   };
 
   const findQuotedEnd = (openIdx, allowMultiline = false, limit = s.length, allowBackslashEscape = true) => {
@@ -3462,6 +3490,13 @@ export function extractClassAttributes(src, options = {}) {
             }
             quasi += tc === "\n" ? "\n" : fillCh;
             j++;
+            continue;
+          }
+          const jsxSkip = skipJsxAt(j, s.length, { skipChildExpr: true });
+          if (jsxSkip) {
+            for (let jk = j; jk < jsxSkip.next; jk++) quasi += s[jk] === "\n" ? "\n" : fillCh;
+            if (jsxSkip.lastSig !== null) lastSig = jsxSkip.lastSig;
+            j = jsxSkip.next;
             continue;
           }
           const reEnd = skipJsRegexInExpr(s, j, lastSig, exprStart);
@@ -3552,6 +3587,12 @@ export function extractClassAttributes(src, options = {}) {
         i++;
         continue;
       }
+      const jsxSkip = skipJsxAt(i, s.length, { skipChildExpr: true });
+      if (jsxSkip) {
+        if (jsxSkip.lastSig !== null) lastSig = jsxSkip.lastSig;
+        i = jsxSkip.next;
+        continue;
+      }
       if (ch === "/" && s[i + 1] === "/") {
         const nl = s.indexOf("\n", i + 2);
         i = nl === -1 ? s.length : nl + 1;
@@ -3618,6 +3659,12 @@ export function extractClassAttributes(src, options = {}) {
         i++;
         continue;
       }
+      const jsxSkip = skipJsxAt(i, end, { skipChildExpr: true });
+      if (jsxSkip) {
+        if (jsxSkip.lastSig !== null) lastSig = jsxSkip.lastSig;
+        i = jsxSkip.next;
+        continue;
+      }
       const reEnd = skipJsRegexInExpr(s, i, lastSig, start);
       if (reEnd !== -1 && reEnd <= end) {
         lastSig = "/";
@@ -3660,28 +3707,16 @@ export function extractClassAttributes(src, options = {}) {
     const parenStack = [];
     while (i < end) {
       const ch = s[i];
+      const jsxSkip = skipJsxAt(i, end, { skipChildExpr: true });
+      if (jsxSkip) {
+        if (jsxSkip.lastSig !== null) lastSig = jsxSkip.lastSig;
+        i = jsxSkip.next;
+        continue;
+      }
       const reEnd = skipJsRegexInExpr(s, i, lastSig, start);
       if (reEnd !== -1 && reEnd <= end) {
         lastSig = "/";
         i = reEnd;
-        continue;
-      }
-      if (ch === "<" && openTagByStart.has(i)) {
-        i = openTagByStart.get(i).end;
-        lastSig = ">";
-        continue;
-      }
-      if (ch === "{" && ctx?.jsxChildBraceStarts?.has(i)) {
-        const cb = findBalancedDelimEnd(i, "{", "}");
-        if (cb !== -1 && cb < end) {
-          i = cb + 1;
-          lastSig = "}";
-          continue;
-        }
-      }
-      const peFallback = proseEndAt(i);
-      if (peFallback !== -1) {
-        i = Math.max(i + 1, Math.min(end, peFallback));
         continue;
       }
       if (ch === '"' || ch === "'") {
@@ -3763,6 +3798,12 @@ export function extractClassAttributes(src, options = {}) {
         i++;
         continue;
       }
+      const jsxSkip = skipJsxAt(i, end, { skipChildExpr: true });
+      if (jsxSkip) {
+        if (jsxSkip.lastSig !== null) lastSig = jsxSkip.lastSig;
+        i = jsxSkip.next;
+        continue;
+      }
       const reEnd = skipJsRegexInExpr(s, i, lastSig, start);
       if (reEnd !== -1 && reEnd <= end) {
         lastSig = "/";
@@ -3816,6 +3857,12 @@ export function extractClassAttributes(src, options = {}) {
           continue;
         }
         if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
+        continue;
+      }
+      const jsxSkip = skipJsxAt(k, be, { skipChildExpr: true });
+      if (jsxSkip) {
+        if (jsxSkip.lastSig !== null) lastSig = jsxSkip.lastSig;
+        k = jsxSkip.next - 1;
         continue;
       }
       const reEnd = skipJsRegexInExpr(s, k, lastSig, bs);
@@ -3872,6 +3919,12 @@ export function extractClassAttributes(src, options = {}) {
           continue;
         }
         if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
+        continue;
+      }
+      const jsxSkip = skipJsxAt(k, be, { skipChildExpr: true });
+      if (jsxSkip) {
+        if (jsxSkip.lastSig !== null) lastSig = jsxSkip.lastSig;
+        k = jsxSkip.next - 1;
         continue;
       }
       const reEnd = skipJsRegexInExpr(s, k, lastSig, bs);
@@ -4005,7 +4058,6 @@ export function extractClassAttributes(src, options = {}) {
       break;
     }
     if (l >= r) return;
-    if (s[l] === "<" && (openTagByStart.has(l) || s.startsWith("<>", l))) return;
 
     if ((s[l] === '"' || s[l] === "'") && findQuotedEnd(l) === r - 1) {
       results.push({
@@ -4065,20 +4117,16 @@ export function extractClassAttributes(src, options = {}) {
               k++;
               continue;
             }
+            const jsxSkip = skipJsxAt(k, r, { skipChildExpr: true });
+            if (jsxSkip) {
+              if (jsxSkip.lastSig !== null) lastSig = jsxSkip.lastSig;
+              k = jsxSkip.next;
+              continue;
+            }
             const reEnd = skipJsRegexInExpr(s, k, lastSig, l);
             if (reEnd !== -1 && reEnd <= r) {
               lastSig = "/";
               k = reEnd;
-              continue;
-            }
-            if (c === "<" && openTagByStart.has(k)) {
-              k = openTagByStart.get(k).end;
-              lastSig = ">";
-              continue;
-            }
-            const peTern = proseEndAt(k);
-            if (peTern !== -1) {
-              k = Math.max(k + 1, Math.min(r, peTern));
               continue;
             }
             if (c === '"' || c === "'" || c === "`") q = c;
@@ -4145,6 +4193,12 @@ export function extractClassAttributes(src, options = {}) {
               }
               if (c === q || (q !== "`" && c === "\n")) { q = null; lastSig = c; }
               k++;
+              continue;
+            }
+            const jsxSkip = skipJsxAt(k, r, { skipChildExpr: true });
+            if (jsxSkip) {
+              if (jsxSkip.lastSig !== null) lastSig = jsxSkip.lastSig;
+              k = jsxSkip.next;
               continue;
             }
             const reEnd = skipJsRegexInExpr(s, k, lastSig, l);
@@ -4269,6 +4323,12 @@ export function extractClassAttributes(src, options = {}) {
             if (kc === kq || (kq !== "`" && kc === "\n")) { kq = null; lastSigObj = kc; }
             continue;
           }
+          const jsxSkip = skipJsxAt(k, eR, { skipChildExpr: true });
+          if (jsxSkip) {
+            if (jsxSkip.lastSig !== null) lastSigObj = jsxSkip.lastSig;
+            k = jsxSkip.next - 1;
+            continue;
+          }
           const reEnd = skipJsRegexInExpr(s, k, lastSigObj, eL);
           if (reEnd !== -1 && reEnd <= eR) {
             lastSigObj = "/";
@@ -4352,7 +4412,16 @@ export function extractClassAttributes(src, options = {}) {
   };
 
   ctx = options.markupCtx || scanMarkupContexts(s, options);
-  for (const t of ctx.openTags) openTagByStart.set(t.start, t);
+  for (const t of ctx.openTags) {
+    openTagByStart.set(t.start, t);
+    const rawTag = s.slice(t.start, t.end);
+    if (/^<\s*>$/.test(rawTag)) {
+      openNonSelfClosingTagNames.add("");
+    } else if (!/\/\s*>$/.test(rawTag)) {
+      const nm = /^<\s*([A-Za-z][A-Za-z0-9_.:-]*)/.exec(rawTag);
+      if (nm) openNonSelfClosingTagNames.add(nm[1]);
+    }
+  }
   const svelteSiblingsByTag = new Map();
   let activeTagForEmit = null;
   let attrGroupSeq = 0;
@@ -4690,6 +4759,12 @@ export function extractClassAttributes(src, options = {}) {
             q = null;
             ls = kc;
           }
+          continue;
+        }
+        const jsxSkip = skipJsxAt(k, r, { skipChildExpr: true });
+        if (jsxSkip) {
+          if (jsxSkip.lastSig !== null) ls = jsxSkip.lastSig;
+          k = jsxSkip.next - 1;
           continue;
         }
         const reEnd = skipJsRegexInExpr(s, k, ls, l);
@@ -5300,7 +5375,9 @@ export function maskTailwindQuotedContentPreservingLines(src, fillChar = "_", is
       const hexEsc = parseJsHexEscapeAt(raw, idx);
       if (hexEsc) {
         const decodedCh = /\s/.test(hexEsc.ch) ? " " : hexEsc.ch;
-        dec.push({ ch: decodedCh, rawStart: idx, rawEnd: idx + hexEsc.len });
+        for (let u = 0; u < decodedCh.length; u++) {
+          dec.push({ ch: decodedCh[u], rawStart: idx, rawEnd: idx + hexEsc.len });
+        }
         idx += hexEsc.len;
         continue;
       }
@@ -5310,6 +5387,10 @@ export function maskTailwindQuotedContentPreservingLines(src, fillChar = "_", is
           ? nxt
           : /[nrtfv]/.test(nxt)
           ? " "
+          : nxt === "b"
+          ? "\b"
+          : nxt === "0"
+          ? "\0"
           : nxt;
       dec.push({ ch: decodedCh, rawStart: idx, rawEnd: idx + 2 });
       idx += 2;
@@ -19432,6 +19513,59 @@ function runSelfTest() {
         assert.equal(res.counts.floor, expFloor, `R110 A3 (${label}) floor mismatch`);
         assert.equal(res.counts.reflex, expReflex, `R110 A3 (${label}) reflex mismatch`);
       }
+    }
+
+    // R111 regression tests (Area 3: JSX/prose in class expressions & astral escape masker offset alignment)
+    {
+      for (const [label, src, expFloor, expReflex] of [
+        ['jsx && outline-none', '<div className={<Icon /> && "outline-none"} />\n', 1, 0],
+        ['jsx ternary outline-none', '<div className={<Icon /> ? "outline-none" : "p-2"} />\n', 1, 0],
+        ['jsx || arbitrary color', '<div className={<Icon /> || "bg-[#ff0000]"} />\n', 0, 1],
+        ['fragment && outline-none', '<div className={<>hi</> && "outline-none"} />\n', 1, 0],
+        ['jsx === x ternary', '<div className={<span>1</span> === x ? "outline-none" : "p-2"} />\n', 1, 0],
+        ['cn(jsx && outline-none)', 'const x = cn(<Icon /> && "outline-none");\n', 1, 0],
+        ['nested jsx className || arb', '<div className={<span className="outline-none" /> || "bg-[#ff0000]"} />\n', 1, 1],
+        ['cn apostrophe in jsx prose', 'const a = cn(cond ? <span>don\'t</span> : "x", "outline-none");\n', 1, 0],
+        ['cn open paren in jsx prose', 'const b = cn(<span>(</span>, "outline-none");\n', 1, 0],
+        ['cn close paren in jsx child expr', 'const c = cn(<span>{fn(")")}</span>, "outline-none");\n', 1, 0],
+        ['cn slash-slash in jsx prose', 'const d = cn(<span>// not a comment</span>, "outline-none");\n', 1, 0],
+        ['cn slash-star in jsx prose', 'const e = cn(<span>/* not a comment</span>, "outline-none");\n', 1, 0],
+        ['cn comma in jsx prose', 'const f = cn(<span>a, b</span>, "outline-none");\n', 1, 0],
+        ['template apostrophe in jsx prose', '<div className={`${<span>don\'t</span> && "outline-none"}`} />\n', 1, 0],
+        ['template close brace in jsx child expr', '<div className={`${<span>{fn("}")}</span> && "outline-none"}`} />\n', 1, 0],
+        ['object key with jsx prose colon', '<div className={{ "outline-none": <span>a:b</span> && cond }} />\n', 1, 0],
+        ['neg non-class jsx attr', '<div className={<span title="outline-none bg-[#ff0000]" />} />\n', 0, 0],
+        ['neg jsx child expr string', '<div className={<span>{"outline-none bg-[#ff0000]"}</span>} />\n', 0, 0],
+        ['neg non-class jsx || safe', '<div className={<span title="outline-none" /> || "p-2"} />\n', 0, 0],
+        ['neg fn(jsx child expr)', '<div className={fn(<span>{"outline-none"}</span>)} />\n', 0, 0],
+      ]) {
+        const res = scanUiContent(src, "r111.tsx", { tier: "all" });
+        assert.equal(res.counts.floor, expFloor, `R111 A3 (${label}) floor mismatch`);
+        assert.equal(res.counts.reflex, expReflex, `R111 A3 (${label}) reflex mismatch`);
+      }
+
+      const astralLong = maskTailwindQuotedContentPreservingLines("\\u{1F525}".repeat(15) + " content-[outline-none]", "_", true);
+      assert.equal(astralLong.includes("outline-none"), false, "R111 A3: astral \\u{1F525}x15 must mask content-[outline-none]");
+      assert.equal(astralLong.includes("content-["), false, "R111 A3: astral \\u{1F525}x15 must mask content-[ prefix");
+
+      const astralMid = maskTailwindQuotedContentPreservingLines("\\u{1F525} content-[a] transition-all [data-x=y]:block", "_", true);
+      assert.equal(astralMid.includes("content-"), false, "R111 A3: single astral escape must fully mask content-[a]");
+      assert.equal(astralMid.includes("c "), false, "R111 A3: astral offset must not leave leading 'c' unmasked");
+      assert.ok(astralMid.includes("transition-all [data-x=y]:block"), "R111 A3: trailing classes must remain intact");
+
+      const surrMasked = maskTailwindQuotedContentPreservingLines("\\uD83D\\uDD25 content-[outline-none] p-2", "_", true);
+      assert.equal(surrMasked.includes("outline-none"), false, "R111 A3: surrogate pair escape must mask content-[outline-none]");
+      assert.ok(surrMasked.includes("p-2"), "R111 A3: surrogate pair trailing utility preserved");
+
+      const bCtrlMasked = maskTailwindQuotedContentPreservingLines("\\bcontent-[outline-none] p-2", "_", true);
+      assert.equal(bCtrlMasked.includes("outline-none"), false, "R111 A3: \\b control must not spoof word char before content-[...]");
+      assert.ok(bCtrlMasked.includes("p-2"), "R111 A3: \\b control trailing utility preserved");
+
+      assert.equal(
+        scanUiContent('<div className={"' + "\\u{1F525}".repeat(15) + ' content-[outline-none]"} />\n', "r111-astral.tsx", { tier: "floor" }).counts.floor,
+        0,
+        "R111 A3: end-to-end astral content-[outline-none] must not false-positive Floor"
+      );
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");
