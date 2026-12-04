@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v0.9.4 — Deterministic Weighted Scorecard Calculator & Validator (Node ESM).
+ * DSAF v0.9.5 — Deterministic Weighted Scorecard Calculator & Validator (Node ESM).
  * Zero external dependencies. Supports three audit types under schema `dsaf-scores/2`:
  * - `usability` (U01..U18, 6 pillars, Hard Floor)
  * - `visual`    (V01..V11, 6 pillars, Hard Floor)
@@ -16,7 +16,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { escMdCell, escMdInline, formatMdCodeSpan, isBoilerplateReason, isDirectCliEntry, RULE_CATALOG } from "./ci-report.mjs";
 
-export const ENGINE_VERSION = "0.9.4";
+export const ENGINE_VERSION = "0.9.5";
 
 const USABILITY_PILLARS = [
   ["P1", "Onboarding & Value Clarity", ["U01", "U02", "U03"]],

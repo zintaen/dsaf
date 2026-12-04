@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v0.9.4 — Step 0 Read-Only Reconnaissance Scanner (zero external deps).
+ * DSAF v0.9.5 — Step 0 Read-Only Reconnaissance Scanner (zero external deps).
  * Scans a local repository or records a URL stub strictly read-only to classify
  * target topology (Mode S / C / P), Surface Mode (Persuade / Operate / Read /
  * Experience), tech stack, cloud-isolation risks (T2-Mock), and Step 0 defaults.

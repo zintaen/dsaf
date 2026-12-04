@@ -1,4 +1,4 @@
-<!-- Version 0.9.4 (2026-12-03). English canonical specification for DSAF Product Usability Audits (Mode P & Mode C Round 1). Automatically mirror the user's conversation language across reports, UI copy checks, and previews unless explicitly overridden. -->
+<!-- Version 0.9.5 (2026-12-04). English canonical specification for DSAF Product Usability Audits (Mode P & Mode C Round 1). Automatically mirror the user's conversation language across reports, UI copy checks, and previews unless explicitly overridden. -->
 
 # Usability Evaluation & Redesign Using Multi-Axis Personas, Tasks, and a Weighted Rubric
 

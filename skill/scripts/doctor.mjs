@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v0.9.4 — Read-Only Diagnostic & Drift Inspector (`dsaf doctor`).
+ * DSAF v0.9.5 — Read-Only Diagnostic & Drift Inspector (`dsaf doctor`).
  * Zero external dependencies. Checks:
  * 1. CLI & generated guardrail version parity
  * 2. Token files & DESIGN/AGENTS doc mtime freshness
@@ -25,7 +25,7 @@ import { checkTarget, discoverExternalDsCss, installAgentHook } from "./dsaf-hoo
 import { hasDesignTokenEvidence } from "./recon.mjs";
 import { checkLatestVersion, compareSemver, readCachedUpdate } from "./update-check.mjs";
 
-export const DOCTOR_VERSION = "0.9.4";
+export const DOCTOR_VERSION = "0.9.5";
 
 const SKIP_DIRS = new Set([
   ".git",

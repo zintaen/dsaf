@@ -4,6 +4,13 @@ Concise version highlights for **DSAF (`@zintaen/dsaf`)**. Follows [Semantic Ver
 
 ---
 
+## v0.9.5 (2026-12-04) — Deep Blind-Audit Hardening Sweep (Rounds 96–120)
+
+- **25-Round Blind-Audit Hardening Across Static Scanners, Parser Core, Guardrails & Floor Remediator:**
+  - **Edit-Time Hooks, Floor Remediator & Guardrails (`dsaf-hook.mjs`, `fix-floor.mjs`, `generate-guardrails.mjs`, `recon.mjs`):** Hardened CSS-in-JS conditional spread isolation (nested selector blocks and focus declarations), inline/JS style outline cascade and `outline: none` focus-replacement guards, quote-aware Tailwind variant splitting and attribute-variant preservation, `@apply` suppression, JSX/prose skipping & astral Unicode escape offset alignment, multiline inline waiver spans & quoted CSS string waivers, Stylis `//` line-comment & `// dsaf-ignore` support in CSS templates, `.js` JSX `playsInline` emission, and YAML comment handling in `recon.mjs`.
+  - **Shared CI Parser, Comment/JSX/Regex Scanner & Waiver Engine (`ci-report.mjs`):** Hardened generic JSX tags (`<Comp<T>>`) in `scanSimpleJsxTagEnd`, JS regex literal skipping & closing-tag preservation in `hasCloseTagInSameScope`, mid-template rewind guards in `findLineCommentStartOnLine`, unified comment/JSX stack handling, regex/SFC/JSX-expression/backslash edge cases, and Stylis `//` line-comment handling inside CSS templates.
+  - **Token & Figma Triangulation (`audit-tokens.mjs`, `audit-figma-diff.mjs`):** Resolved remaining Areas 2–4 defects across Rounds 96–104 before Area 2 froze cleanly after consecutive `0/0/0` blind audits; concluded Round 120 with `0 HIGH / 0 MEDIUM / 0 LOW` across both active Areas 3 & 4 and all 20 deterministic self-test suites green.
+
 ## v0.9.4 (2026-12-03) — Deep Blind-Audit Hardening Sweep (Rounds 57–95)
 
 - **39-Round Blind-Audit Hardening Across Core Scanners, Token Diffing & Guardrails:**

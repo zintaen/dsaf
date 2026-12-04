@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v0.9.4 — Shared CI Formatter (SARIF 2.1.0 & GitHub Annotations) &
+ * DSAF v0.9.5 — Shared CI Formatter (SARIF 2.1.0 & GitHub Annotations) &
  * 3-Tier Gate / Inline Waiver Engine (`Floor` / `Reflex` / `Finish`).
  * Zero external dependencies.
  */
@@ -13,7 +13,7 @@ import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:p
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
-export const CI_REPORT_VERSION = "0.9.4";
+export const CI_REPORT_VERSION = "0.9.5";
 export const CTRL_PAREN_BEFORE_RE = /(?:^|[^\w$.])(?:if|while|with|for(?:\s+await)?)\s*$/;
 export function isCtrlParenBefore(prefix) {
   const trimmed = String(prefix || "").trimEnd();
@@ -12252,7 +12252,7 @@ function runSelfTest() {
       assert.ok(bareRes.active.some((f) => f.ruleId === "dsaf/no-outline-none-naked" && f.tier === "floor"), "R57 A4-H2: Floor bare ruleId must normalize to dsaf/no-outline-none-naked and stay unwaivable");
       assert.ok(bareRes.active.some((f) => f.ruleId === "dsaf/floor-waiver-rejected"), "R57 A4-H2: bare Floor waiver must trigger rejection");
       assert.equal(bareRes.waived.length, 0, "R57 A4-H2: normalized Floor rule must not waive");
-      const bareSarif = formatSarif(bareFindings, { toolVersion: "0.9.4" });
+      const bareSarif = formatSarif(bareFindings, { toolVersion: "0.9.5" });
       assert.equal(bareSarif.runs[0].results[0].ruleId, "dsaf/no-outline-none-naked", "R57 A4-H2: resolveCatalogRule must normalize bare catalog ruleId");
     }
 

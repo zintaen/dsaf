@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v0.9.4 — Full Repo Isolation, Integrity & Schema Validation Gate (Node ESM).
+ * DSAF v0.9.5 — Full Repo Isolation, Integrity & Schema Validation Gate (Node ESM).
  * Verifies Tier 1 (`skill/`) integrity, CLI parity, pack-whitelist isolation,
  * calibration fixtures, leak guards (`/Users/`, `file:///`, private terms), zero
  * `.DS_Store`, and optional host `~/.gitconfig` SHA-256 preservation.

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v0.9.4 — Unified Tier 0 Read-Only One-Click Audit Pipeline (Node ESM).
+ * DSAF v0.9.5 — Unified Tier 0 Read-Only One-Click Audit Pipeline (Node ESM).
  * Chains `recon` (incl. Surface Mode), `tokens`, `personas` impact mapping,
  * optional live/Storybook/CDP `runtime`, optional 2/3-vertex `figma-diff`,
  * optional `audit-diff`, and `--html` report into `audit-summary.json` + Markdown + SARIF 2.1.0.
@@ -24,7 +24,7 @@ import { renderHtmlReport } from "./generate-html-report.mjs";
 import { diffScorecards } from "./audit-diff.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
-export const PIPELINE_VERSION = "0.9.4";
+export const PIPELINE_VERSION = "0.9.5";
 const TIER_RANK = { floor: 0, reflex: 1, finish: 2 };
 
 export function resolveScopedDir(target, rawScope) {
@@ -1022,7 +1022,7 @@ function runSelfTest() {
       htmlPath: htmlOut,
     });
     assert.equal(summary.schema, "dsaf-audit/1");
-    assert.equal(summary.engine_version, "0.9.4");
+    assert.equal(summary.engine_version, "0.9.5");
     assert.equal(summary.passed, true);
     assert.ok(summary.personas.count >= 5);
     assert.equal(summary.tokens.drift.hardcodedColorHits, 0);
