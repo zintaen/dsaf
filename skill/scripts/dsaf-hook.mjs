@@ -5163,7 +5163,7 @@ function parseJsHexEscapeAt(str, idx) {
 
 export function decodeJsTwEscapesWithMap(str) {
   const raw = String(str || "");
-  if (!/\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\{[0-9a-fA-F]+\}|\r?\n)/.test(raw)) {
+  if (!raw.includes("\\")) {
     return { text: raw, rawStarts: null, rawEnds: null };
   }
   let out = "";
@@ -5239,15 +5239,6 @@ export function decodeJsTwEscapesWithMap(str) {
         i += hexEsc.len;
         continue;
       }
-      if (nxt === "\\" || nxt === '"' || nxt === "'" || nxt === "`") {
-        inToken = true;
-        out += nxt;
-        rawStarts.push(i);
-        rawEnds.push(i + 2);
-        deferredSp += 1;
-        i += 2;
-        continue;
-      }
       if (/[nrtfv]/.test(nxt)) {
         flushDeferred(i);
         inToken = false;
@@ -5257,6 +5248,13 @@ export function decodeJsTwEscapesWithMap(str) {
         i += 2;
         continue;
       }
+      inToken = true;
+      out += nxt === "b" ? "\b" : nxt === "0" ? "\0" : nxt;
+      rawStarts.push(i);
+      rawEnds.push(i + 2);
+      deferredSp += 1;
+      i += 2;
+      continue;
     }
     if (ch === "\n" || ch === " " || ch === "\t" || ch === "\r") {
       flushDeferred(i);
@@ -19412,6 +19410,28 @@ function runSelfTest() {
         2,
         "R108 A3: colon inside nested JSX child prose must not break ternary fallback class extraction"
       );
+    }
+
+    // R110 regression tests (Area 3: decodeJsTwEscapesWithMap non-hex & identity escapes)
+    {
+      assert.equal(
+        decodeJsTwEscapesWithMap("outline-none\\tfocus:ring-2").text,
+        "outline-none  focus:ring-2",
+        "R110 A3: decodeJsTwEscapesWithMap must decode \\t even without hex/newline escapes"
+      );
+      for (const [label, src, expFloor, expReflex] of [
+        ['outline\\-none', '<button className={"outline\\-none"} />\n', 1, 0],
+        ['transition\\-all', '<div className={"transition\\-all"} />\n', 1, 0],
+        ['w\\-[100vw]', '<div className={"w\\-[100vw]"} />\n', 1, 0],
+        ['bg\\-[#ff0000]', '<div className={"bg\\-[#ff0000]"} />\n', 0, 1],
+        ['paired focus-visible\\:ring-2', '<button className={"outline-none focus-visible\\:ring-2"} />\n', 0, 0],
+        ['\\bg-[#ff0000] backspace control', '<div className={"\\bg-[#ff0000]"} />\n', 0, 0],
+        ['outline-\\0 nul control', '<button className={"outline-\\0"} />\n', 0, 0],
+      ]) {
+        const res = scanUiContent(src, "r110-esc.tsx", { tier: "all" });
+        assert.equal(res.counts.floor, expFloor, `R110 A3 (${label}) floor mismatch`);
+        assert.equal(res.counts.reflex, expReflex, `R110 A3 (${label}) reflex mismatch`);
+      }
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

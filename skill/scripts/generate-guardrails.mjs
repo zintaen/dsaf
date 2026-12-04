@@ -8581,7 +8581,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
           out += " ";
         } else {
           inToken = true;
-          out += nc;
+          out += nc === "b" ? "\\b" : nc === "0" ? "\\0" : nc;
         }
         i += 2;
         continue;
@@ -9328,7 +9328,7 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
       let arbSrc = seg;
       let mapStarts = null;
       let mapEnds = null;
-      if (isJs && /\\\\(?:x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|u\\{[0-9a-fA-F]+\\}|\\r?\\n)/.test(seg)) {
+      if (isJs && seg.includes("\\\\")) {
         let decText = "";
         mapStarts = [];
         mapEnds = [];
@@ -9353,11 +9353,10 @@ function extractTailwindClassAnalysis(remainder, styleChunksOrSurface, isMarkupS
               si += hexEsc.len;
               continue;
             }
-            decText += seg[si];
+            const nc = seg[si + 1];
+            const decCh = /[nrtfv]/.test(nc) ? " " : nc === "b" ? "\\b" : nc === "0" ? "\\0" : nc;
+            decText += decCh;
             mapStarts.push(si);
-            mapEnds.push(si + 1);
-            decText += seg[si + 1];
-            mapStarts.push(si + 1);
             mapEnds.push(si + 2);
             si += 2;
             continue;
@@ -14857,6 +14856,42 @@ export const Logo = () => (
         assert.equal(res.status, expStatus, `R108 (${label}): ${res.stdout}`);
         for (const expRe of checks) {
           assert.match(res.stdout, expRe, `R108 (${label}): expected ${expRe}, got ${res.stdout}`);
+        }
+      }
+
+      // Round 110 (Area 3: identity-escaped Tailwind utilities in maskTwInRemainder + \b/\0 controls)
+      for (const [label, fn, src, expStatus, env, checks] of [
+        [
+          "identity-escaped Tailwind arbitrary color on <svg> must be masked out of svgColors",
+          "r110-id-esc.tsx",
+          '<svg className={"bg\\-[#ff0000]"} />\n',
+          1,
+          { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_TW_ARBITRARY: "0" },
+          [/twArbitrary=1\b/, /svgColors=0\b/],
+        ],
+        [
+          "mixed identity-escaped + hex-escaped Tailwind arbitrary color on <svg>",
+          "r110-id-esc-hex.tsx",
+          '<svg className={"bg\\-[#ff0000]\\x20text-white"} />\n',
+          1,
+          { DSAF_MAX_HARDCODED_COLORS: "0", DSAF_MAX_TW_ARBITRARY: "0" },
+          [/twArbitrary=1\b/, /svgColors=0\b/],
+        ],
+        [
+          "backspace \\b escape must not trigger false positive twArbitrary",
+          "r110-esc-b.tsx",
+          '<svg className={"\\bg-[#ff0000]"} />\n',
+          0,
+          { DSAF_MAX_TW_ARBITRARY: "0" },
+          [/twArbitrary=0\b/],
+        ],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, src);
+        const res = runGate(checker, fp, env);
+        assert.equal(res.status, expStatus, `R110 (${label}): ${res.stdout}`);
+        for (const expRe of checks) {
+          assert.match(res.stdout, expRe, `R110 (${label}): expected ${expRe}, got ${res.stdout}`);
         }
       }
     }

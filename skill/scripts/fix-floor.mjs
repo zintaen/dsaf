@@ -1563,199 +1563,206 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             const applyBorderSupp = isSelectorSafeForOutlineNone.getBorderSuppression
               ? isSelectorSafeForOutlineNone.getBorderSuppression(effSel, blk)
               : {};
-            if (appOut.hasRemoval && appOut.naked && appUncovered.length > 0) {
-              const firstLn = offsetToLine(cleanComments, appBase + appOut.firstRemoval.tokIdx);
-              const anyInOutLines = appUncovered.some((u) => outLines.has(offsetToLine(cleanComments, appBase + u.tokIdx))) || outLines.has(firstLn);
-              const ignoreApplyOutline = !/(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(effSel));
+            if (appOut.hasRemoval) {
+              const allApplyRems = appOut.removals || (appOut.firstRemoval ? [appOut.firstRemoval] : []);
+              const anyApplyRemInOutLines = allApplyRems.some((r) => outLines.has(offsetToLine(cleanComments, appBase + r.tokIdx)));
               const selfSafe = isSelectorSafeForOutlineNone(effSel, blk);
-              const targetCovered = isSelectorSafeForOutlineNone(effSel, blk, { targetOnly: true });
-              const effectiveUncovered = anyInOutLines
-                ? appUncovered.filter((u) => {
-                    if (u.targetPrefixes && u.targetPrefixes.size > 0) return !targetCovered;
-                    const uCovered =
-                      selfSafe ||
-                      hasVisibleFocusIndicator(blk.body, effSel, {
-                        ignoreApplyOutline,
-                        requiredCondPrefixes: u.condPrefixes,
-                        requiredRemovalTok: u.tokStr,
-                        ...applyBorderSupp,
-                      });
-                    return !uCovered;
-                  })
-                : [];
-              if (effectiveUncovered.length > 0) {
-                const seenTargetPrefs = new Set();
-                for (const rem of effectiveUncovered) {
-                  const uLn = offsetToLine(cleanComments, appBase + rem.tokIdx);
-                  const rawTokStr = rawAppText.slice(rem.tokIdx, rem.tokIdx + rem.tokStr.length);
-                  const remInfo = splitTailwindVariants(rem.tokStr);
-                  if (remInfo.targetPrefixes.size > 0 && [...remInfo.targetPrefixes].some((tp) => tp.startsWith("["))) {
-                    unfixedAtApplyBlocks.add(blk);
-                    skipped.push({
-                      line: uLn,
-                      ruleId: "dsaf/no-outline-none-naked",
-                      reason: `arbitrary descendant/child outline removal (${rawTokStr}) — review focus ring manually`,
-                    });
-                    continue;
-                  }
-                  const hasTargetPref = remInfo.targetPrefixes.size > 0;
-                  const focusSeg = extractUnmaskedFocusSeg(rem.tokStr, rawTokStr, remInfo);
-                  const rawRingPrefix = buildOrderedFocusRingPrefix(rem.tokStr, rawTokStr, focusSeg, remInfo);
-                  const prefKey = rawRingPrefix;
-                  if (seenTargetPrefs.has(prefKey)) continue;
-                  const isFocusRule =
-                    /(?<!\\):focus(?:-visible)?(?![a-z-])/i.test(stripNotPseudo(effSel)) ||
-                    DATA_FOCUS_ATTR_RE.test(stripNotPseudo(effSel));
-                  const allApplyToks = applyMatches.flatMap((am) =>
-                    am.cleanAppText
-                      .trim()
-                      .split(/\s+/)
-                      .filter(Boolean)
-                      .map((tok) => (am.stmtImp && !/(?:^|:)!|!$/.test(tok) ? `!${tok}` : tok))
-                  );
-                  const conflictingRingTok = allApplyToks.find((tok) => {
-                    const util = getTwUtilityPart(tok).toLowerCase();
-                    const isRingKiller = /^ring(?:-|$)/i.test(util) && !/^ring-(?:offset-|inset\b)/i.test(util);
-                    const isShadowKiller = /^shadow-none$/i.test(util) || /^shadow-\[|^\[box-shadow:/i.test(util);
-                    if (!isRingKiller && !isShadowKiller) return false;
-                    if (!isInvisibleTwFocusUtility(tok)) return false;
-                    const info = splitTailwindVariants(tok);
-                    if (info.relScope && info.relScope !== remInfo.relScope) return false;
-                    const tokHasImp = /(?:^|:)!|!$/.test(tok);
-                    const isRingWidthOnly = /^ring-(?:0|\[0(?:px|rem|em)?\])$/i.test(util);
-                    if (isShadowKiller) {
-                      const killsFocus =
-                        (remInfo.focusKind !== null && info.focusKind === remInfo.focusKind) ||
-                        info.focusKind === "focus" ||
-                        info.focusKind === "focus-visible" ||
-                        (isFocusRule && info.focusKind === null) ||
-                        (info.focusKind === null && tokHasImp && !rem.isImportant);
-                      if (!killsFocus) return false;
-                    } else if (
-                      (remInfo.focusKind === null || info.focusKind !== remInfo.focusKind) &&
-                      info.focusKind !== "focus" &&
-                      info.focusKind !== "focus-visible" &&
-                      !isFocusRule &&
-                      !(info.focusKind === null && (tokHasImp || !isRingWidthOnly))
-                    ) {
-                      return false;
-                    }
-                    if (info.targetPrefixes.size !== remInfo.targetPrefixes.size || ![...info.targetPrefixes].every((x) => remInfo.targetPrefixes.has(x))) {
-                      return false;
-                    }
-                    if (info.focusTargetOrder && remInfo.focusTargetOrder && info.focusTargetOrder !== remInfo.focusTargetOrder) {
-                      return false;
-                    }
-                    const aCond = info.condPrefixes;
-                    const bCond = remInfo.condPrefixes;
-                    const negateCond = (c) => {
-                      const m = /^(__after_target_\d+:)(.+)$/.exec(c);
-                      return m ? `${m[1]}not-${m[2]}` : `not-${c}`;
-                    };
-                    if ((aCond.has("dark") && bCond.has("light")) || (aCond.has("light") && bCond.has("dark"))) return false;
-                    for (const c of aCond) {
-                      if (bCond.has(negateCond(c))) return false;
-                    }
-                    for (const c of bCond) {
-                      if (aCond.has(negateCond(c))) return false;
-                    }
-                    return true;
-                  });
-                  if (conflictingRingTok) {
-                    const conflictingIsShadow = /^(?:shadow-none|shadow-\[|\[box-shadow:)/i.test(getTwUtilityPart(conflictingRingTok));
-                    unfixedAtApplyBlocks.add(blk);
-                    skipped.push({
-                      line: uLn,
-                      ruleId: "dsaf/no-outline-none-naked",
-                      reason: `conflicting @apply focus ${conflictingIsShadow ? "shadow" : "ring"} suppression (${conflictingRingTok}) — review focus ring manually`,
-                    });
-                    continue;
-                  }
-                  const ringDesc = `${rawRingPrefix}ring-2 ${rawRingPrefix}ring-offset-2`;
-                  const ringRepl = ` ${ringDesc}`;
-                  let chosenDesc = ringDesc;
-                  let chosenRepl = ringRepl;
-                  if (!testCandidateRepl(rem, ringRepl, { checkParentCss: !hasTargetPref })) {
-                    const usesV4TrailingImp = !stmtImp && rem.isImportant && /!$/.test(rawTokStr);
-                    const impBefore = !stmtImp && rem.isImportant && !usesV4TrailingImp ? "!" : "";
-                    const impAfter = usesV4TrailingImp ? "!" : "";
-                    const outlineDesc = `${rawRingPrefix}${impBefore}outline-2${impAfter} ${rawRingPrefix}${impBefore}outline-offset-2${impAfter}`;
-                    const outlineRepl = ` ${outlineDesc}`;
-                    if (testCandidateRepl(rem, outlineRepl, { checkParentCss: !hasTargetPref })) {
-                      chosenDesc = outlineDesc;
-                      chosenRepl = outlineRepl;
-                    } else {
+              const uncoveredTokIdxs = new Set();
+              if (appOut.naked && appUncovered.length > 0) {
+                for (const u of appUncovered) uncoveredTokIdxs.add(u.tokIdx);
+                const firstLn = offsetToLine(cleanComments, appBase + appOut.firstRemoval.tokIdx);
+                const anyInOutLines = anyApplyRemInOutLines || outLines.has(firstLn);
+                const ignoreApplyOutline = !/(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(effSel));
+                const targetCovered = isSelectorSafeForOutlineNone(effSel, blk, { targetOnly: true });
+                const effectiveUncovered = anyInOutLines
+                  ? appUncovered.filter((u) => {
+                      if (u.targetPrefixes && u.targetPrefixes.size > 0) return !targetCovered;
+                      const uCovered =
+                        selfSafe ||
+                        hasVisibleFocusIndicator(blk.body, effSel, {
+                          ignoreApplyOutline,
+                          requiredCondPrefixes: u.condPrefixes,
+                          requiredRemovalTok: u.tokStr,
+                          ...applyBorderSupp,
+                        });
+                      return !uCovered;
+                    })
+                  : [];
+                if (effectiveUncovered.length > 0) {
+                  const seenTargetPrefs = new Set();
+                  for (const rem of effectiveUncovered) {
+                    const uLn = offsetToLine(cleanComments, appBase + rem.tokIdx);
+                    const rawTokStr = rawAppText.slice(rem.tokIdx, rem.tokIdx + rem.tokStr.length);
+                    const remInfo = splitTailwindVariants(rem.tokStr);
+                    if (remInfo.targetPrefixes.size > 0 && [...remInfo.targetPrefixes].some((tp) => tp.startsWith("["))) {
                       unfixedAtApplyBlocks.add(blk);
                       skipped.push({
                         line: uLn,
                         ruleId: "dsaf/no-outline-none-naked",
-                        reason: hasTargetPref
-                          ? `@apply ${rawTokStr} focus indicator would remain suppressed — review focus ring manually`
-                          : `@apply ${rawTokStr} focus indicator is suppressed by CSS declarations — review focus ring manually`,
+                        reason: `arbitrary descendant/child outline removal (${rawTokStr}) — review focus ring manually`,
                       });
                       continue;
                     }
+                    const hasTargetPref = remInfo.targetPrefixes.size > 0;
+                    const focusSeg = extractUnmaskedFocusSeg(rem.tokStr, rawTokStr, remInfo);
+                    const rawRingPrefix = buildOrderedFocusRingPrefix(rem.tokStr, rawTokStr, focusSeg, remInfo);
+                    const prefKey = rawRingPrefix;
+                    if (seenTargetPrefs.has(prefKey)) continue;
+                    const isFocusRule =
+                      /(?<!\\):focus(?:-visible)?(?![a-z-])/i.test(stripNotPseudo(effSel)) ||
+                      DATA_FOCUS_ATTR_RE.test(stripNotPseudo(effSel));
+                    const allApplyToks = applyMatches.flatMap((am) =>
+                      am.cleanAppText
+                        .trim()
+                        .split(/\s+/)
+                        .filter(Boolean)
+                        .map((tok) => (am.stmtImp && !/(?:^|:)!|!$/.test(tok) ? `!${tok}` : tok))
+                    );
+                    const conflictingRingTok = allApplyToks.find((tok) => {
+                      const util = getTwUtilityPart(tok).toLowerCase();
+                      const isRingKiller = /^ring(?:-|$)/i.test(util) && !/^ring-(?:offset-|inset\b)/i.test(util);
+                      const isShadowKiller = /^shadow-none$/i.test(util) || /^shadow-\[|^\[box-shadow:/i.test(util);
+                      if (!isRingKiller && !isShadowKiller) return false;
+                      if (!isInvisibleTwFocusUtility(tok)) return false;
+                      const info = splitTailwindVariants(tok);
+                      if (info.relScope && info.relScope !== remInfo.relScope) return false;
+                      const tokHasImp = /(?:^|:)!|!$/.test(tok);
+                      const isRingWidthOnly = /^ring-(?:0|\[0(?:px|rem|em)?\])$/i.test(util);
+                      if (isShadowKiller) {
+                        const killsFocus =
+                          (remInfo.focusKind !== null && info.focusKind === remInfo.focusKind) ||
+                          info.focusKind === "focus" ||
+                          info.focusKind === "focus-visible" ||
+                          (isFocusRule && info.focusKind === null) ||
+                          (info.focusKind === null && tokHasImp && !rem.isImportant);
+                        if (!killsFocus) return false;
+                      } else if (
+                        (remInfo.focusKind === null || info.focusKind !== remInfo.focusKind) &&
+                        info.focusKind !== "focus" &&
+                        info.focusKind !== "focus-visible" &&
+                        !isFocusRule &&
+                        !(info.focusKind === null && (tokHasImp || !isRingWidthOnly))
+                      ) {
+                        return false;
+                      }
+                      if (info.targetPrefixes.size !== remInfo.targetPrefixes.size || ![...info.targetPrefixes].every((x) => remInfo.targetPrefixes.has(x))) {
+                        return false;
+                      }
+                      if (info.focusTargetOrder && remInfo.focusTargetOrder && info.focusTargetOrder !== remInfo.focusTargetOrder) {
+                        return false;
+                      }
+                      const aCond = info.condPrefixes;
+                      const bCond = remInfo.condPrefixes;
+                      const negateCond = (c) => {
+                        const m = /^(__after_target_\d+:)(.+)$/.exec(c);
+                        return m ? `${m[1]}not-${m[2]}` : `not-${c}`;
+                      };
+                      if ((aCond.has("dark") && bCond.has("light")) || (aCond.has("light") && bCond.has("dark"))) return false;
+                      for (const c of aCond) {
+                        if (bCond.has(negateCond(c))) return false;
+                      }
+                      for (const c of bCond) {
+                        if (aCond.has(negateCond(c))) return false;
+                      }
+                      return true;
+                    });
+                    if (conflictingRingTok) {
+                      const conflictingIsShadow = /^(?:shadow-none|shadow-\[|\[box-shadow:)/i.test(getTwUtilityPart(conflictingRingTok));
+                      unfixedAtApplyBlocks.add(blk);
+                      skipped.push({
+                        line: uLn,
+                        ruleId: "dsaf/no-outline-none-naked",
+                        reason: `conflicting @apply focus ${conflictingIsShadow ? "shadow" : "ring"} suppression (${conflictingRingTok}) — review focus ring manually`,
+                      });
+                      continue;
+                    }
+                    const ringDesc = `${rawRingPrefix}ring-2 ${rawRingPrefix}ring-offset-2`;
+                    const ringRepl = ` ${ringDesc}`;
+                    let chosenDesc = ringDesc;
+                    let chosenRepl = ringRepl;
+                    if (!testCandidateRepl(rem, ringRepl, { checkParentCss: !hasTargetPref })) {
+                      const usesV4TrailingImp = !stmtImp && rem.isImportant && /!$/.test(rawTokStr);
+                      const impBefore = !stmtImp && rem.isImportant && !usesV4TrailingImp ? "!" : "";
+                      const impAfter = usesV4TrailingImp ? "!" : "";
+                      const outlineDesc = `${rawRingPrefix}${impBefore}outline-2${impAfter} ${rawRingPrefix}${impBefore}outline-offset-2${impAfter}`;
+                      const outlineRepl = ` ${outlineDesc}`;
+                      if (testCandidateRepl(rem, outlineRepl, { checkParentCss: !hasTargetPref })) {
+                        chosenDesc = outlineDesc;
+                        chosenRepl = outlineRepl;
+                      } else {
+                        unfixedAtApplyBlocks.add(blk);
+                        skipped.push({
+                          line: uLn,
+                          ruleId: "dsaf/no-outline-none-naked",
+                          reason: hasTargetPref
+                            ? `@apply ${rawTokStr} focus indicator would remain suppressed — review focus ring manually`
+                            : `@apply ${rawTokStr} focus indicator is suppressed by CSS declarations — review focus ring manually`,
+                        });
+                        continue;
+                      }
+                    }
+                    seenTargetPrefs.add(prefKey);
+                    const insertPos = appBase + rem.tokIdx + rem.tokStr.length;
+                    edits.push({
+                      start: insertPos,
+                      end: insertPos,
+                      replacement: chosenRepl,
+                      ruleId: "dsaf/no-outline-none-naked",
+                      line: uLn,
+                      summary: `Pair @apply ${rawTokStr} with ${chosenDesc}`,
+                    });
                   }
-                  seenTargetPrefs.add(prefKey);
-                  const insertPos = appBase + rem.tokIdx + rem.tokStr.length;
-                  edits.push({
-                    start: insertPos,
-                    end: insertPos,
-                    replacement: chosenRepl,
-                    ruleId: "dsaf/no-outline-none-naked",
-                    line: uLn,
-                    summary: `Pair @apply ${rawTokStr} with ${chosenDesc}`,
-                  });
                 }
               }
-            } else if (appOut.hasRemoval && !appOut.naked && appOut.firstRemoval) {
-              const selfSafe = isSelectorSafeForOutlineNone(effSel, blk);
-              const activeNonTargetRems = (appOut.removals || [appOut.firstRemoval]).filter(
-                (r) => r && !(r.targetPrefixes?.size > 0)
-              );
-              const suppressedRem = activeNonTargetRems.find(
-                (r) =>
-                  outLines.has(offsetToLine(cleanComments, appBase + r.tokIdx)) &&
-                  !selfSafe &&
-                  !hasVisibleFocusIndicator(blk.body, effSel, {
-                    ignoreApplyOutline: false,
-                    requiredCondPrefixes: r.condPrefixes,
-                    requiredRemovalTok: r.tokStr,
-                    ...applyBorderSupp,
-                  })
-              );
-              if (suppressedRem) {
-                const rem = suppressedRem;
-                const firstLn = offsetToLine(cleanComments, appBase + rem.tokIdx);
-                const rawTokStr = rawAppText.slice(rem.tokIdx, rem.tokIdx + rem.tokStr.length);
-                const remInfo = splitTailwindVariants(rem.tokStr);
-                const focusSeg = extractUnmaskedFocusSeg(rem.tokStr, rawTokStr, remInfo);
-                const rawRingPrefix = buildOrderedFocusRingPrefix(rem.tokStr, rawTokStr, focusSeg, remInfo);
-                const usesV4TrailingImp = !stmtImp && rem.isImportant && /!$/.test(rawTokStr);
-                const impBefore = !stmtImp && rem.isImportant && !usesV4TrailingImp ? "!" : "";
-                const impAfter = usesV4TrailingImp ? "!" : "";
-                const candidates = [
-                  `${rawRingPrefix}${impBefore}outline-2${impAfter} ${rawRingPrefix}${impBefore}outline-offset-2${impAfter}`,
-                  `${rawRingPrefix}ring-2 ${rawRingPrefix}ring-offset-2`,
-                ];
-                const winningDesc = candidates.find((desc) => testCandidateRepl(rem, ` ${desc}`));
-                if (winningDesc) {
-                  const insertPos = appBase + rem.tokIdx + rem.tokStr.length;
-                  edits.push({
-                    start: insertPos,
-                    end: insertPos,
-                    replacement: ` ${winningDesc}`,
-                    ruleId: "dsaf/no-outline-none-naked",
-                    line: firstLn,
-                    summary: `Pair @apply ${rawTokStr} with ${winningDesc}`,
-                  });
-                } else {
-                  unfixedAtApplyBlocks.add(blk);
-                  skipped.push({
-                    line: firstLn,
-                    ruleId: "dsaf/no-outline-none-naked",
-                    reason: `@apply ${rawTokStr} paired indicator is suppressed by CSS declarations — review focus ring manually`,
-                  });
+              if (anyApplyRemInOutLines && !selfSafe) {
+                const pairedNonTargetRems = allApplyRems.filter(
+                  (r) => r && !(r.targetPrefixes?.size > 0) && !uncoveredTokIdxs.has(r.tokIdx)
+                );
+                const suppressedRems = pairedNonTargetRems.filter(
+                  (r) =>
+                    !hasVisibleFocusIndicator(blk.body, effSel, {
+                      ignoreApplyOutline: false,
+                      requiredCondPrefixes: r.condPrefixes,
+                      requiredRemovalTok: r.tokStr,
+                      ...applyBorderSupp,
+                    })
+                );
+                const seenSuppressedPrefs = new Set();
+                for (const rem of suppressedRems) {
+                  const remLn = offsetToLine(cleanComments, appBase + rem.tokIdx);
+                  const rawTokStr = rawAppText.slice(rem.tokIdx, rem.tokIdx + rem.tokStr.length);
+                  const remInfo = splitTailwindVariants(rem.tokStr);
+                  const focusSeg = extractUnmaskedFocusSeg(rem.tokStr, rawTokStr, remInfo);
+                  const rawRingPrefix = buildOrderedFocusRingPrefix(rem.tokStr, rawTokStr, focusSeg, remInfo);
+                  const usesV4TrailingImp = !stmtImp && rem.isImportant && /!$/.test(rawTokStr);
+                  const impBefore = !stmtImp && rem.isImportant && !usesV4TrailingImp ? "!" : "";
+                  const impAfter = usesV4TrailingImp ? "!" : "";
+                  const supPrefKey = `${rawRingPrefix}|${impBefore}|${impAfter}`;
+                  if (seenSuppressedPrefs.has(supPrefKey)) continue;
+                  const candidates = [
+                    `${rawRingPrefix}${impBefore}outline-2${impAfter} ${rawRingPrefix}${impBefore}outline-offset-2${impAfter}`,
+                    `${rawRingPrefix}ring-2 ${rawRingPrefix}ring-offset-2`,
+                  ];
+                  const winningDesc = candidates.find((desc) => testCandidateRepl(rem, ` ${desc}`));
+                  if (winningDesc) {
+                    seenSuppressedPrefs.add(supPrefKey);
+                    const insertPos = appBase + rem.tokIdx + rem.tokStr.length;
+                    edits.push({
+                      start: insertPos,
+                      end: insertPos,
+                      replacement: ` ${winningDesc}`,
+                      ruleId: "dsaf/no-outline-none-naked",
+                      line: remLn,
+                      summary: `Pair @apply ${rawTokStr} with ${winningDesc}`,
+                    });
+                  } else {
+                    unfixedAtApplyBlocks.add(blk);
+                    skipped.push({
+                      line: remLn,
+                      ruleId: "dsaf/no-outline-none-naked",
+                      reason: `@apply ${rawTokStr} paired indicator is suppressed by CSS declarations — review focus ring manually`,
+                    });
+                  }
                 }
               }
             }
@@ -4738,6 +4745,55 @@ function runSelfTest() {
       assert.equal(r109FixRes.beforeFloor, 2, "R109 positive control beforeFloor must be 2");
       assert.equal(r109FixRes.afterFloor, 0, "R109 positive control afterFloor must drop to 0");
       assert.equal(r109FixRes.manualSkipped.length, 0, "R109 positive control must have no manual skips");
+    }
+
+    // R110 A3 (all CSS-suppressed @apply outline removals paired + JS identity-escaped Tailwind utilities)
+    {
+      const r110MultiSup = join(scratch, "r110-multi-sup.css");
+      writeFileSync(
+        r110MultiSup,
+        ".btn { @apply hover:outline-none focus:outline-none hover:focus-visible:ring-2 focus-visible:ring-2; box-shadow: none !important; }\n"
+      );
+      const r110MultiRes = applyFloorFixes(r110MultiSup, { dryRun: false, dsCss: false });
+      assert.equal(r110MultiRes.beforeFloor, 1, "R110 multi-suppressed beforeFloor must be 1");
+      assert.equal(r110MultiRes.afterFloor, 0, "R110 multi-suppressed afterFloor must drop to 0");
+      assert.equal(r110MultiRes.manualSkipped.length, 0, "R110 multi-suppressed must not skip");
+      const r110MultiOut = readFileSync(r110MultiSup, "utf8");
+      assert.match(r110MultiOut, /hover:focus-visible:outline-2/, "R110 multi-suppressed must pair hover removal");
+      assert.match(r110MultiOut, /(?:^|\s)focus-visible:outline-2/, "R110 multi-suppressed must pair focus removal");
+
+      const r110Mixed = join(scratch, "r110-mixed.css");
+      writeFileSync(
+        r110Mixed,
+        ".btn { @apply sm:outline-none md:outline-none sm:focus-visible:ring-2; box-shadow: none !important; }\n"
+      );
+      const r110MixedRes = applyFloorFixes(r110Mixed, { dryRun: false, dsCss: false });
+      assert.equal(r110MixedRes.beforeFloor, 1, "R110 mixed beforeFloor must be 1");
+      assert.equal(r110MixedRes.afterFloor, 0, "R110 mixed afterFloor must drop to 0");
+      assert.equal(r110MixedRes.manualSkipped.length, 0, "R110 mixed must not skip");
+      const r110MixedOut = readFileSync(r110Mixed, "utf8");
+      assert.match(r110MixedOut, /sm:focus-visible:outline-2/, "R110 mixed must pair sm CSS-suppressed removal");
+      assert.match(r110MixedOut, /md:focus-visible:outline-2/, "R110 mixed must pair md uncovered removal");
+
+      const r110Multiline = join(scratch, "r110-multiline.css");
+      writeFileSync(
+        r110Multiline,
+        ".btn {\n  @apply\n    sm:outline-none\n    md:outline-none\n    sm:focus-visible:ring-2;\n  box-shadow: none !important;\n}\n"
+      );
+      const r110MlRes = applyFloorFixes(r110Multiline, { dryRun: false, dsCss: false });
+      assert.equal(r110MlRes.beforeFloor, 1, "R110 multiline mixed beforeFloor must be 1");
+      assert.equal(r110MlRes.afterFloor, 0, "R110 multiline mixed afterFloor must drop to 0");
+      assert.equal(r110MlRes.manualSkipped.length, 0, "R110 multiline mixed must not skip");
+
+      const r110JsEsc = join(scratch, "r110-js-esc.tsx");
+      writeFileSync(
+        r110JsEsc,
+        '<div className={"transition\\-all w\\-[100vw]"} />\n<button className={"outline\\-none"} />\n'
+      );
+      const r110EscRes = applyFloorFixes(r110JsEsc, { dryRun: false, dsCss: false });
+      assert.equal(r110EscRes.beforeFloor, 3, "R110 JS identity-escaped Floor classes beforeFloor must be 3");
+      assert.equal(r110EscRes.afterFloor, 0, "R110 JS identity-escaped Floor classes afterFloor must drop to 0");
+      assert.equal(r110EscRes.manualSkipped.length, 0, "R110 JS identity-escaped Floor classes must auto-fix cleanly");
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");
