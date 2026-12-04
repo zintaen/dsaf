@@ -1531,10 +1531,13 @@ export function splitTailwindVariants(token) {
   const condPrefixes = new Set();
   const targetPrefixes = new Set();
   let isSafeNotFocusVisible = false;
+  const stripCssQuotes = (str) => String(str || "").replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, "");
+  const stripNonTrueCssQuotes = (str) =>
+    String(str || "").replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, (m) => (/^["']true["']$/i.test(m) ? m : '""'));
   const isTargetVariant = (v) => {
     if (v === "*" || v === "**") return true;
     if (!(v.startsWith("[") && v.endsWith("]"))) return false;
-    const inner = v.slice(1, -1).replace(/"[^"]*"|'[^']*'/g, "");
+    const inner = stripCssQuotes(v.slice(1, -1));
     if (inner.trimStart().startsWith("@")) return false;
     let stripped = "";
     let brDepth = 0;
@@ -1640,13 +1643,13 @@ export function splitTailwindVariants(token) {
       return true;
     }
     if (!(lv.startsWith("[") && lv.endsWith("]")) || isTargetVariant(v)) return false;
-    const body = lv.slice(1, -1);
+    const body = stripCssQuotes(lv.slice(1, -1));
     return /(?<!\\):not\(\s*:focus(?:-visible|-within)?\s*\)/i.test(body) && !/(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(body));
   };
   const isTargetNotFvGuarded = (v) => {
     const lv = v.toLowerCase();
     if (!(lv.startsWith("[") && lv.endsWith("]"))) return false;
-    const subj = extractSubjectSelector(lv.slice(1, -1).replace(/_/g, " "));
+    const subj = extractSubjectSelector(stripCssQuotes(lv.slice(1, -1)).replace(/_/g, " "));
     return /(?<!\\):not\(\s*:focus(?:-visible|-within)?\s*\)/i.test(subj) && !/(?<!\\):focus-visible(?![a-z-])/i.test(stripNotPseudo(subj));
   };
   const splitTargetInnerSuffix = (rawInner) => {
@@ -1771,7 +1774,7 @@ export function splitTailwindVariants(token) {
     } else {
       const hasRawM = /^has-(?:\[(.*)\]|\((.*)\))$/i.exec(v);
       const hasM =
-        hasRawM && /(?<!\\):focus(?:-visible|-within)?(?![a-z-])/i.test(stripNotPseudo((hasRawM[1] ?? hasRawM[2] ?? "").toLowerCase()))
+        hasRawM && /(?<!\\):focus(?:-visible|-within)?(?![a-z-])/i.test(stripNotPseudo(stripCssQuotes(hasRawM[1] ?? hasRawM[2] ?? "").toLowerCase()))
           ? hasRawM
           : null;
       const hasShorthandM = !hasM ? /^has-(focus(?:-visible|-within)?)$/i.exec(v) : null;
@@ -1816,7 +1819,7 @@ export function splitTailwindVariants(token) {
         relFocusPrefix = v;
       } else if (
         relHasArbM &&
-        /(?<!\\):focus(?:-visible|-within)?(?![a-z-])/i.test(stripNotPseudo((relHasArbM[2] ?? relHasArbM[3] ?? "").toLowerCase()))
+        /(?<!\\):focus(?:-visible|-within)?(?![a-z-])/i.test(stripNotPseudo(stripCssQuotes(relHasArbM[2] ?? relHasArbM[3] ?? "").toLowerCase()))
       ) {
         demoteHasFocusToCond();
         if (selfFocusKind) {
@@ -1849,8 +1852,8 @@ export function splitTailwindVariants(token) {
         relFocusPrefix = v;
       } else if (
         relArbM &&
-        !/(?<!\\):(?:hover|active)(?![a-zA-Z0-9_-])/i.test(stripNotPseudo(relArbM[2].toLowerCase())) &&
-        /(?<!\\):focus(?:-visible|-within)?(?![a-z-])/i.test(stripNotPseudo(relArbM[2].toLowerCase()))
+        !/(?<!\\):(?:hover|active)(?![a-zA-Z0-9_-])/i.test(stripNotPseudo(stripCssQuotes(relArbM[2].toLowerCase()))) &&
+        /(?<!\\):focus(?:-visible|-within)?(?![a-z-])/i.test(stripNotPseudo(stripCssQuotes(relArbM[2].toLowerCase())))
       ) {
         demoteHasFocusToCond();
         if (selfFocusKind) {
@@ -1859,7 +1862,7 @@ export function splitTailwindVariants(token) {
         }
         const gp = relArbM[1].toLowerCase();
         const arbRaw = relArbM[2].toLowerCase();
-        const arbNoNot = stripNotPseudo(arbRaw);
+        const arbNoNot = stripNotPseudo(stripCssQuotes(arbRaw));
         const nm = relArbM[3] ? relArbM[3].toLowerCase() : "";
         const arbHasFv = /(?<!\\):focus-visible(?![a-z-])/i.test(arbNoNot);
         const arbHasF = !arbHasFv && /(?<!\\):focus(?![a-z-])/i.test(arbNoNot);
@@ -1882,7 +1885,7 @@ export function splitTailwindVariants(token) {
         isSafeNotFocusVisible = targNotFv;
         if (!targNotFv && lv.startsWith("[") && lv.endsWith("]") && !lv.slice(1, -1).trimStart().startsWith("@")) {
           const { prefix, suffix } = splitTargetInnerSuffix(lv.slice(1, -1));
-          const sufNoNot = stripNotPseudo(suffix);
+          const sufNoNot = stripNotPseudo(stripNonTrueCssQuotes(suffix));
           const sufHasHoverOrActive = /(?<!\\):(?:hover|active)(?![a-zA-Z0-9_-])/i.test(sufNoNot);
           const sufHasFv = /(?<!\\):focus-visible(?![a-z-])/i.test(sufNoNot) || DATA_FV_ATTR_RE.test(sufNoNot);
           const sufHasF = !sufHasFv && (/(?<!\\):focus(?![a-z-])/i.test(sufNoNot) || DATA_FOCUSED_ATTR_RE.test(sufNoNot));
@@ -1905,7 +1908,7 @@ export function splitTailwindVariants(token) {
       } else if (v.startsWith("[") && v.endsWith("]") && !v.slice(1, -1).trimStart().startsWith("@")) {
         if (isNotFvVariant(v)) isSafeNotFocusVisible = true;
         const inner = lv.slice(1, -1).trim();
-        const innerNoNot = stripNotPseudo(inner);
+        const innerNoNot = stripNotPseudo(stripNonTrueCssQuotes(inner));
         const hasExt = extractTopLevelHasFocusArgs(innerNoNot);
         const outsideHasFv = /(?<!\\):focus-visible(?![a-z-])/i.test(hasExt.outsideHasStr);
         const outsideHasF = !outsideHasFv && /(?<!\\):focus(?![a-z-])/i.test(hasExt.outsideHasStr);
@@ -2204,7 +2207,9 @@ const TW_TRANS_ALL_CORE_RE = new RegExp(`^${TW_TRANS_ALL_CORE}$`, "i");
 const TW_VW_CORE_RE = new RegExp(`^${TW_VW_CORE}$`, "i");
 
 export function normalizeTwArbitraryCustomProps(core) {
-  return String(core || "").replace(/--[a-zA-Z0-9_-]+/g, "--v");
+  return String(core || "")
+    .replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g, "j")
+    .replace(/--[a-zA-Z0-9_-]+/g, "--v");
 }
 
 export function isTw100vwCore(core) {
@@ -2573,11 +2578,13 @@ function isTwOutlineRemoval(tok) {
 
 function hasArgCoversTargets(hasInner, targetPrefixes) {
   if (!hasInner || !targetPrefixes || targetPrefixes.size === 0) return false;
-  const decoded = String(hasInner).replace(/_/g, " ");
+  const decodeTwUnderscores = (str) =>
+    String(str || "").replace(/"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|_/g, (m) => (m === "_" ? " " : m));
+  const decoded = decodeTwUnderscores(hasInner);
   const hasUniversalStar = targetPrefixes.has("*") || targetPrefixes.has("**");
   const arbSubjects = [...targetPrefixes]
     .filter((tp) => tp.startsWith("[") && tp.endsWith("]"))
-    .map((tp) => extractSubjectSelector(tp.slice(1, -1).replace(/_/g, " ").replace(/^&+/, "")).toLowerCase())
+    .map((tp) => extractSubjectSelector(decodeTwUnderscores(tp.slice(1, -1)).replace(/^&+/, "")).toLowerCase())
     .filter(Boolean);
   for (const br of splitTopLevelCommas(decoded)) {
     const cleanBr = stripNotPseudo(br).trim();
@@ -2871,7 +2878,11 @@ export function findAtApplyOutlineRemovals(body) {
   if (blkApplies.length === 0) return [];
   const out = [];
   for (const { rawStmt, baseOffset } of blkApplies) {
-    const safeStmt = maskAtApplyQuotedStringsPreservingLines(maskTailwindQuotedContentPreservingLines(rawStmt, "_", false), "_");
+    const safeStmt = maskAtApplyQuotedStringsPreservingLines(
+      maskTailwindQuotedContentPreservingLines(rawStmt, "j", false, { preserveBracketQuotes: true }),
+      "j",
+      { preserveBracketQuotes: true }
+    );
     const stmtImp = /\s*!\s*important\s*$/i.test(safeStmt);
     const appNoImp = stmtImp ? safeStmt.replace(/\s*!\s*important\s*$/i, "") : safeStmt;
     for (const { tok, index } of scanTwTokensWithOffsets(appNoImp)) {
@@ -4270,7 +4281,9 @@ export function extractClassAttributes(src, options = {}) {
               const peerStr = peers
                 .map((x) =>
                   x.isJsString
-                    ? decodeJsTwEscapesPerLinePreservingLen(maskTailwindQuotedContentPreservingLines(x.content, "_", true))
+                    ? decodeJsTwEscapesPerLinePreservingLen(
+                        maskTailwindQuotedContentPreservingLines(x.content, "j", true, { preserveBracketQuotes: true })
+                      )
                     : x.content
                 )
                 .filter(Boolean)
@@ -4453,7 +4466,9 @@ export function extractClassAttributes(src, options = {}) {
   const joinSibs = (...parts) => parts.filter(Boolean).join(" ").trim();
   const maskedLitText = (x) =>
     x && x.isJsString
-      ? decodeJsTwEscapesPerLinePreservingLen(maskTailwindQuotedContentPreservingLines(x.content, "_", true))
+      ? decodeJsTwEscapesPerLinePreservingLen(
+          maskTailwindQuotedContentPreservingLines(x.content, "j", true, { preserveBracketQuotes: true })
+        )
       : x?.content || "";
 
   const emitExprLits = (exprLits, extraUncond = "") => {
@@ -4644,7 +4659,9 @@ export function extractClassAttributes(src, options = {}) {
             });
           const litText = (x) =>
             x && x.isJsString
-              ? decodeJsTwEscapesPerLinePreservingLen(maskTailwindQuotedContentPreservingLines(x.content, "_", true))
+              ? decodeJsTwEscapesPerLinePreservingLen(
+                  maskTailwindQuotedContentPreservingLines(x.content, "j", true, { preserveBracketQuotes: true })
+                )
               : x?.content || "";
           const allUncondExpr = exprGroups
             .flatMap((g) => g.lits.filter((x) => x.unconditional).map((x) => litText(x)))
@@ -5354,10 +5371,11 @@ function decodeJsTwEscapesPerLinePreservingLen(str) {
   return decodeJsTwEscapesWithMap(str).text;
 }
 
-export function maskTailwindQuotedContentPreservingLines(src, fillChar = "_", isJsString = false) {
+export function maskTailwindQuotedContentPreservingLines(src, fillChar = "j", isJsString = false, options = {}) {
   const raw = String(src || "");
   if (!raw) return raw;
-  const qFill = String(fillChar || "_")[0] || "_";
+  const qFill = String(fillChar || "j")[0] || "j";
+  const preserveBracketQuotes = Boolean(options?.preserveBracketQuotes);
   const chars = raw.split("");
   const dec = [];
   let idx = 0;
@@ -5418,7 +5436,15 @@ export function maskTailwindQuotedContentPreservingLines(src, fillChar = "_", is
         continue;
       }
       if (ch === cssQ) {
-        maskDecSpan(qStart, di + 1, qFill);
+        if (preserveBracketQuotes) {
+          for (let dk = qStart + 1; dk < di; dk++) {
+            if (dec[dk].ch !== "\n" && /[\s;`]/.test(dec[dk].ch)) {
+              maskDecSpan(dk, dk + 1, "\u001f");
+            }
+          }
+        } else {
+          maskDecSpan(qStart, di + 1, qFill);
+        }
         cssQ = null;
         qStart = -1;
       } else if (ch === "\n") {
@@ -5481,25 +5507,51 @@ export function maskTailwindQuotedContentPreservingLines(src, fillChar = "_", is
   return chars.join("");
 }
 
-export function maskAtApplyQuotedStringsPreservingLines(src, fillChar = "_") {
+export function maskAtApplyQuotedStringsPreservingLines(src, fillChar = "j", options = {}) {
   const s = String(src || "");
   if (!s) return s;
-  const qFill = String(fillChar || "_")[0] || "_";
+  const qFill = String(fillChar || "j")[0] || "j";
+  const preserveBracketQuotes = Boolean(options?.preserveBracketQuotes);
   const chars = s.split("");
+  const fillRawSpan = (start, end, chFill) => {
+    for (let p = start; p < end && p < chars.length; p++) {
+      if (chars[p] !== "\n") chars[p] = chFill;
+    }
+  };
   let brDepth = 0;
   let cssQ = null;
+  let qStart = -1;
+  let qInBracket = false;
+  let qPreSpace = -1;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (cssQ) {
-      if (ch !== "\n") chars[i] = qFill;
       if (ch === "\\" && i + 1 < s.length) {
-        if (s[i + 1] !== "\n") chars[i + 1] = qFill;
         i++;
         continue;
       }
-      if (ch === cssQ || ch === "\n") {
+      if (ch === cssQ) {
+        if (preserveBracketQuotes && qInBracket) {
+          if (qPreSpace !== -1 && chars[qPreSpace] !== "\n") chars[qPreSpace] = "\u001f";
+          for (let k = qStart + 1; k < i; k++) {
+            if (chars[k] !== "\n" && /[\s;`]/.test(chars[k])) chars[k] = "\u001f";
+          }
+        } else {
+          if (qPreSpace !== -1 && chars[qPreSpace] !== "\n") chars[qPreSpace] = qFill;
+          fillRawSpan(qStart, i + 1, qFill);
+        }
         cssQ = null;
-        if (ch === "\n") brDepth = 0;
+        qStart = -1;
+        qInBracket = false;
+        qPreSpace = -1;
+      } else if (ch === "\n") {
+        if (qPreSpace !== -1 && chars[qPreSpace] !== "\n") chars[qPreSpace] = qFill;
+        fillRawSpan(qStart, i, qFill);
+        cssQ = null;
+        qStart = -1;
+        qInBracket = false;
+        qPreSpace = -1;
+        brDepth = 0;
       }
       continue;
     }
@@ -5510,12 +5562,15 @@ export function maskAtApplyQuotedStringsPreservingLines(src, fillChar = "_") {
     } else if (ch === "]") {
       brDepth = Math.max(0, brDepth - 1);
     } else if (ch === '"' || ch === "'") {
-      if (brDepth > 0 && i > 0 && s[i - 1] === " " && (i === 1 || !/\s/.test(s[i - 2]))) {
-        chars[i - 1] = qFill;
-      }
-      chars[i] = qFill;
+      qInBracket = brDepth > 0;
+      qPreSpace = qInBracket && i > 0 && s[i - 1] === " " && (i === 1 || !/\s/.test(s[i - 2])) ? i - 1 : -1;
+      qStart = i;
       cssQ = ch;
     }
+  }
+  if (cssQ && qStart !== -1) {
+    if (qPreSpace !== -1 && chars[qPreSpace] !== "\n") chars[qPreSpace] = qFill;
+    fillRawSpan(qStart, s.length, qFill);
   }
   return chars.join("");
 }
@@ -5523,7 +5578,7 @@ export function maskAtApplyQuotedStringsPreservingLines(src, fillChar = "_") {
 export function buildTailwindScanSurfacePreservingLines(surface, isStyle = false, markupOpts = null, styleTagRanges = []) {
   const s = String(surface || "");
   const extractApplyOnlyPreservingLines = (cssStr) => {
-    const masked = maskAtApplyQuotedStringsPreservingLines(stripRawCssCommentsPreservingLines(cssStr), "_");
+    const masked = maskAtApplyQuotedStringsPreservingLines(stripRawCssCommentsPreservingLines(cssStr), "j");
     const applyOut = masked.split("").map((c) => (c === "\n" ? "\n" : " "));
     for (const st of extractAtApplyStatements(masked)) {
       for (let k = st.start; k < st.bodyEnd && k < applyOut.length; k++) {
@@ -5628,7 +5683,7 @@ export function buildTailwindScanSurfacePreservingLines(surface, isStyle = false
           typeof sp.content === "string" && sp.content.length === sp.contentEnd - sp.contentStart
             ? sp.content
             : s.slice(sp.contentStart, sp.contentEnd);
-        const maskedRaw = maskTailwindQuotedContentPreservingLines(baseTxt, "_", Boolean(sp.isJsString));
+        const maskedRaw = maskTailwindQuotedContentPreservingLines(baseTxt, "j", Boolean(sp.isJsString));
         const maskedTxt = sp.isJsString ? decodeJsTwEscapesPerLinePreservingLen(maskedRaw) : maskedRaw;
         copySlice(sp.contentStart, sp.contentEnd, maskedTxt, Boolean(sp.isJsString));
       }
@@ -5643,7 +5698,7 @@ export function buildTailwindScanSurfacePreservingLines(surface, isStyle = false
     }
     twSurface = chars.join("");
   }
-  return maskTailwindQuotedContentPreservingLines(twSurface, "_", false);
+  return maskTailwindQuotedContentPreservingLines(twSurface, "j", false);
 }
 
 export function buildDynColorRawSource(maskedSurface, commentCleanSrc, isStyle, markupCtx = null, markupOpts = null) {
@@ -6397,7 +6452,7 @@ function collectRuleBorderAndShadowFromRawBody(rawBody, options = {}) {
 
   for (const st of extractAtApplyStatements(rawStr)) {
     const appStart = st.bodyStart;
-    const rawStmt = maskAtApplyQuotedStringsPreservingLines(st.body, "_");
+    const rawStmt = maskAtApplyQuotedStringsPreservingLines(st.body, "j", { preserveBracketQuotes: true });
     const stmtImp = /\s*!\s*important\s*$/i.test(rawStmt);
     const appNoImp = stmtImp ? rawStmt.replace(/\s*!\s*important\s*$/i, "") : rawStmt;
     for (const { tok: rawTok, index: tokIdx } of scanTwTokensWithOffsets(appNoImp)) {
@@ -6593,7 +6648,7 @@ export function hasVisibleFocusIndicator(body, selector = "", options = {}) {
       ? reqRemovalInfo.focusKind
       : null;
   const condsCovered = (tokConds) => [...tokConds].every((c) => reqConds.has(c));
-  const applyMaskedBody = maskAtApplyQuotedStringsPreservingLines(rawBody, "_");
+  const applyMaskedBody = maskAtApplyQuotedStringsPreservingLines(rawBody, "j", { preserveBracketQuotes: true });
   const applyStmts = extractAtApplyStatements(applyMaskedBody);
   const events = [];
   if (applyStmts.length > 0) {
@@ -7423,7 +7478,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
     const kinds = new Set();
     const rawBody = String(b?.body || "");
     if (!/@apply\b/i.test(rawBody)) return kinds;
-    const masked = maskAtApplyQuotedStringsPreservingLines(rawBody, "_");
+    const masked = maskAtApplyQuotedStringsPreservingLines(rawBody, "j", { preserveBracketQuotes: true });
     for (const am of extractAtApplyStatements(masked)) {
       const stmt = am.body.replace(/\s*!\s*important\s*$/i, "");
       for (const { tok } of scanTwTokensWithOffsets(stmt)) {
@@ -7652,7 +7707,7 @@ export function createFocusSafetyChecker(cssBlocks, externalBlocks = []) {
       if (impFilter === "important-only" && !info.isImportant) continue;
       applyEvents.push({ offset: m.index, kind: "css", prop, info });
     }
-    const applyMaskedBody = maskAtApplyQuotedStringsPreservingLines(body, "_");
+    const applyMaskedBody = maskAtApplyQuotedStringsPreservingLines(body, "j", { preserveBracketQuotes: true });
     for (const am of extractAtApplyStatements(applyMaskedBody)) {
       const appStart = am.bodyStart;
       const rawStmt = applyMaskedBody.slice(appStart, am.bodyEnd);
@@ -9152,7 +9207,7 @@ export function scanUiContent(raw, filePath, options = {}) {
     }
 
     // Tailwind @apply utilities inside CSS/SCSS rule bodies
-    const applyMaskedBody = maskAtApplyQuotedStringsPreservingLines(String(body || ""), "_");
+    const applyMaskedBody = maskAtApplyQuotedStringsPreservingLines(String(body || ""), "j", { preserveBracketQuotes: true });
     const applyMatches = extractAtApplyStatements(applyMaskedBody).map((am) => {
       const appRelStart = am.bodyStart;
       const appText = applyMaskedBody.slice(appRelStart, am.bodyEnd);
@@ -9191,7 +9246,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             ruleId: "dsaf/no-transition-all",
             tier: "floor",
             severity: "error",
-            message: `Disallowed Tailwind \`@apply ${tok}\`; use \`transition-colors\` or \`transition-transform\`.`,
+            message: `Disallowed Tailwind \`@apply ${tok.replace(/\u001f/g, " ")}\`; use \`transition-colors\` or \`transition-transform\`.`,
           });
         } else if (isTw100vwCore(parts.core)) {
           findings.push({
@@ -9553,7 +9608,9 @@ export function scanUiContent(raw, filePath, options = {}) {
     const inTagSpan = (idx, spans) => spans.some(([ss, se]) => idx >= ss && idx < se);
     const isRealOpenTagAttrPos = (idx) => ciIsRealOpenTagAttrPos(markupCtx, idx);
     const scanTwFloorSpanWithMap = (span) => {
-      const masked = maskTailwindQuotedContentPreservingLines(span.content, "_", Boolean(span.isJsString));
+      const masked = maskTailwindQuotedContentPreservingLines(span.content, "j", Boolean(span.isJsString), {
+        preserveBracketQuotes: true,
+      });
       return span.isJsString ? decodeJsTwEscapesWithMap(masked) : { text: masked, rawStarts: null, rawEnds: null };
     };
     const scanTwFloorSpan = (span) => scanTwFloorSpanWithMap(span).text;
@@ -9605,7 +9662,9 @@ export function scanUiContent(raw, filePath, options = {}) {
     for (const attr of extractedAttrs) {
       const decMap = scanTwFloorSpanWithMap(attr);
       const maskedContent = decMap.text;
-      const maskedSiblings = maskTailwindQuotedContentPreservingLines(attr.siblingClasses || "", "_", false);
+      const maskedSiblings = maskTailwindQuotedContentPreservingLines(attr.siblingClasses || "", "j", false, {
+        preserveBracketQuotes: true,
+      });
       const twOut = analyzeTailwindOutline(maskedContent, maskedSiblings);
       if (twOut.hasRemoval && twOut.naked) {
         findings.push({
@@ -19566,6 +19625,40 @@ function runSelfTest() {
         0,
         "R111 A3: end-to-end astral content-[outline-none] must not false-positive Floor"
       );
+    }
+
+    // R112 regression tests (Area 3: quoted Tailwind arbitrary attribute variants in Floor/outline & Reflex)
+    {
+      for (const [label, src, file, expFloor, expReflex] of [
+        ['quoted attr + uncond ring', '<button className=\'[data-state="open"]:focus:outline-none focus-visible:ring-2\' />\n', "r112.tsx", 0, 0],
+        ['js-escaped quoted attr + ring', '<button className={"[data-state=\\"open\\"]:focus:outline-none focus-visible:ring-2"} />\n', "r112.tsx", 0, 0],
+        ['quoted attr space + ring', '<button className=\'[data-label="a b"]:focus:outline-none focus-visible:ring-2\' />\n', "r112.tsx", 0, 0],
+        ['quoted attr gt + ring', '<button className=\'[data-label="a>b"]:focus:outline-none focus-visible:ring-2\' />\n', "r112.tsx", 0, 0],
+        ['quoted attr underscore + ring', '<button className=\'[data-label="a_b"]:focus:outline-none focus-visible:ring-2\' />\n', "r112.tsx", 0, 0],
+        ['quoted attr escaped quote + ring', '<button className=\'[data-label="a\\"b"]:focus:outline-none focus-visible:ring-2\' />\n', "r112.tsx", 0, 0],
+        ['css @apply quoted attr + ring', '.btn { @apply [aria-expanded="true"]:focus:outline-none focus-visible:ring-2; }\n', "r112.css", 0, 0],
+        ['css @apply quoted attr semicolon/space + ring', '.btn { @apply [data-label="a; b"]:focus:outline-none focus-visible:ring-2; }\n', "r112.css", 0, 0],
+        ['same-len diff quoted val', '<button className=\'[data-state="open"]:focus:outline-none [data-state="done"]:focus-visible:ring-2\' />\n', "r112.tsx", 1, 0],
+        ['same quoted val', '<button className=\'[data-state="open"]:focus:outline-none [data-state="open"]:focus-visible:ring-2\' />\n', "r112.tsx", 0, 0],
+        ['data-[...] same-len diff quoted val', '<button className=\'data-[state="open"]:focus:outline-none data-[state="done"]:focus-visible:ring-2\' />\n', "r112.tsx", 1, 0],
+        ['[&[...]] same-len diff quoted val', '<button className=\'[&[data-state="open"]]:focus:outline-none [&[data-state="done"]]:focus-visible:ring-2\' />\n', "r112.tsx", 1, 0],
+        ['cn() diff quoted val', '<button className={cn(\'[data-state="open"]:focus:outline-none\', \'[data-state="done"]:focus-visible:ring-2\')} />\n', "r112.tsx", 1, 0],
+        ['cn() same quoted val', '<button className={cn(\'[data-state="open"]:focus:outline-none\', \'[data-state="open"]:focus-visible:ring-2\')} />\n', "r112.tsx", 0, 0],
+        ['css @apply diff quoted val', '.btn { @apply [data-state="open"]:focus:outline-none [data-state="done"]:focus-visible:ring-2; }\n', "r112.css", 1, 0],
+        ['[&[data-focus-visible="true"]] paired', '<button className=\'[&[data-focus-visible="true"]]:outline-none [&[data-focus-visible="true"]]:ring-2\' />\n', "r112.tsx", 0, 0],
+        ['data-[focus-visible="true"] paired', '<button className=\'data-[focus-visible="true"]:outline-none data-[focus-visible="true"]:ring-2\' />\n', "r112.tsx", 0, 0],
+        ['data-[focus-visible="false"] rejected', '<button className=\'data-[focus-visible="false"]:outline-none data-[focus-visible="false"]:ring-2\' />\n', "r112.tsx", 1, 0],
+        ['spoofed quoted :focus-visible', '<button className=\'[data-msg=":focus-visible"]:ring-2 outline-none\' />\n', "r112.tsx", 1, 0],
+        ['spoofed quoted :not(:focus-visible)', '<button className=\'[data-msg=":not(:focus-visible)"]:outline-none\' />\n', "r112.tsx", 1, 0],
+        ['spoofed quoted [data-focus-visible=true]', '<button className=\'[data-msg="[data-focus-visible=true]"]:ring-2 outline-none\' />\n', "r112.tsx", 1, 0],
+        ['real descendant quoted attr flagged', '<button className=\'[&_a[data-state="open"]]:focus:outline-none focus-visible:ring-2\' />\n', "r112.tsx", 1, 0],
+        ['real child quoted attr flagged', '<button className=\'[&>a[data-state="open"]]:focus:outline-none focus-visible:ring-2\' />\n', "r112.tsx", 1, 0],
+        ['core attr() quotes & url() color negative', '<div className=\'transition-[attr(data-x,"all")] w-[attr(data-x,"100vw")] bg-[url("https://x/#ff0000")]\' />\n', "r112.tsx", 0, 0],
+      ]) {
+        const res = scanUiContent(src, file, { tier: "all" });
+        assert.equal(res.counts.floor, expFloor, `R112 A3 (${label}) floor mismatch`);
+        assert.equal(res.counts.reflex, expReflex, `R112 A3 (${label}) reflex mismatch`);
+      }
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

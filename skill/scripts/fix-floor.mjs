@@ -1429,7 +1429,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
           const sanAppText = st.body;
           const appBase = bodyOffset + st.bodyStart;
           const rawAppText = raw.slice(appBase, appBase + sanAppText.length);
-          const appText = maskAtApplyQuotedStringsPreservingLines(sanAppText, "_");
+          const appText = maskAtApplyQuotedStringsPreservingLines(sanAppText, "j", { preserveBracketQuotes: true });
           const stmtImp = /\s*!\s*important\s*$/i.test(appText);
           const cleanAppText = stmtImp ? appText.replace(/\s*!\s*important\s*$/i, "") : appText;
           return {
@@ -1530,22 +1530,14 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             const appUncovered = appOut.uncovered || (appOut.firstRemoval ? [appOut.firstRemoval] : []);
             const appRelStart = appBase - bodyOffset;
             const appRelEnd = appRelStart + sanAppText.length;
-            const testCandidateRepl = (remItem, replStr, { checkParentCss = true } = {}) => {
+            const testCandidateRepl = (remItem, sanReplStr, { checkParentCss = true } = {}) => {
               const insOff = remItem.tokIdx + remItem.tokStr.length;
-              const maskedReplStr = slice.isJsxStyle
-                ? maskTailwindQuotedContentPreservingLines(replStr, "_", true)
-                : maskAtApplyQuotedStringsPreservingLines(replStr, "_");
+              const maskedReplStr = maskAtApplyQuotedStringsPreservingLines(sanReplStr, "j", { preserveBracketQuotes: true });
               const candAppText = cleanAppText.slice(0, insOff) + maskedReplStr + cleanAppText.slice(insOff);
               const candOut = analyzeTailwindOutline(candAppText, afterApplyText, prevApplyText, { forceMainImportant: stmtImp });
               if (candOut.uncovered.some((u) => u.tokIdx === remItem.tokIdx)) return false;
               if (!checkParentCss) return true;
-              const candStmt =
-                sanAppText.slice(0, insOff) +
-                maskAtApplyQuotedStringsPreservingLines(
-                  slice.isJsxStyle ? normalizeJsCssQuoteEscapesPreservingOffsets(replStr) : replStr,
-                  "_"
-                ) +
-                sanAppText.slice(insOff);
+              const candStmt = sanAppText.slice(0, insOff) + maskedReplStr + sanAppText.slice(insOff);
               const candBody = String(blk.body || "").slice(0, appRelStart) + candStmt + String(blk.body || "").slice(appRelEnd);
               const candBlk = { ...blk, body: candBody, _origBlk: blk };
               const candBorderSupp = isSelectorSafeForOutlineNone.getBorderSuppression
@@ -1593,6 +1585,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                   for (const rem of effectiveUncovered) {
                     const uLn = offsetToLine(cleanComments, appBase + rem.tokIdx);
                     const rawTokStr = rawAppText.slice(rem.tokIdx, rem.tokIdx + rem.tokStr.length);
+                    const sanTokStr = sanAppText.slice(rem.tokIdx, rem.tokIdx + rem.tokStr.length);
                     const remInfo = splitTailwindVariants(rem.tokStr);
                     if (remInfo.targetPrefixes.size > 0 && [...remInfo.targetPrefixes].some((tp) => tp.startsWith("["))) {
                       unfixedAtApplyBlocks.add(blk);
@@ -1606,6 +1599,8 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                     const hasTargetPref = remInfo.targetPrefixes.size > 0;
                     const focusSeg = extractUnmaskedFocusSeg(rem.tokStr, rawTokStr, remInfo);
                     const rawRingPrefix = buildOrderedFocusRingPrefix(rem.tokStr, rawTokStr, focusSeg, remInfo);
+                    const sanFocusSeg = extractUnmaskedFocusSeg(rem.tokStr, sanTokStr, remInfo);
+                    const sanRingPrefix = buildOrderedFocusRingPrefix(rem.tokStr, sanTokStr, sanFocusSeg, remInfo);
                     const prefKey = rawRingPrefix;
                     if (seenTargetPrefs.has(prefKey)) continue;
                     const isFocusRule =
@@ -1672,21 +1667,23 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                       skipped.push({
                         line: uLn,
                         ruleId: "dsaf/no-outline-none-naked",
-                        reason: `conflicting @apply focus ${conflictingIsShadow ? "shadow" : "ring"} suppression (${conflictingRingTok}) — review focus ring manually`,
+                        reason: `conflicting @apply focus ${conflictingIsShadow ? "shadow" : "ring"} suppression (${conflictingRingTok.replace(/\u001f/g, " ")}) — review focus ring manually`,
                       });
                       continue;
                     }
                     const ringDesc = `${rawRingPrefix}ring-2 ${rawRingPrefix}ring-offset-2`;
                     const ringRepl = ` ${ringDesc}`;
+                    const sanRingRepl = ` ${sanRingPrefix}ring-2 ${sanRingPrefix}ring-offset-2`;
                     let chosenDesc = ringDesc;
                     let chosenRepl = ringRepl;
-                    if (!testCandidateRepl(rem, ringRepl, { checkParentCss: !hasTargetPref })) {
+                    if (!testCandidateRepl(rem, sanRingRepl, { checkParentCss: !hasTargetPref })) {
                       const usesV4TrailingImp = !stmtImp && rem.isImportant && /!$/.test(rawTokStr);
                       const impBefore = !stmtImp && rem.isImportant && !usesV4TrailingImp ? "!" : "";
                       const impAfter = usesV4TrailingImp ? "!" : "";
                       const outlineDesc = `${rawRingPrefix}${impBefore}outline-2${impAfter} ${rawRingPrefix}${impBefore}outline-offset-2${impAfter}`;
                       const outlineRepl = ` ${outlineDesc}`;
-                      if (testCandidateRepl(rem, outlineRepl, { checkParentCss: !hasTargetPref })) {
+                      const sanOutlineRepl = ` ${sanRingPrefix}${impBefore}outline-2${impAfter} ${sanRingPrefix}${impBefore}outline-offset-2${impAfter}`;
+                      if (testCandidateRepl(rem, sanOutlineRepl, { checkParentCss: !hasTargetPref })) {
                         chosenDesc = outlineDesc;
                         chosenRepl = outlineRepl;
                       } else {
@@ -1731,20 +1728,30 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
                 for (const rem of suppressedRems) {
                   const remLn = offsetToLine(cleanComments, appBase + rem.tokIdx);
                   const rawTokStr = rawAppText.slice(rem.tokIdx, rem.tokIdx + rem.tokStr.length);
+                  const sanTokStr = sanAppText.slice(rem.tokIdx, rem.tokIdx + rem.tokStr.length);
                   const remInfo = splitTailwindVariants(rem.tokStr);
                   const focusSeg = extractUnmaskedFocusSeg(rem.tokStr, rawTokStr, remInfo);
                   const rawRingPrefix = buildOrderedFocusRingPrefix(rem.tokStr, rawTokStr, focusSeg, remInfo);
+                  const sanFocusSeg = extractUnmaskedFocusSeg(rem.tokStr, sanTokStr, remInfo);
+                  const sanRingPrefix = buildOrderedFocusRingPrefix(rem.tokStr, sanTokStr, sanFocusSeg, remInfo);
                   const usesV4TrailingImp = !stmtImp && rem.isImportant && /!$/.test(rawTokStr);
                   const impBefore = !stmtImp && rem.isImportant && !usesV4TrailingImp ? "!" : "";
                   const impAfter = usesV4TrailingImp ? "!" : "";
                   const supPrefKey = `${rawRingPrefix}|${impBefore}|${impAfter}`;
                   if (seenSuppressedPrefs.has(supPrefKey)) continue;
                   const candidates = [
-                    `${rawRingPrefix}${impBefore}outline-2${impAfter} ${rawRingPrefix}${impBefore}outline-offset-2${impAfter}`,
-                    `${rawRingPrefix}ring-2 ${rawRingPrefix}ring-offset-2`,
+                    {
+                      raw: `${rawRingPrefix}${impBefore}outline-2${impAfter} ${rawRingPrefix}${impBefore}outline-offset-2${impAfter}`,
+                      san: `${sanRingPrefix}${impBefore}outline-2${impAfter} ${sanRingPrefix}${impBefore}outline-offset-2${impAfter}`,
+                    },
+                    {
+                      raw: `${rawRingPrefix}ring-2 ${rawRingPrefix}ring-offset-2`,
+                      san: `${sanRingPrefix}ring-2 ${sanRingPrefix}ring-offset-2`,
+                    },
                   ];
-                  const winningDesc = candidates.find((desc) => testCandidateRepl(rem, ` ${desc}`));
-                  if (winningDesc) {
+                  const winningCand = candidates.find((cand) => testCandidateRepl(rem, ` ${cand.san}`));
+                  if (winningCand) {
+                    const winningDesc = winningCand.raw;
                     seenSuppressedPrefs.add(supPrefKey);
                     const insertPos = appBase + rem.tokIdx + rem.tokStr.length;
                     edits.push({
@@ -1790,7 +1797,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
 
   if (!isStyle) {
     const decodeTwSpan = (content, isJsString) => {
-      const masked = maskTailwindQuotedContentPreservingLines(content, "_", Boolean(isJsString));
+      const masked = maskTailwindQuotedContentPreservingLines(content, "j", Boolean(isJsString), { preserveBracketQuotes: true });
       return isJsString ? decodeJsTwEscapesWithMap(masked) : { text: masked, rawStarts: null, rawEnds: null };
     };
     const mapDecRange = (decMap, decStart, decEnd) => {
@@ -1897,7 +1904,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
       for (const attr of extractTailwindClassSpans(nonStyleClean, { ...markupOpts, includeAllCvaArgs: true })) {
         const decMap = decodeTwSpan(attr.content, attr.isJsString);
         const maskedContent = decMap.text;
-        const maskedSiblings = maskTailwindQuotedContentPreservingLines(attr.siblingClasses || "", "_", false);
+        const maskedSiblings = maskTailwindQuotedContentPreservingLines(attr.siblingClasses || "", "j", false, { preserveBracketQuotes: true });
         const twOut = analyzeTailwindOutline(maskedContent, maskedSiblings);
         const twUncovered = twOut.uncovered || (twOut.firstRemoval ? [twOut.firstRemoval] : []);
         if (!twOut.hasRemoval || !twOut.naked || twUncovered.length === 0) continue;
@@ -1988,7 +1995,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
             skipped.push({
               line: ln,
               ruleId: "dsaf/no-outline-none-naked",
-              reason: `conflicting focus ${conflictingIsShadow ? "shadow" : "ring"} suppression (${conflictingRingTok}) — review focus ring manually`,
+              reason: `conflicting focus ${conflictingIsShadow ? "shadow" : "ring"} suppression (${conflictingRingTok.replace(/\u001f/g, " ")}) — review focus ring manually`,
             });
             continue;
           }
@@ -4794,6 +4801,66 @@ function runSelfTest() {
       assert.equal(r110EscRes.beforeFloor, 3, "R110 JS identity-escaped Floor classes beforeFloor must be 3");
       assert.equal(r110EscRes.afterFloor, 0, "R110 JS identity-escaped Floor classes afterFloor must drop to 0");
       assert.equal(r110EscRes.manualSkipped.length, 0, "R110 JS identity-escaped Floor classes must auto-fix cleanly");
+    }
+
+    // R112 regression tests (Area 3: quoted Tailwind arbitrary attribute variants auto-remediation)
+    {
+      const r112Dir = join(scratch, "r112-quoted-tw");
+      mkdirSync(r112Dir, { recursive: true });
+
+      const r112Tsx = join(r112Dir, "Quoted.tsx");
+      writeFileSync(r112Tsx, '<button className=\'[data-state="open"]:focus:outline-none\' />\n');
+      const r112TsxRes = applyFloorFixes(r112Tsx, { dryRun: false, dsCss: false });
+      assert.equal(r112TsxRes.beforeFloor, 1, "R112 Quoted.tsx beforeFloor must be 1");
+      assert.equal(r112TsxRes.afterFloor, 0, "R112 Quoted.tsx afterFloor must be 0");
+      assert.equal(r112TsxRes.manualSkipped.length, 0, "R112 Quoted.tsx must not skip");
+      const r112TsxOut = readFileSync(r112Tsx, "utf8");
+      assert.ok(r112TsxOut.includes('[data-state="open"]:focus-visible:ring-2'), "R112 Quoted.tsx must preserve quoted variant");
+      assert.equal(r112TsxOut.includes("\u001f") || r112TsxOut.includes("______"), false, "R112 Quoted.tsx must not leak mask chars");
+
+      const r112Css = join(r112Dir, "quoted.css");
+      writeFileSync(r112Css, '.btn { @apply [data-state="open"]:focus:outline-none; }\n');
+      const r112CssRes = applyFloorFixes(r112Css, { dryRun: false, dsCss: false });
+      assert.equal(r112CssRes.beforeFloor, 1, "R112 quoted.css beforeFloor must be 1");
+      assert.equal(r112CssRes.afterFloor, 0, "R112 quoted.css afterFloor must be 0");
+      assert.equal(r112CssRes.manualSkipped.length, 0, "R112 quoted.css must not skip");
+      assert.ok(readFileSync(r112Css, "utf8").includes('[data-state="open"]:focus-visible:ring-2'), "R112 quoted.css must preserve quoted variant");
+
+      const r112SpTsx = join(r112Dir, "quoted-space.tsx");
+      writeFileSync(r112SpTsx, '<button className=\'[data-label="a b"]:focus:outline-none\' />\n');
+      const r112SpTsxRes = applyFloorFixes(r112SpTsx, { dryRun: false, dsCss: false });
+      assert.equal(r112SpTsxRes.beforeFloor, 1);
+      assert.equal(r112SpTsxRes.afterFloor, 0);
+      assert.equal(r112SpTsxRes.manualSkipped.length, 0);
+      const r112SpTsxOut = readFileSync(r112SpTsx, "utf8");
+      assert.ok(r112SpTsxOut.includes('[data-label="a b"]:focus-visible:ring-2'), "R112 quoted-space.tsx must preserve real space");
+      assert.equal(r112SpTsxOut.includes("\u001f"), false);
+
+      const r112SpCss = join(r112Dir, "quoted-space.css");
+      writeFileSync(r112SpCss, '.btn { @apply [data-label="a b"]:focus:outline-none; }\n');
+      const r112SpCssRes = applyFloorFixes(r112SpCss, { dryRun: false, dsCss: false });
+      assert.equal(r112SpCssRes.beforeFloor, 1);
+      assert.equal(r112SpCssRes.afterFloor, 0);
+      assert.equal(r112SpCssRes.manualSkipped.length, 0);
+      const r112SpCssOut = readFileSync(r112SpCss, "utf8");
+      assert.ok(r112SpCssOut.includes('[data-label="a b"]:focus-visible:ring-2'), "R112 quoted-space.css must preserve real space");
+      assert.equal(r112SpCssOut.includes("\u001f"), false);
+
+      const r112JsEsc = join(r112Dir, "quoted-js-esc.tsx");
+      writeFileSync(r112JsEsc, '<button className={"[data-state=\\"open\\"]:focus:outline-none"} />\n');
+      const r112JsEscRes = applyFloorFixes(r112JsEsc, { dryRun: false, dsCss: false });
+      assert.equal(r112JsEscRes.beforeFloor, 1);
+      assert.equal(r112JsEscRes.afterFloor, 0);
+      assert.equal(r112JsEscRes.manualSkipped.length, 0);
+      assert.ok(readFileSync(r112JsEsc, "utf8").includes('[data-state=\\"open\\"]:focus-visible:ring-2'), "R112 quoted-js-esc.tsx must preserve escaped quotes");
+
+      const r112Desc = join(r112Dir, "quoted-desc.tsx");
+      writeFileSync(r112Desc, '<button className=\'[&_a[data-state="open"]]:focus:outline-none\' />\n');
+      const r112DescRes = applyFloorFixes(r112Desc, { dryRun: false, dsCss: false });
+      assert.equal(r112DescRes.beforeFloor, 1);
+      assert.equal(r112DescRes.afterFloor, 1);
+      assert.equal(r112DescRes.manualSkipped.length, 1);
+      assert.match(r112DescRes.manualSkipped[0].reason, /arbitrary descendant\/child outline removal/);
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");
