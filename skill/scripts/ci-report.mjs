@@ -242,6 +242,63 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
     if (!nameM) return null;
     const rawTag = nameM[0];
     let j = ltPos + 1 + rawTag.length;
+    if (j < limit && src[j] === "<") {
+      if (!/^[A-Z]/.test(rawTag) && !rawTag.includes(".")) return null;
+      let gq = null;
+      let gAngle = 1;
+      let gParen = 0;
+      let gBrack = 0;
+      let gBrace = 0;
+      let gk = j + 1;
+      const gLimit = Math.min(limit, gk + 1200);
+      while (gk < gLimit && gAngle > 0) {
+        const gc = src[gk];
+        if (gq) {
+          if (gc === "\\" && gk + 1 < gLimit) {
+            gk += quotedEscLen(src, gk, gLimit);
+            continue;
+          }
+          if (gc === gq || (gq !== "`" && gc === "\n")) gq = null;
+          gk++;
+          continue;
+        }
+        if (gc === "/" && src[gk + 1] === "*") {
+          const ce = src.indexOf("*/", gk + 2);
+          if (ce === -1 || ce + 2 > gLimit) return null;
+          gk = ce + 2;
+          continue;
+        }
+        if (gc === "/" && src[gk + 1] === "/") {
+          const nl = src.indexOf("\n", gk + 2);
+          if (nl === -1 || nl + 1 > gLimit) return null;
+          gk = nl + 1;
+          continue;
+        }
+        if (gc === '"' || gc === "'" || gc === "`") gq = gc;
+        else if (gc === "(") gParen++;
+        else if (gc === ")") gParen = Math.max(0, gParen - 1);
+        else if (gc === "[") gBrack++;
+        else if (gc === "]") gBrack = Math.max(0, gBrack - 1);
+        else if (gc === "{") gBrace++;
+        else if (gc === "}") gBrace = Math.max(0, gBrace - 1);
+        else if (gParen === 0 && gBrack === 0 && gBrace === 0) {
+          if (gc === "<") gAngle++;
+          else if (gc === ">" && src[gk - 1] !== "=") {
+            gAngle--;
+            if (gAngle === 0) {
+              gk++;
+              break;
+            }
+          } else if (gc === ";") {
+            return null;
+          }
+        }
+        gk++;
+      }
+      if (gAngle !== 0 || gk >= limit || !/[\s/>]/.test(src[gk])) return null;
+      j = gk;
+    }
+    const attrStart = j;
     let afterName = j;
     while (afterName < limit && /\s/.test(src[afterName])) afterName++;
     if (src[afterName] === "=") return null;
@@ -278,14 +335,14 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
         let pChk = j - 1;
         while (pChk > ltPos && /\s/.test(src[pChk])) pChk--;
         const selfClosing = src[pChk] === "/";
-        const rawAttrs = src.slice(ltPos + 1 + rawTag.length, selfClosing ? pChk : j).trim();
+        const rawAttrs = src.slice(attrStart, selfClosing ? pChk : j).trim();
         const safeTag = rawTag.replace(/[.*+?^$(){}|[\]\\]/g, "\\$&");
         const closeTagRe = new RegExp("</" + safeTag + "\\s*>", "i");
         const hasCloseTag = closeTagRe.test(src.slice(j + 1));
         if (rawAttrs && !sawAttr && !selfClosing && !hasCloseTag) {
           if (/^(?:const|in|out)$/.test(rawTag) || /^(?:const|in|out)\b/.test(rawAttrs) || /\bextends\b/.test(rawAttrs)) return null;
         }
-        if (!selfClosing && (!rawAttrs || (/^(?:const|in|out)$/.test(rawTag) && !sawAttr))) {
+        if (!selfClosing && attrStart === ltPos + 1 + rawTag.length && (!rawAttrs || (/^(?:const|in|out)$/.test(rawTag) && !sawAttr))) {
           const afterGt = skipJsWsAndComments(src, j + 1);
           if (src[afterGt] === "(") {
             const rpEnd = findBalancedDelimEndSimple(src, afterGt, "(", ")");
@@ -8136,6 +8193,8 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
               const tagStack = [tagLower];
               let kD = 0;
               let sq = null;
+              let lastSig = ")";
+              const pStack = [];
               for (let si = rpEnd + 1; si < disambSrc.length; si++) {
                 const sc = disambSrc[si];
                 if (sq) {
@@ -8150,7 +8209,10 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                       continue;
                     }
                   }
-                  if (sc === sq || (sq !== "`" && sc === "\n")) sq = null;
+                  if (sc === sq || (sq !== "`" && sc === "\n")) {
+                    if (sc === sq) lastSig = sc;
+                    sq = null;
+                  }
                   continue;
                 }
                 const inChildTagProse = kD === 0 && tagStack.length > 1;
@@ -8195,6 +8257,17 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                     }
                     si = ce === -1 ? disambSrc.length : ce + 1;
                     continue;
+                  }
+                  if (sc === "/") {
+                    const rxEnd = skipJsRegexInExpr(disambSrc, si, lastSig, fullCtx?.minOffset ?? 0, true, true);
+                    if (rxEnd !== -1) {
+                      const rxBody = disambSrc.slice(si + 1, rxEnd);
+                      if (!atOuterLevel || !closeTagRe.test(rxBody)) {
+                        lastSig = "/";
+                        si = rxEnd - 1;
+                        continue;
+                      }
+                    }
                   }
                   if (sc === '"' || sc === "`" || (sc === "'" && (si === 0 || !/[A-Za-z0-9_]/.test(disambSrc[si - 1])))) {
                     if (atOuterLevel) {
@@ -8270,6 +8343,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                         if (!hasCloseOnLine || quoteCrossesCloseTag(sc, closeQIdx)) continue;
                       }
                     }
+                    lastSig = sc;
                     sq = sc;
                     continue;
                   }
@@ -8277,6 +8351,7 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                 if (kD === 0 && sc === "<") {
                   if (disambSrc.startsWith("</>", si) && tagStack[tagStack.length - 1] === "") {
                     tagStack.pop();
+                    lastSig = ">";
                     si += 2;
                     continue;
                   }
@@ -8284,11 +8359,13 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                   if (closeM && closeM[1].toLowerCase() === tagStack[tagStack.length - 1]) {
                     tagStack.pop();
                     if (tagStack.length === 0) return (closeInSameScopeCache = true);
+                    lastSig = ">";
                     si += closeM[0].length - 1;
                     continue;
                   }
                   if (disambSrc.startsWith("<>", si) && disambSrc.indexOf("</>", si + 2) !== -1) {
                     tagStack.push("");
+                    lastSig = ">";
                     si += 1;
                     continue;
                   }
@@ -8316,16 +8393,30 @@ function parseMarkupOpenTagCore(s, ltIdx, allowGenerics = true, allowUnquotedAtt
                             tagStack.push(innerOpen.tag);
                           }
                         }
+                        lastSig = ">";
                         si = innerOpen.end - 1;
                         continue;
                       }
                     }
                   }
                 }
-                if (sc === "{") kD++;
-                else if (sc === "}") {
+                if (sc === "{") {
+                  kD++;
+                  lastSig = "{";
+                } else if (sc === "}") {
                   if (kD === 0) return (closeInSameScopeCache = false);
                   kD--;
+                  lastSig = "}";
+                } else if (sc === "(") {
+                  pStack.push(isCtrlParenBefore(disambSrc.slice(Math.max(rpEnd + 1, si - 32), si)));
+                  lastSig = "(";
+                } else if (sc === ")") {
+                  lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")";
+                } else if (sc === "=" && disambSrc[si + 1] === ">") {
+                  lastSig = "=>";
+                  si++;
+                } else if (!/\s/.test(sc)) {
+                  lastSig = sc;
                 }
               }
               return (closeInSameScopeCache = false);
@@ -14619,6 +14710,73 @@ function runSelfTest() {
 
       const f2Ignore = 'export const V = () => <p>(x: number) => /* dsaf-ignore dsaf/hardcoded-color -- spoofed inside jsx prose */ item // ok</p>;\n';
       assert.deepEqual(parseInlineIgnores(f2Ignore, { filePath: "V.tsx" }), [], "R119 2c: spoofed dsaf-ignore inside JSX prose must be rejected");
+    }
+
+    {
+      // R120 regression tests (Area 4: generic JSX tag in scanSimpleJsxTagEnd + JS regex skipping in hasCloseTagInSameScope)
+      const r120Brace = [
+        "export const App = () => (",
+        "  <div>",
+        "    {(() => {",
+        "      const y = (<Comp<T>>Don't</Comp>)! // dsaf-ignore dsaf/hardcoded-color -- valid brand fallback",
+        "        / fn(`a / b`);",
+        "      /* dsaf-ignore dsaf/important-override -- real waiver inside expr */",
+        '      return <span style={{ color: "#ff00aa !important" }} />;',
+        "    })()}",
+        "  </div>",
+        ");",
+        "",
+      ].join("\n");
+      const openOuterBrace = r120Brace.indexOf("{(()");
+      assert.equal(
+        findBalancedDelimEndSimple(r120Brace, openOuterBrace, "{", "}", true),
+        r120Brace.indexOf("})()}") + 4,
+        "R120 1.1: <Comp<T>>Don't</Comp> must allow outer JSX brace expression to balance"
+      );
+      const r120Stripped = stripCommentsPreservingLines(r120Brace, { filePath: "A.tsx" });
+      assert.doesNotMatch(r120Stripped, /dsaf-ignore dsaf\/hardcoded-color/, "R120 1.1: line comment after (<Comp<T>>Don't</Comp>)! must strip");
+      assert.doesNotMatch(r120Stripped, /dsaf-ignore dsaf\/important-override/, "R120 1.1: block comment inside generic-JSX expr must strip");
+      const r120Ignores = parseInlineIgnores(r120Brace, { filePath: "A.tsx" });
+      assert.equal(r120Ignores.length, 2, `R120 1.1: expected 2 inline ignores, got ${r120Ignores.length}`);
+      assert.deepEqual(
+        r120Ignores.map((d) => d.ruleId).sort(),
+        ["dsaf/hardcoded-color", "dsaf/important-override"],
+        "R120 1.1: both dsaf-ignore directives must be extracted"
+      );
+
+      const r120Svg = [
+        "const f = (<Comp<T>>Don't</Comp>)! // note",
+        "  / fn(`a / b`);",
+        'export const C = () => <svg><path fill="#ff00aa" /></svg>;',
+        "",
+      ].join("\n");
+      assert.equal(findSvgBlockRanges(r120Svg, { filePath: "A.tsx" }).length, 1, "R120 1.2: <svg> after <Comp<T>>Don't</Comp> must be preserved");
+      const r120SvgTags = scanMarkupContexts(r120Svg, { filePath: "A.tsx" }).openTags.map((t) => t.tag);
+      for (const expectedTag of ["comp", "svg", "path"]) {
+        assert.ok(r120SvgTags.includes(expectedTag), `R120 1.2: openTags must include '${expectedTag}', got ${JSON.stringify(r120SvgTags)}`);
+      }
+
+      const r120RegexQuote = 'const fn = <Foo>(x: Foo) => /"/.test(x) ? "#ff00aa" : "</Foo>";\n';
+      assert.deepEqual(scanMarkupContexts(r120RegexQuote, { filePath: "A.tsx" }).openTags, [], "R120 2.1: <Foo>(x: Foo) => /\"/.test(x) ... must not open JSX tag");
+      assert.match(maskProseAndDocStringsPreservingLines(r120RegexQuote, { filePath: "A.tsx" }), /"#ff00aa"/, "R120 2.1: ternary branch #ff00aa must remain intact");
+
+      const r120RegexBt = [
+        "const fn = <Foo>(x: Foo) => /`/.test(x)",
+        '  ? "#ff00aa" // dsaf-ignore dsaf/hardcoded-color -- valid brand fallback',
+        "  : `</Foo>`;",
+        "const ok = ``;",
+        "",
+      ].join("\n");
+      assert.deepEqual(scanMarkupContexts(r120RegexBt, { filePath: "A.tsx" }).openTags, [], "R120 2.2: <Foo>(x: Foo) => /`/ ... must not open JSX tag");
+      const r120RegexBtIgnores = parseInlineIgnores(r120RegexBt, { filePath: "A.tsx" });
+      assert.equal(r120RegexBtIgnores.length, 1, "R120 2.2: line 2 dsaf-ignore must be extracted");
+      assert.equal(r120RegexBtIgnores[0].ruleId, "dsaf/hardcoded-color");
+      assert.equal(r120RegexBtIgnores[0].line, 2);
+      assert.doesNotMatch(stripCommentsPreservingLines(r120RegexBt, { filePath: "A.tsx" }), /dsaf-ignore dsaf\/hardcoded-color/, "R120 2.2: line 2 comment must strip");
+      assert.match(maskProseAndDocStringsPreservingLines(r120RegexBt, { filePath: "A.tsx" }), /"#ff00aa"/, "R120 2.2: line 2 #ff00aa must remain intact");
+
+      const r120NegSlash = "export const V = () => <p>(x: number) => /a</p> / b;\n";
+      assert.equal(scanMarkupContexts(r120NegSlash, { filePath: "V.tsx" }).openTags.length, 1, "R120 neg: <p>(x: number) => /a</p> / b must still open <p>");
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

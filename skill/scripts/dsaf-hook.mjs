@@ -11247,7 +11247,8 @@ export function scanUiContent(raw, filePath, options = {}) {
             }
             if (nestedSpans.length > 0) {
               const isCond = /^@(?:media|supports|container|document|scope)\b/i.test(rawSel) && !/^@media\s+(?:all|screen)\s*$/i.test(rawSel);
-              const baseConds = isCond ? [...conds, rawSel.replace(/\s+/g, " ").toLowerCase()] : conds;
+              const condWithSpread = ent.isCondEntry ? [...conds, `__dsaf_cond_spread_${ent.ownerObjId ?? ent.rhsStart}`] : conds;
+              const baseConds = isCond ? [...condWithSpread, rawSel.replace(/\s+/g, " ").toLowerCase()] : condWithSpread;
               const nextSel = rawSel.startsWith("@") ? selectorPath : resolveNestedSelector(selectorPath || ".dsaf-styled-root", rawSel);
               for (const sp of nestedSpans) {
                 const branchConds = sp.isCondBranch ? [...baseConds, `__dsaf_cond_branch_${sp.start}`] : baseConds;
@@ -11278,15 +11279,16 @@ export function scanUiContent(raw, filePath, options = {}) {
           if (kebabProp.startsWith("border")) return classifyBorderDecl(kebabProp, rawValStr).state === "visible";
           return hasVisibleFocusIndicator(`${kebabProp}: ${rawValStr};`, "", { treatAsFocusSelector: true });
         };
-        const objNodeToCssBody = (decls) =>
+        const objNodeToCssBody = (decls, allowedCondOwnerId = null) =>
           decls
             .filter((d) => !(d.skipInvisibleOutline && normalizeOutlineCssProp(d.key)))
             .map((d) => {
               const kebab = d.key.replace(/([a-z0-9])([A-Z])/g, "$1-$2").toLowerCase();
               const outlineCssProp = normalizeOutlineCssProp(d.key);
               const vals = extractJsStyleValuesUnwrapped(d.rhs, d.rhsStart, outlineCssProp, { forCssBody: true });
+              const isCondSpreadDecl = Boolean(d.isCondEntry) && (allowedCondOwnerId == null || d.ownerObjId !== allowedCondOwnerId);
               if (FOCUS_PROP_SET.has(kebab) || FOCUS_BORDER_PROP_RE.test(kebab)) {
-                if (vals.hasConditionalFalsy) {
+                if (vals.hasConditionalFalsy || isCondSpreadDecl) {
                   if (kebab.startsWith("outline")) {
                     const badBranch = vals.values.find((v) => !isVisFocusPropVal(kebab, v.val));
                     return badBranch ? `${kebab}: ${badBranch.val};` : "";
@@ -11315,7 +11317,7 @@ export function scanUiContent(raw, filePath, options = {}) {
           inKeyframes: node.inKeyframes,
           inStartingStyle: false,
         }));
-        return { nodes, objBlocks, nestedStyledCalls };
+        return { nodes, objBlocks, nestedStyledCalls, objNodeToCssBody };
       };
       const emitCssInJsObjectGroupFindings = (group, safetyBlocks) => {
         const safeFromTree = createFocusSafetyChecker(
@@ -11342,8 +11344,12 @@ export function scanUiContent(raw, filePath, options = {}) {
                 if ((ent.skipInvisibleOutline || (item.focusBranch === "unfocused" && condHasVisibleOutline)) && classifyOutlineDecl(cssProp, item.val).state === "invisible") continue;
                 const info = classifyOutlineDecl(cssProp, item.val);
                 if (info.state === "invisible") {
+                  const entSelfBody =
+                    ent.isCondEntry && ent.ownerObjId != null && typeof group.objNodeToCssBody === "function"
+                      ? group.objNodeToCssBody(node.decls, ent.ownerObjId)
+                      : selfBody;
                   const borderSupp = safeFromTree.getBorderSuppression ? safeFromTree.getBorderSuppression(node.selector, blkObj) : {};
-                  if (hasVisibleFocusIndicator(selfBody, node.selector, borderSupp) || safeFromTree(node.selector, blkObj)) continue;
+                  if (hasVisibleFocusIndicator(entSelfBody, node.selector, borderSupp) || safeFromTree(node.selector, blkObj)) continue;
                   findings.push({
                     file: filePath,
                     line: offsetToLine(cleanComments, item.offset),
@@ -20024,6 +20030,48 @@ function runSelfTest() {
       ]) {
         const res = scanUiContent(src, "r117-tpl-neg.tsx", { tier: "floor" });
         assert.ok(res.counts.floor >= 1, `R117 (${label}): expected floor >= 1, got ${res.counts.floor}`);
+      }
+    }
+
+    {
+      // R120 regression tests (CSS-in-JS conditional spread nested selector blocks & declarations)
+      for (const [label, src] of [
+        [
+          "S1: conditional && nested &:focus-visible must not cover unconditional &:focus",
+          'const S1 = styled.button({ "&:focus": { outline: "none" }, ...(cond && { "&:focus-visible": { outline: "2px solid blue" } }) });\n',
+        ],
+        [
+          "S2: ternary spread nested &:focus-visible must not cover unconditional &:focus",
+          'const S2 = styled.button({ "&:focus": { outline: "none" }, ...(cond ? { "&:focus-visible": { outline: "2px solid blue" } } : {}) });\n',
+        ],
+        [
+          "S3: conditional && boxShadow inside &:focus-visible must not cover unconditional &:focus",
+          'const S3 = styled.button({ "&:focus": { outline: "none" }, "&:focus-visible": { ...(cond && { boxShadow: "0 0 0 2px blue" }) } });\n',
+        ],
+        [
+          "S4: ternary spread outline inside &:focus-visible must not cover unconditional &:focus",
+          'const S4 = styled.button({ "&:focus": { outline: "none" }, "&:focus-visible": { ...(cond ? { outline: "2px solid blue" } : {}) } });\n',
+        ],
+        [
+          "S5: conditional && boxShadow sibling inside same &:focus-visible must not cover unconditional outline: none",
+          'const S5 = styled.button({ "&:focus-visible": { outline: "none", ...(cond && { boxShadow: "0 0 0 2px blue" }) } });\n',
+        ],
+      ]) {
+        const res = scanUiContent(src, "r120-cond-spread-neg.tsx", { tier: "floor" });
+        assert.ok(res.counts.floor >= 1, `R120 (${label}): expected floor >= 1, got ${res.counts.floor}`);
+      }
+      for (const [label, src] of [
+        [
+          "Ok1: &:focus and &:focus-visible inside same conditional spread object cover each other",
+          'const Ok1 = styled.button({ ...(cond && { "&:focus": { outline: "none" }, "&:focus-visible": { outline: "2px solid blue" } }) });\n',
+        ],
+        [
+          "Ok2: outline: none and boxShadow inside same conditional spread object cover each other",
+          'const Ok2 = styled.button({ "&:focus-visible": { ...(cond && { outline: "none", boxShadow: "0 0 0 2px blue" }) } });\n',
+        ],
+      ]) {
+        const res = scanUiContent(src, "r120-cond-spread-pos.tsx", { tier: "floor" });
+        assert.equal(res.counts.floor, 0, `R120 (${label}): expected floor=0, got ${JSON.stringify(res.active)}`);
       }
     }
 
