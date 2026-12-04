@@ -330,14 +330,13 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
   let q = null;
   let lastSig = "";
   const pStack = [];
-  const tplBraceStack = [];
-  const jsxStack = [];
+  const stack = [];
   const pushJsxOpenTag = (openRes) => {
     if (!openRes.selfClosing && !(openRes.isLower && VOID_HTML_TAGS.has(openRes.tagLower))) {
       let afterOpen = openRes.end + 1;
       while (afterOpen < lineEnd && /\s/.test(str[afterOpen])) afterOpen++;
       const isRawStyleTag = openRes.tagLower === "style" && str[afterOpen] !== "{";
-      jsxStack.push({ kind: "jsx", tag: openRes.tagLower, rawText: isRawStyleTag });
+      stack.push({ kind: "jsx", tag: openRes.tagLower, rawText: isRawStyleTag });
     }
     lastSig = ">";
   };
@@ -349,7 +348,7 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
         continue;
       }
       if (q === "`" && ch === "$" && k + 1 < lineEnd && str[k + 1] === "{") {
-        tplBraceStack.push(0);
+        stack.push({ kind: "tpl", braceDepth: 0 });
         q = null;
         lastSig = "{";
         k++;
@@ -361,27 +360,10 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
       }
       continue;
     }
-    if (tplBraceStack.length > 0) {
-      if (ch === "{") {
-        tplBraceStack[tplBraceStack.length - 1]++;
-        lastSig = "{";
-        continue;
-      }
-      if (ch === "}") {
-        if (tplBraceStack[tplBraceStack.length - 1] === 0) {
-          tplBraceStack.pop();
-          q = "`";
-          continue;
-        }
-        tplBraceStack[tplBraceStack.length - 1]--;
-        lastSig = "}";
-        continue;
-      }
-    }
-    if (jsxStack.length > 0 && jsxStack[jsxStack.length - 1].kind === "jsx") {
-      const topJsx = jsxStack[jsxStack.length - 1];
-      if (!topJsx.rawText && ch === "{") {
-        jsxStack.push({ kind: "expr", braceDepth: 0 });
+    const top = stack.length > 0 ? stack[stack.length - 1] : null;
+    if (top && top.kind === "jsx") {
+      if (!top.rawText && ch === "{") {
+        stack.push({ kind: "expr", braceDepth: 0 });
         lastSig = "{";
         continue;
       }
@@ -390,14 +372,14 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
           const closeM = /^<\/\s*([A-Za-z][A-Za-z0-9_.:-]*)?\s*>/.exec(str.slice(k, Math.min(lineEnd, k + 80)));
           if (closeM) {
             const ct = (closeM[1] || "").toLowerCase();
-            if (!topJsx.rawText) {
+            if (!top.rawText) {
               if (!ct) {
-                if (topJsx.kind === "jsx") jsxStack.pop();
+                stack.pop();
               } else {
-                for (let sIdx = jsxStack.length - 1; sIdx >= 0; sIdx--) {
-                  if (jsxStack[sIdx].kind !== "jsx") break;
-                  if (jsxStack[sIdx].tag === ct) {
-                    jsxStack.length = sIdx;
+                for (let sIdx = stack.length - 1; sIdx >= 0; sIdx--) {
+                  if (stack[sIdx].kind !== "jsx") break;
+                  if (stack[sIdx].tag === ct) {
+                    stack.length = sIdx;
                     break;
                   }
                 }
@@ -406,17 +388,17 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
               k += closeM[0].length - 1;
               continue;
             }
-            if (ct === topJsx.tag) {
-              jsxStack.pop();
+            if (ct === top.tag) {
+              stack.pop();
               lastSig = ">";
               k += closeM[0].length - 1;
               continue;
             }
           }
         }
-        if (topJsx.rawText) continue;
+        if (top.rawText) continue;
         if (str[k + 1] === ">") {
-          jsxStack.push({ kind: "jsx", tag: "", rawText: false });
+          stack.push({ kind: "jsx", tag: "", rawText: false });
           lastSig = ">";
           k++;
           continue;
@@ -432,19 +414,23 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
       }
       continue;
     }
-    if (tplBraceStack.length === 0 && jsxStack.length > 0 && jsxStack[jsxStack.length - 1].kind === "expr") {
+    if (top && (top.kind === "tpl" || top.kind === "expr")) {
       if (ch === "{") {
-        jsxStack[jsxStack.length - 1].braceDepth++;
+        top.braceDepth++;
         lastSig = "{";
         continue;
       }
       if (ch === "}") {
-        if (jsxStack[jsxStack.length - 1].braceDepth === 0) {
-          jsxStack.pop();
+        if (top.braceDepth === 0) {
+          stack.pop();
+          if (top.kind === "tpl") {
+            q = "`";
+            continue;
+          }
           lastSig = "}";
           continue;
         }
-        jsxStack[jsxStack.length - 1].braceDepth--;
+        top.braceDepth--;
         lastSig = "}";
         continue;
       }
@@ -457,7 +443,7 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
         /(?:^|[^\w$])(?:return|throw|case|yield|await|else|do)\s*$/.test(str.slice(Math.max(scanStart, k - 16), k));
       if (canJsxHere) {
         if (str[k + 1] === ">") {
-          jsxStack.push({ kind: "jsx", tag: "", rawText: false });
+          stack.push({ kind: "jsx", tag: "", rawText: false });
           lastSig = ">";
           k++;
           continue;
@@ -3803,6 +3789,16 @@ function isInsideOpenMarkupChildren(ctx, fullSrc = null, baseOffset = 0) {
       i++;
       continue;
     }
+    if (ch === "/" && s[i + 1] === "/") {
+      const nl = s.indexOf("\n", i + 2);
+      i = nl === -1 ? s.length : nl + 1;
+      continue;
+    }
+    if (ch === "/" && s[i + 1] === "*") {
+      const ce = s.indexOf("*/", i + 2);
+      i = ce === -1 ? s.length : ce + 2;
+      continue;
+    }
     if (ch === "/") {
       const reEnd = skipJsRegexInExpr(s, i, lastSig, 0);
       if (reEnd !== -1) {
@@ -3954,21 +3950,40 @@ export function findSvelteStyleDirectives(src) {
 
 export function endsWithGenericTaggedTemplate(src, backtickIdx) {
   const s = String(src || "");
-  let gk = backtickIdx - 1;
-  while (gk >= 0 && /[ \t\r\n]/.test(s[gk])) gk--;
-  if (gk < 0 || s[gk] !== ">" || s[gk - 1] === "=" || s[gk - 1] === "/") return false;
+  let gk = skipWsAndJsCommentsBack(s, backtickIdx - 1, Math.max(0, backtickIdx - 2000), false);
+  const isClosedBlockCmtBeforeGt =
+    gk >= 4 && s[gk - 1] === "/" && s[gk - 2] === "*" && s.lastIndexOf("/*", gk - 4) !== -1;
+  if (gk < 0 || s[gk] !== ">" || s[gk - 1] === "=" || (s[gk - 1] === "/" && !isClosedBlockCmtBeforeGt)) return false;
   gk--;
   let angle = 1;
   let brace = 0;
   let paren = 0;
   let brack = 0;
   let gnl = 0;
+  let checkedLineStart = -1;
   while (gk >= 0 && angle > 0) {
+    const curLineStart = s.lastIndexOf("\n", gk) + 1;
+    if (curLineStart !== checkedLineStart) {
+      checkedLineStart = curLineStart;
+      const lc = findLineCommentStartOnLine(s, curLineStart, gk + 1, Math.max(0, curLineStart - 800), false);
+      if (lc !== -1) {
+        gk = lc - 1;
+        continue;
+      }
+    }
     const gc = s[gk];
     if (gc === "\n") {
       gnl++;
       if (gnl > 40) return false;
       gk--;
+      continue;
+    }
+    if (gc === "/" && gk >= 3 && s[gk - 1] === "*") {
+      const openIdx = s.lastIndexOf("/*", gk - 3);
+      if (openIdx === -1) return false;
+      gnl += (s.slice(openIdx, gk + 1).match(/\n/g) || []).length;
+      if (gnl > 40) return false;
+      gk = openIdx - 1;
       continue;
     }
     if (gc === "`") {
@@ -4056,8 +4071,8 @@ export function endsWithGenericTaggedTemplate(src, backtickIdx) {
     gk--;
   }
   if (angle !== 0 || gk < 1 || s[gk] !== "<" || s[gk + 1] === "/") return false;
-  const bk = gk - 1;
-  if (!/[A-Za-z0-9_$)\]]/.test(s[bk])) return false;
+  const bk = skipWsAndJsCommentsBack(s, gk - 1, Math.max(0, gk - 2000), false);
+  if (bk < 0 || !/[A-Za-z0-9_$)\]]/.test(s[bk])) return false;
   let idS = bk;
   while (idS > 0 && /[A-Za-z0-9_$]/.test(s[idS - 1])) idS--;
   const ident = s.slice(idS, bk + 1);
@@ -14457,6 +14472,60 @@ function runSelfTest() {
         ],
         "R116: // dsaf-ignore directives inside styled and <style jsx> must target next CSS line"
       );
+    }
+
+    // R117 regression tests (Area 4: generic comments, unified tpl/JSX stack in findLineCommentStartOnLine, comments in isInsideOpenMarkupChildren)
+    {
+      const r117Gen = 'const Title = styled.h1<Props /* ) */>`color: "#112233";`;\n';
+      const r117GenBt = r117Gen.indexOf("`");
+      assert.equal(endsWithGenericTaggedTemplate(r117Gen, r117GenBt), true, "R117: endsWithGenericTaggedTemplate must skip /* ) */ comment");
+      assert.equal(canStartJsTemplateLiteral(r117Gen, r117GenBt), true, "R117: canStartJsTemplateLiteral must skip /* ) */ comment in generic");
+      assert.deepEqual(
+        scanMarkupContexts(r117Gen, { filePath: "A.tsx" }).jsStringSpans.map(([a, b]) => r117Gen.slice(a, b)),
+        ['`color: "#112233";`'],
+        "R117: generic /* ) */ must span full template literal rather than inner quoted string"
+      );
+
+      const r117MultiGen = [
+        "const Card = styled.div<",
+        "  Props // )",
+        "  /* > // ) */",
+        "> /* tail */ `color: #112233;`;",
+        "",
+      ].join("\n");
+      assert.equal(endsWithGenericTaggedTemplate(r117MultiGen, r117MultiGen.indexOf("`")), true, "R117: multiline generic with // ) and /* > // ) */ must resolve");
+
+      const r117Astro = [
+        "---",
+        "const Box = styled.div<Props /* ) */>`",
+        "---",
+        "`;",
+        "// dsaf-ignore dsaf/hardcoded-color -- real frontmatter waiver",
+        'const c = "#ff00aa";',
+        "---",
+        "<div>Hello</div>",
+        "",
+      ].join("\n");
+      assert.equal(parseInlineIgnores(r117Astro, { filePath: "Page.astro" }).length, 1, "R117: Astro frontmatter waiver after generic /* ) */ template must parse");
+      assert.doesNotMatch(stripCommentsPreservingLines(r117Astro, { filePath: "Page.astro" }), /real frontmatter waiver/);
+
+      const r117TplJsx = 'const x = `a ${<div>{"}"}</div>}` + (y)! // note\n  / fn("a / `");\nconst c = "#ff00aa";\n';
+      const r117TplCtx = scanMarkupContexts(r117TplJsx, { filePath: "A.tsx" });
+      assert.ok(r117TplCtx.jsStringSpans.some(([a, b]) => r117TplJsx.slice(a, b) === '"#ff00aa"'), "R117: ${<div>{\"}\"}</div>} must not corrupt trailing string spans");
+      const r117BalExpr = '{const x = `a ${<div>{"}"}</div>}` + (y)! // note\n  / fn("a / }");}';
+      assert.equal(findBalancedDelimEndSimple(r117BalExpr, 0, "{", "}", true), r117BalExpr.length - 1, "R117: findBalancedDelimEndSimple must match outer }");
+      const r117SvgSrc = 'const x = `a ${<div>{"}"}</div>}` + (y)! // note\n  / fn("a / `");\nconst Icon = () => <svg><path fill="#ff00aa" /></svg>;\n';
+      assert.equal(findSvgBlockRanges(r117SvgSrc, { filePath: "A.tsx" }).length, 1, "R117: trailing <svg> after ${<div>{\"}\"}</div>} must be preserved");
+
+      for (const [label, src] of [
+        ["line comment <Box /> // <div>", "const a = <Box />;\n// <div>\nconst s = `hello`;\n"],
+        ["JSX brace comment {/* <span> */}", "const el = <div>{/* <span> */}<span /></div>;\nconst s = `hello`;\n"],
+        ["inline block comment /* <span> */", "<div data-x={() => { /* <span> */ return `hello`; }} />\n"],
+      ]) {
+        assert.equal(canStartJsTemplateLiteral(src, src.indexOf("`")), true, `R117 (${label}): expected true`);
+      }
+      const r117InChild = "const el = <div>hello `world`</div>;\n";
+      assert.equal(canStartJsTemplateLiteral(r117InChild, r117InChild.indexOf("`")), false, "R117 neg: backtick inside open JSX children must return false");
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

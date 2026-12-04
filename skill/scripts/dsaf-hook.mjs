@@ -11339,7 +11339,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             if (cssProp && !node.inKeyframes) {
               const { values, condHasVisibleOutline } = extractJsStyleValuesUnwrapped(nonStyleClean.slice(ent.rhsStart, ent.rhsEnd), ent.rhsStart, cssProp);
               for (const item of values) {
-                if ((ent.skipInvisibleOutline || (item.underCond && condHasVisibleOutline)) && classifyOutlineDecl(cssProp, item.val).state === "invisible") continue;
+                if ((ent.skipInvisibleOutline || (item.focusBranch === "unfocused" && condHasVisibleOutline)) && classifyOutlineDecl(cssProp, item.val).state === "invisible") continue;
                 const info = classifyOutlineDecl(cssProp, item.val);
                 if (info.state === "invisible") {
                   const borderSupp = safeFromTree.getBorderSuppression ? safeFromTree.getBorderSuppression(node.selector, blkObj) : {};
@@ -11608,6 +11608,14 @@ export function scanUiContent(raw, filePath, options = {}) {
             const staticInvOutline = Boolean(cssOutlineProp) && classifyOutlineDecl(cssOutlineProp, staticPlaceholderVal).state === "invisible";
             for (const { expr, offset } of unwrapStyledInterpolationExpr(rawExpr, meta.es + 2)) {
               const { values, condHasVisibleOutline } = extractJsStyleExprValues(expr, offset, cssOutlineProp);
+              const effectiveCondHasVisibleOutline =
+                condHasVisibleOutline ||
+                (Boolean(cssOutlineProp) &&
+                  values.some(
+                    (v) =>
+                      v.focusBranch === "focused" &&
+                      classifyOutlineDecl(cssOutlineProp, `${staticPrefix}${v.val}${staticSuffix}`).state === "visible"
+                  ));
               for (const item of values) {
                 const composedVal = `${staticPrefix}${item.val}${staticSuffix}`;
                 if (isTransProp) {
@@ -11646,7 +11654,7 @@ export function scanUiContent(raw, filePath, options = {}) {
                     });
                   }
                 } else if (cssOutlineProp && !staticInvOutline) {
-                  if (item.focusBranch === "unfocused" && condHasVisibleOutline && classifyOutlineDecl(cssOutlineProp, composedVal).state === "invisible") {
+                  if (item.focusBranch === "unfocused" && effectiveCondHasVisibleOutline && classifyOutlineDecl(cssOutlineProp, composedVal).state === "invisible") {
                     continue;
                   }
                   if (classifyOutlineDecl(cssOutlineProp, composedVal).state === "invisible") {
@@ -19949,6 +19957,74 @@ function runSelfTest() {
       const sUrlProto = 'import styled from "styled-components";\nconst B = styled.button`\n  background: url(//cdn.example.com/a.png);\n  color: #112233;\n`;\n';
       const rUrl2 = scanUiContent(sUrlProto, "r116-url2.tsx", { tier: "all" });
       assert.equal(rUrl2.counts.reflex, 1, `R116 url(//...) negative must still flag color`);
+    }
+
+    // R117 regression tests (Area 3: CSS-in-JS object mixed outline conditionals & composed template outline conditionals)
+    {
+      for (const [label, src] of [
+        [
+          "styled.div object mixed focus + non-focus outline none",
+          'const B = styled.div(({ isFocused, noRing }) => ({ outline: isFocused ? (noRing ? "none" : "2px solid blue") : "0" }));\n',
+        ],
+        [
+          "css() object mixed focus + non-focus outline none",
+          'const c = css({ outline: !isFocused ? "0" : (noRing ? "none" : "2px solid blue") });\n',
+        ],
+        [
+          "JSX sx mixed non-focus + focus outline none",
+          'export const X = ({ noFocus, isFocused }: any) => <button sx={{ outline: noFocus ? "none" : (isFocused ? "2px solid blue" : "0") }} />;\n',
+        ],
+        [
+          "JSX css mixed focus + non-focus outline none",
+          'export const Y = ({ noRing, isFocused }: any) => <button css={{ outline: isFocused ? (noRing ? "none" : "2px solid blue") : "0" }} />;\n',
+        ],
+      ]) {
+        const res = scanUiContent(src, "r117.tsx", { tier: "floor" });
+        assert.ok(res.counts.floor >= 1, `R117 (${label}): expected floor >= 1, got ${res.counts.floor}`);
+      }
+
+      const r117ObjOk = scanUiContent(
+        'const Ok = styled.div(({ isFocused }) => ({ outline: isFocused ? "2px solid blue" : "none" }));\n',
+        "r117-ok.tsx",
+        { tier: "floor" }
+      );
+      assert.equal(r117ObjOk.counts.floor, 0, `R117 styled.div object positive toggle must pass: ${JSON.stringify(r117ObjOk.active)}`);
+
+      for (const [label, src] of [
+        [
+          "styled.button template outline: 2px solid ${isFocused ? blue : transparent}",
+          'const Btn = styled.button`outline: 2px solid ${({ isFocused }) => (isFocused ? "blue" : "transparent")};`;\n',
+        ],
+        [
+          "styled.button template outline: ${isFocused ? 2px : 0} solid blue",
+          'const Btn = styled.button`outline: ${({ isFocused }) => (isFocused ? "2px" : "0")} solid blue;`;\n',
+        ],
+        [
+          "css template outline: 2px solid ${isFocused ? blue : transparent}",
+          'const cls = css`outline: 2px solid ${isFocused ? "blue" : "transparent"};`;\n',
+        ],
+        [
+          "JSX style={`outline: 2px solid ${isFocused ? blue : transparent}`}",
+          'export const Z = ({ isFocused }: any) => <button style={`outline: 2px solid ${isFocused ? "blue" : "transparent"}`} />;\n',
+        ],
+      ]) {
+        const res = scanUiContent(src, "r117-tpl.tsx", { tier: "floor" });
+        assert.equal(res.counts.floor, 0, `R117 (${label}): expected floor=0, got ${JSON.stringify(res.active)}`);
+      }
+
+      for (const [label, src] of [
+        [
+          "neg: styled.button template mixed focused transparent branch",
+          'const Bad1 = styled.button`outline: 2px solid ${isFocused ? (noRing ? "transparent" : "blue") : "transparent"};`;\n',
+        ],
+        [
+          "neg: styled.button template always transparent",
+          'const Bad2 = styled.button`outline: 2px solid ${isFocused ? "transparent" : "transparent"};`;\n',
+        ],
+      ]) {
+        const res = scanUiContent(src, "r117-tpl-neg.tsx", { tier: "floor" });
+        assert.ok(res.counts.floor >= 1, `R117 (${label}): expected floor >= 1, got ${res.counts.floor}`);
+      }
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");
