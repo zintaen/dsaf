@@ -6914,10 +6914,11 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
           return { chunks: [{ css: expr.slice(1, -1), fromTpl: true, lineDelta: baseDelta, collectCssWaivers: true }], cssWaivers: [] };
         }
         if (isSingleQuotedJsLit(expr)) {
-          return { chunks: [{ css: decodeSingleQuotedJsLit(expr), fromTpl: false, lineDelta: baseDelta, collectCssWaivers: false }], cssWaivers: [] };
+          return { chunks: [{ css: decodeSingleQuotedJsLit(expr), fromTpl: false, lineDelta: baseDelta, collectCssWaivers: true }], cssWaivers: [] };
         }
         const cssWaivers = [];
-        const dChunks = extractJsStringChunks(expr, true, null, true, { preserveRawTemplates: true, allowRawLitWaivers: false });
+        const onDangerCssChunk = (rc, cc, ld) => cssWaivers.push({ rawCss: rc, cssCmts: cc, lineDelta: baseDelta + ld });
+        const dChunks = extractJsStringChunks(expr, true, onDangerCssChunk, true, { preserveRawTemplates: true, allowRawLitWaivers: true });
         return dChunks.length > 0
           ? { chunks: dChunks.map((ch) => ({ css: ch.text, fromTpl: Boolean(ch.isRawTpl), lineDelta: baseDelta + ch.lineDelta, collectCssWaivers: Boolean(ch.isRawTpl && ch.allowTplWaiver) })), cssWaivers }
           : null;
@@ -6978,6 +6979,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
     if (!closeInfo) continue;
     let inner = raw.slice(bodyStart, closeInfo.closeStart);
     let fromTpl = false;
+    let collectSingleLitWaiver = false;
     let chunkBaseLine = lineAtSrc(raw, bodyStart);
     let handledCustomChunks = false;
     if (isJsxStyleExpr) {
@@ -6994,6 +6996,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
           const qPos = Math.max(bodyStart, raw.indexOf(unwrapped[0], bodyStart));
           inner = decodeSingleQuotedJsLit(unwrapped);
           chunkBaseLine = lineAtSrc(raw, qPos);
+          collectSingleLitWaiver = true;
         } else {
           const openBracePos = raw.indexOf("{", bodyStart);
           const closeBracePos = raw.lastIndexOf("}", closeInfo.closeStart);
@@ -7003,7 +7006,8 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
             const exprCmts = [];
             const exprClean = stripComments(exprSlice, false, true, true, allowJsxInFile, (k, s0, e0, t0) => exprCmts.push({ kind: k, start: s0, end: e0, text: t0 }), 0);
             if (exprCmts.length > 0) mergeWaivedFromCss(exprSlice, exprCmts, exprBaseLine);
-            for (const ch of extractJsStringChunks(exprClean, true, null, true, { preserveRawTemplates: true, allowRawLitWaivers: false, allowJsx: allowJsxInFile })) {
+            const onExprCssChunk = (rc, cc, ld) => mergeWaivedFromCss(rc, cc, exprBaseLine + ld);
+            for (const ch of extractJsStringChunks(exprClean, true, onExprCssChunk, true, { preserveRawTemplates: true, allowRawLitWaivers: true, allowJsx: allowJsxInFile })) {
               const chLine = exprBaseLine + ch.lineDelta;
               pushStyleTagCss(ch.text, isScssTag, Boolean(ch.isRawTpl), chLine, Boolean(ch.isRawTpl && ch.allowTplWaiver));
             }
@@ -7024,7 +7028,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
         handledCustomChunks = true;
       }
     }
-    if (!handledCustomChunks) pushStyleTagCss(inner, isScssTag, fromTpl, chunkBaseLine, fromTpl);
+    if (!handledCustomChunks) pushStyleTagCss(inner, isScssTag, fromTpl, chunkBaseLine, fromTpl || collectSingleLitWaiver);
     maskRange(chars, osm.index, closeInfo.closeEnd);
     openStyleRe.lastIndex = closeInfo.closeEnd;
   }
@@ -7502,12 +7506,13 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
       const callBaseLine = lineAtSrc(afterStyleTags, argStart);
       const cleanedCall = stripComments(callInner, false, true, true, allowJsxInFile);
       const cleanedCallNoId = maskHexSelectorKeys(stripCssCustomPropDefs(cleanedCall, true, true, allowJsxInFile));
+      const onCallCssChunk = (rc, cc, ld) => mergeWaivedFromCss(rc, cc, callBaseLine + ld);
       for (const ch of extractJsStringChunks(
         cleanedCallNoId,
         true,
-        null,
+        onCallCssChunk,
         true,
-        { preserveRawTemplates: true, allowRawLitWaivers: false, allowObjPropTemplates: true, allowJsx: allowJsxInFile }
+        { preserveRawTemplates: true, allowRawLitWaivers: true, allowObjPropTemplates: true, allowJsx: allowJsxInFile }
       )) {
         const chLine = callBaseLine + ch.lineDelta;
         if (ch.isRawTpl) {
@@ -7605,7 +7610,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
           ? stripCssCustomPropDefs(stripSvelteCssPropDecls(cleanedAttrJs), true, true, allowJsxInFile)
           : stripCssCustomPropDefs(cleanedAttrJs, true, true, allowJsxInFile);
       const onAttrCssChunk = (rawCss, cssCmts, ld) => mergeWaivedFromCss(rawCss, cssCmts, attrBaseLine + ld);
-      for (const ch of extractJsStringChunks(maskHexSelectorKeys(strippedStyle), true, onAttrCssChunk, true, { preserveRawTemplates: true, allowRawLitWaivers: false, allowObjPropTemplates: true, allowJsx: allowJsxInFile })) {
+      for (const ch of extractJsStringChunks(maskHexSelectorKeys(strippedStyle), true, onAttrCssChunk, true, { preserveRawTemplates: true, allowRawLitWaivers: true, allowObjPropTemplates: true, allowJsx: allowJsxInFile })) {
         const chLine = attrBaseLine + ch.lineDelta;
         if (ch.isRawTpl) {
           const tplCmtsAttr = [];
@@ -7765,7 +7770,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
           const onDirCssChunk = (rawCss, cssCmts, ld) => mergeWaivedFromCss(rawCss, cssCmts, dirValBaseLine + ld);
           const dirChunks = extractJsStringChunks(dirClean, true, onDirCssChunk, true, {
             preserveRawTemplates: true,
-            allowRawLitWaivers: false,
+            allowRawLitWaivers: true,
             allowObjPropTemplates: true,
           });
           let emittedImp = false;
@@ -7864,7 +7869,7 @@ function extractStyleRegions(raw, isSvelte = false, isMarkupSfc = false, ext = "
     }
     if (isBoundObj) {
       const onBoundCssChunk = (rawCss, cssCmts, ld) => mergeWaivedFromCss(rawCss, cssCmts, attrBaseLine + ld);
-      for (const ch of extractJsStringChunks(maskHexSelectorKeys(strippedAttr), true, onBoundCssChunk, true, { preserveRawTemplates: true, allowRawLitWaivers: false, allowObjPropTemplates: true })) {
+      for (const ch of extractJsStringChunks(maskHexSelectorKeys(strippedAttr), true, onBoundCssChunk, true, { preserveRawTemplates: true, allowRawLitWaivers: true, allowObjPropTemplates: true })) {
         const chLine = attrBaseLine + ch.lineDelta;
         if (ch.isRawTpl) {
           const tplCmtsBound = [];
@@ -14892,6 +14897,88 @@ export const Logo = () => (
         assert.equal(res.status, expStatus, `R110 (${label}): ${res.stdout}`);
         for (const expRe of checks) {
           assert.match(res.stdout, expRe, `R110 (${label}): expected ${expRe}, got ${res.stdout}`);
+        }
+      }
+
+      // Round 113 (Area 3: CSS /* dsaf-ignore */ waivers in quoted CSS strings across JSX/SFC contexts)
+      for (const [label, fn, src, expStatus, checks] of [
+        [
+          "<style jsx>{\"...\"} quoted CSS waiver",
+          "r113-style-jsx-str.tsx",
+          'export const P = () => <style jsx>{"/* dsaf-ignore dsaf/hardcoded-color -- inline pdf canvas fallback */ .a { color: #ff00aa; }"}</style>;\n',
+          0,
+          [/styleColors=0\b/],
+        ],
+        [
+          "<style jsx>{cond ? \"...\" : \"\"} conditional CSS string waiver",
+          "r113-style-jsx-cond.tsx",
+          'export const P = ({ cond }: any) => <style jsx>{cond ? "/* dsaf-ignore dsaf/hardcoded-color -- conditional pdf canvas fallback */ .a { color: #ff00aa; }" : ""}</style>;\n',
+          0,
+          [/styleColors=0\b/],
+        ],
+        [
+          "dangerouslySetInnerHTML single string literal waiver",
+          "r113-danger-str.tsx",
+          'export const P = () => <style dangerouslySetInnerHTML={{ __html: "/* dsaf-ignore dsaf/hardcoded-color -- ssr pdf canvas fallback */ .a { color: #ff00aa; }" }} />;\n',
+          0,
+          [/styleColors=0\b/],
+        ],
+        [
+          "dangerouslySetInnerHTML conditional string literal waiver",
+          "r113-danger-cond.tsx",
+          'export const P = ({ cond }: any) => <style dangerouslySetInnerHTML={{ __html: cond ? "/* dsaf-ignore dsaf/hardcoded-color -- ssr cond pdf fallback */ .a { color: #ff00aa; }" : "" }} />;\n',
+          0,
+          [/styleColors=0\b/],
+        ],
+        [
+          "css(\"...\") call quoted string waiver",
+          "r113-css-call-str.tsx",
+          'export const A = css("/* dsaf-ignore dsaf/hardcoded-color -- pdf export fallback color */ color: #ff00aa;");\n',
+          0,
+          [/styleColors=0\b/],
+        ],
+        [
+          "<div css={\"...\"} /> quoted string waiver",
+          "r113-css-attr-str.tsx",
+          'export const B = () => <div css={"/* dsaf-ignore dsaf/hardcoded-color -- inline css attr fallback */ color: #ff00aa;"} />;\n',
+          0,
+          [/styleColors=0\b/],
+        ],
+        [
+          "Vue :style=\"'...'\" bound CSS string waiver",
+          "R113VueStr.vue",
+          '<template><div :style="\'/* dsaf-ignore dsaf/hardcoded-color -- vue bound css string fallback */ color: #ff00aa;\'" /></template>\n',
+          0,
+          [/styleColors=0\b/],
+        ],
+        [
+          "neg: styled.div({ color: \"/* dsaf-ignore ... */ #ff00aa\" }) must NOT waive",
+          "r113-neg-styled-obj.tsx",
+          'export const Obj1 = styled.div({ color: "/* dsaf-ignore dsaf/hardcoded-color -- invalid object prop waiver */ #ff00aa" });\n',
+          1,
+          [/styleColors=1\b/],
+        ],
+        [
+          "neg: <div style={{ color: \"/* dsaf-ignore ... */ #ff00aa\" }} /> must NOT waive",
+          "r113-neg-jsx-obj.tsx",
+          'export const Obj2 = () => <div style={{ color: "/* dsaf-ignore dsaf/hardcoded-color -- invalid inline obj waiver */ #ff00aa" }} />;\n',
+          1,
+          [/styleColors=1\b/],
+        ],
+        [
+          "neg: Vue :style=\"{ color: '...' }\" must NOT waive",
+          "R113VueObj.vue",
+          '<template><div :style="{ color: \'/* dsaf-ignore dsaf/hardcoded-color -- invalid vue obj prop waiver */ #ff00aa\' }" /></template>\n',
+          1,
+          [/styleColors=1\b/],
+        ],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, src);
+        const res = runGate(checker, fp, { DSAF_MAX_HARDCODED_COLORS: "0" });
+        assert.equal(res.status, expStatus, `R113 (${label}): ${res.stdout}`);
+        for (const expRe of checks) {
+          assert.match(res.stdout, expRe, `R113 (${label}): expected ${expRe}, got ${res.stdout}`);
         }
       }
     }

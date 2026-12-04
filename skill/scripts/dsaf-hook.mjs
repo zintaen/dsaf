@@ -10620,7 +10620,8 @@ export function scanUiContent(raw, filePath, options = {}) {
           ),
         ];
       };
-      const parseJsObjectEntries = (spanStart, spanEnd) => {
+      let styleObjSeq = 0;
+      const parseJsObjectEntries = (spanStart, spanEnd, objId = ++styleObjSeq, inCondBranch = false) => {
         const entries = [];
         const len = spanEnd;
         let cur = spanStart;
@@ -10695,7 +10696,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             }
             const spreadEnd = cur;
             if (endedWithComma) cur++;
-            for (const subEnt of collectStyleSpanEntries(spreadStart, spreadEnd, false)) {
+            for (const subEnt of collectStyleSpanEntries(spreadStart, spreadEnd, false, { inCondBranch })) {
               entries.push(subEnt);
             }
             continue;
@@ -10821,12 +10822,20 @@ export function scanUiContent(raw, filePath, options = {}) {
             else if (!/\s/.test(c)) lastSigRhs = c;
             cur++;
           }
-          entries.push({ key: rawKey, rhsStart, rhsEnd: cur, rhs: nonStyleClean.slice(rhsStart, cur).trim() });
+          entries.push({
+            key: rawKey,
+            rhsStart,
+            rhsEnd: cur,
+            rhs: nonStyleClean.slice(rhsStart, cur).trim(),
+            isCondEntry: Boolean(inCondBranch),
+            ownerObjId: objId,
+          });
           if (cur < len && nonStyleClean[cur] === ",") cur++;
         }
         return entries;
       };
-      const collectStyleSpanEntries = (spanStart, spanEnd, allowBareSpanFallback = true) => {
+      const collectStyleSpanEntries = (spanStart, spanEnd, allowBareSpanFallback = true, ctxOpts = {}) => {
+        const inCondBranch = Boolean(ctxOpts?.inCondBranch);
         let l = spanStart;
         let r = spanEnd;
         while (true) {
@@ -10846,7 +10855,7 @@ export function scanUiContent(raw, filePath, options = {}) {
         }
         if (l >= r) return [];
         if (nonStyleClean[l] === "{" && findBal(nonStyleClean, l, "{", "}") === r - 1) {
-          return parseJsObjectEntries(l + 1, r - 1);
+          return parseJsObjectEntries(l + 1, r - 1, ++styleObjSeq, inCondBranch);
         }
         if (nonStyleClean[l] === "[" && findBal(nonStyleClean, l, "[", "]") === r - 1) {
           const outEnts = [];
@@ -10885,7 +10894,7 @@ export function scanUiContent(raw, filePath, options = {}) {
             else if (c === "{") { br++; lastSigArr = c; }
             else if (c === "}") { br = Math.max(0, br - 1); lastSigArr = c; }
             else if (c === "," && p === 0 && b === 0 && br === 0) {
-              outEnts.push(...collectStyleSpanEntries(elemStart, k, false));
+              outEnts.push(...collectStyleSpanEntries(elemStart, k, false, { inCondBranch }));
               elemStart = k + 1;
               lastSigArr = "";
             } else if (!/\s/.test(c)) {
@@ -10893,11 +10902,11 @@ export function scanUiContent(raw, filePath, options = {}) {
             }
             k++;
           }
-          outEnts.push(...collectStyleSpanEntries(elemStart, r - 1, false));
+          outEnts.push(...collectStyleSpanEntries(elemStart, r - 1, false, { inCondBranch }));
           return outEnts;
         }
         const directTernEnts = tryParseFocusSpreadTernary(l, r);
-        if (directTernEnts) return directTernEnts;
+        if (directTernEnts) return directTernEnts.map((e) => ({ ...e, isCondEntry: true }));
 
         // Check top-level outer ternary or logical operators (&& / || / ??) before scanning object literals
         let qPos = -1, colonPos = -1, tDepth = 0;
@@ -10961,18 +10970,18 @@ export function scanUiContent(raw, filePath, options = {}) {
         }
         if (qPos !== -1 && colonPos !== -1) {
           return [
-            ...collectStyleSpanEntries(qPos + 1, colonPos, false),
-            ...collectStyleSpanEntries(colonPos + 1, r, false),
+            ...collectStyleSpanEntries(qPos + 1, colonPos, false, { inCondBranch: true }),
+            ...collectStyleSpanEntries(colonPos + 1, r, false, { inCondBranch: true }),
           ];
         }
         if (logicSplits.length > 0) {
           const outEnts = [];
           let segS = l;
           for (const opIdx of logicSplits) {
-            outEnts.push(...collectStyleSpanEntries(segS, opIdx, false));
+            outEnts.push(...collectStyleSpanEntries(segS, opIdx, false, { inCondBranch: true }));
             segS = opIdx + 2;
           }
-          outEnts.push(...collectStyleSpanEntries(segS, r, false));
+          outEnts.push(...collectStyleSpanEntries(segS, r, false, { inCondBranch: true }));
           return outEnts;
         }
 
@@ -11040,19 +11049,60 @@ export function scanUiContent(raw, filePath, options = {}) {
         if (objRanges.length === 0 && allowBareSpanFallback) objRanges.push([l, r]);
         const outEnts = [];
         for (const [os, oe] of objRanges) {
-          outEnts.push(...parseJsObjectEntries(os, oe));
+          outEnts.push(...parseJsObjectEntries(os, oe, ++styleObjSeq, inCondBranch));
         }
         return outEnts;
       };
       const scanJsStyleObjectSpan = (spanStart, spanEnd) => {
-        for (const ent of collectStyleSpanEntries(spanStart, spanEnd, true)) {
+        const entries = collectStyleSpanEntries(spanStart, spanEnd, true);
+        if (entries.length === 0) return;
+        const entryToOutlineDecl = (ent) => {
+          const cssProp = normalizeOutlineCssProp(ent.key);
+          if (!cssProp || ent.skipInvisibleOutline) return "";
+          const vals = extractJsStyleValuesUnwrapped(nonStyleClean.slice(ent.rhsStart, ent.rhsEnd), ent.rhsStart, cssProp, { forCssBody: true });
+          if (vals.hasConditionalFalsy) {
+            const badBranch = vals.values.find((v) => classifyOutlineDecl(cssProp, v.val).state !== "visible");
+            return badBranch ? `${cssProp}: ${badBranch.val};` : "";
+          }
+          if (vals.values.length === 0) return "";
+          if (vals.values.some((v) => v.underCond)) {
+            const badBranch = vals.values.find((v) => classifyOutlineDecl(cssProp, v.val).state !== "visible");
+            return `${cssProp}: ${(badBranch || vals.values[0]).val};`;
+          }
+          return `${cssProp}: ${vals.values[0].val};`;
+        };
+        const entOutlineDecls = entries.map(entryToOutlineDecl);
+        for (let idx = 0; idx < entries.length; idx++) {
+          const ent = entries[idx];
           const lk = ent.key.toLowerCase();
           if (
             lk === "transition" || lk === "transitionproperty" || lk === "transition-property" ||
-            VW_WIDTH_KEYS.has(lk) ||
-            Boolean(normalizeOutlineCssProp(ent.key))
+            VW_WIDTH_KEYS.has(lk)
           ) {
             checkJsPropWithExpr(ent.key, nonStyleClean.slice(ent.rhsStart, ent.rhsEnd), ent.rhsStart, true, Boolean(ent.skipInvisibleOutline));
+            continue;
+          }
+          const cssProp = normalizeOutlineCssProp(ent.key);
+          if (!cssProp) continue;
+          const { values, condHasVisibleOutline } = extractJsStyleValuesUnwrapped(nonStyleClean.slice(ent.rhsStart, ent.rhsEnd), ent.rhsStart, cssProp);
+          for (const item of values) {
+            if ((ent.skipInvisibleOutline || (item.focusBranch === "unfocused" && condHasVisibleOutline)) && classifyOutlineDecl(cssProp, item.val).state === "invisible") {
+              continue;
+            }
+            if (classifyOutlineDecl(cssProp, item.val).state === "invisible") {
+              const cascadeParts = [];
+              for (let j = 0; j < entries.length; j++) {
+                const other = entries[j];
+                const applies = !ent.isCondEntry
+                  ? !other.isCondEntry
+                  : !other.isCondEntry || (ent.ownerObjId != null && other.ownerObjId === ent.ownerObjId);
+                if (!applies && j !== idx) continue;
+                const d = j === idx ? `${cssProp}: ${item.val};` : entOutlineDecls[j];
+                if (d) cascadeParts.push(d);
+              }
+              if (cascadeParts.length > 0 && hasVisibleFocusIndicator(cascadeParts.join(" "), "")) continue;
+            }
+            checkJsPropFloor(ent.key, item.val, item.offset);
           }
         }
       };
@@ -12372,76 +12422,7 @@ export function scanUiContent(raw, filePath, options = {}) {
         } else {
           let segStart = 0;
           let bD = 0, pD = 0, q = null;
-          const processStyleSeg = (segStartIdx, segEndIdx) => {
-            const seg = val.slice(segStartIdx, segEndIdx);
-            const colonIdx = seg.indexOf(":");
-            if (colonIdx === -1) return;
-            const rawProp = seg.slice(0, colonIdx).trim();
-            if (!rawProp || rawProp.startsWith("--")) return;
-            const rhsRaw = seg.slice(colonIdx + 1);
-            if (!rhsRaw.includes("{")) {
-              checkCssDeclsFloor(seg, valStart + segStartIdx, "", { inKeyframes: false, inStartingStyle: false }, noopSafeFocus);
-              return;
-            }
-            const segChars = seg.split("");
-            const interps = [];
-            for (let k = colonIdx + 1; k < seg.length; k++) {
-              if (seg[k] === "{") {
-                const closeB = findBal(seg, k, "{", "}");
-                if (closeB === -1) break;
-                interps.push({ start: k, end: closeB + 1, innerExpr: seg.slice(k + 1, closeB) });
-                maskRangePreservingLines(segChars, k, closeB + 1);
-                const tok = closeB - k >= 7 ? "var(--_)" : closeB - k >= 1 ? "$_" : "";
-                for (let r = 0; r < tok.length; r++) segChars[k + r] = tok[r];
-                k = closeB;
-              }
-            }
-            const outlineProp = normalizeOutlineCssProp(rawProp);
-            const hasStaticRhs = segChars.slice(colonIdx + 1).join("").replace(/var\(--_\)|\$_/g, "").trim().length > 0;
-            if (outlineProp === "outline" && hasStaticRhs && interps.length > 0) {
-              for (const ip of interps) {
-                const exprOff = valStart + segStartIdx + ip.start + 1;
-                const { values } = extractJsStyleExprValues(ip.innerExpr, exprOff, outlineProp);
-                const buildComposed = (branchVal) => {
-                  const parts = [];
-                  let pCur = colonIdx + 1;
-                  for (const oIp of interps) {
-                    parts.push(seg.slice(pCur, oIp.start));
-                    parts.push(oIp === ip ? branchVal : "var(--_)");
-                    pCur = oIp.end;
-                  }
-                  parts.push(seg.slice(pCur));
-                  return parts.join("");
-                };
-                const composedItems = values.map((item) => ({
-                  ...item,
-                  composedVal: buildComposed(item.val),
-                }));
-                const composedHasVisibleFocus = composedItems.some(
-                  (ci) => ci.focusBranch === "focused" && classifyOutlineDecl(outlineProp, ci.composedVal).state === "visible"
-                );
-                for (const ci of composedItems) {
-                  if (
-                    ci.underCond &&
-                    composedHasVisibleFocus &&
-                    ci.focusBranch !== "focused" &&
-                    classifyOutlineDecl(outlineProp, ci.composedVal).state === "invisible"
-                  ) {
-                    continue;
-                  }
-                  checkJsPropFloor(rawProp, ci.composedVal, ci.offset);
-                }
-              }
-            } else {
-              for (const ip of interps) {
-                checkJsPropWithExpr(rawProp, ip.innerExpr, valStart + segStartIdx + ip.start + 1, true);
-              }
-            }
-            const staticSeg = segChars.join("");
-            if (staticSeg.trim()) {
-              checkCssDeclsFloor(staticSeg, valStart + segStartIdx, "", { inKeyframes: false, inStartingStyle: false }, noopSafeFocus);
-            }
-          };
+          const segBounds = [];
           let lastSigS = "";
           const sParenStack = [];
           for (let i = 0; i <= val.length; i++) {
@@ -12470,11 +12451,200 @@ export function scanUiContent(raw, filePath, options = {}) {
               pD = Math.max(0, pD - 1);
               lastSigS = bD > 0 && sParenStack.length > 0 && sParenStack.pop() ? "control)" : ")";
             } else if (ch === ";" && bD === 0 && pD === 0) {
-              processStyleSeg(segStart, i);
+              segBounds.push([segStart, i]);
               segStart = i + 1;
               lastSigS = "";
             } else if (i < val.length && !/\s/.test(ch)) {
               lastSigS = ch;
+            }
+          }
+          const parsedSegs = [];
+          for (const [segStartIdx, segEndIdx] of segBounds) {
+            const seg = val.slice(segStartIdx, segEndIdx);
+            const colonIdx = seg.indexOf(":");
+            if (colonIdx === -1) continue;
+            const rawProp = seg.slice(0, colonIdx).trim();
+            if (!rawProp || rawProp.startsWith("--")) continue;
+            const rhsRaw = seg.slice(colonIdx + 1);
+            const outlineProp = normalizeOutlineCssProp(rawProp);
+            if (!rhsRaw.includes("{")) {
+              parsedSegs.push({
+                segStartIdx,
+                seg,
+                rawProp,
+                outlineProp,
+                isStatic: true,
+                cascadeDecl: outlineProp ? seg.trim() : "",
+              });
+              continue;
+            }
+            const segChars = seg.split("");
+            const interps = [];
+            for (let k = colonIdx + 1; k < seg.length; k++) {
+              if (seg[k] === "{") {
+                const closeB = findBal(seg, k, "{", "}");
+                if (closeB === -1) break;
+                interps.push({ start: k, end: closeB + 1, innerExpr: seg.slice(k + 1, closeB) });
+                maskRangePreservingLines(segChars, k, closeB + 1);
+                const tok = closeB - k >= 7 ? "var(--_)" : closeB - k >= 1 ? "$_" : "";
+                for (let r = 0; r < tok.length; r++) segChars[k + r] = tok[r];
+                k = closeB;
+              }
+            }
+            const staticSeg = segChars.join("");
+            const hasStaticRhs = segChars.slice(colonIdx + 1).join("").replace(/var\(--_\)|\$_/g, "").trim().length > 0;
+            let cascadeDecl = "";
+            let composedBranches = null;
+            if (outlineProp === "outline" && hasStaticRhs && interps.length > 0) {
+              composedBranches = [];
+              for (const ip of interps) {
+                const exprOff = valStart + segStartIdx + ip.start + 1;
+                const { values } = extractJsStyleExprValues(ip.innerExpr, exprOff, outlineProp);
+                const buildComposed = (branchVal) => {
+                  const parts = [];
+                  let pCur = colonIdx + 1;
+                  for (const oIp of interps) {
+                    parts.push(seg.slice(pCur, oIp.start));
+                    parts.push(oIp === ip ? branchVal : "var(--_)");
+                    pCur = oIp.end;
+                  }
+                  parts.push(seg.slice(pCur));
+                  return parts.join("");
+                };
+                const composedItems = values.map((item) => ({
+                  ...item,
+                  composedVal: buildComposed(item.val),
+                }));
+                const composedHasVisibleFocus = composedItems.some(
+                  (ci) => ci.focusBranch === "focused" && classifyOutlineDecl(outlineProp, ci.composedVal).state === "visible"
+                );
+                composedBranches.push({ composedItems, composedHasVisibleFocus });
+              }
+              const firstBad = composedBranches
+                .flatMap((cb) =>
+                  cb.composedItems.filter(
+                    (ci) =>
+                      !(
+                        ci.underCond &&
+                        cb.composedHasVisibleFocus &&
+                        ci.focusBranch !== "focused" &&
+                        classifyOutlineDecl(outlineProp, ci.composedVal).state === "invisible"
+                      )
+                  )
+                )
+                .find((ci) => classifyOutlineDecl("outline", ci.composedVal).state === "invisible");
+              if (firstBad) {
+                cascadeDecl = `outline: ${firstBad.composedVal}`;
+              } else if (classifyOutlineDecl("outline", staticSeg.slice(colonIdx + 1)).state === "visible") {
+                cascadeDecl = staticSeg.trim();
+              }
+            } else if (outlineProp) {
+              const interpResults = interps.map((ip) => ({
+                ip,
+                cssRes: extractJsStyleValuesUnwrapped(ip.innerExpr, valStart + segStartIdx + ip.start + 1, outlineProp),
+              }));
+              let badVal = null;
+              for (const { cssRes } of interpResults) {
+                const bad = cssRes.values.find((v) => classifyOutlineDecl(outlineProp, v.val).state === "invisible");
+                if (bad) {
+                  badVal = bad.val;
+                  break;
+                }
+              }
+              if (badVal !== null) {
+                cascadeDecl = `${outlineProp}: ${badVal}`;
+              } else if (hasStaticRhs && classifyOutlineDecl(outlineProp, staticSeg.slice(colonIdx + 1)).state === "visible") {
+                cascadeDecl = staticSeg.trim();
+              } else if (
+                !hasStaticRhs &&
+                interpResults.length === 1 &&
+                interpResults[0].cssRes.values.length > 0 &&
+                !interpResults[0].cssRes.hasConditionalFalsy &&
+                interpResults[0].cssRes.values.every((v) => classifyOutlineDecl(outlineProp, v.val).state === "visible")
+              ) {
+                cascadeDecl = `${outlineProp}: ${interpResults[0].cssRes.values[0].val}`;
+              }
+            }
+            parsedSegs.push({
+              segStartIdx,
+              colonIdx,
+              seg,
+              rawProp,
+              outlineProp,
+              isStatic: false,
+              interps,
+              staticSeg,
+              hasStaticRhs,
+              composedBranches,
+              cascadeDecl,
+            });
+          }
+          const combinedFocusBody = parsedSegs.map((ps) => ps.cascadeDecl).filter(Boolean).join("; ");
+          const isDynSegOutlineRestored = (segIdx, cssProp, rawVal) => {
+            const parts = [];
+            for (let j = 0; j < parsedSegs.length; j++) {
+              const d = j === segIdx ? `${cssProp}: ${rawVal}` : parsedSegs[j].cascadeDecl;
+              if (d) parts.push(d);
+            }
+            return hasVisibleFocusIndicator(parts.join("; "), "");
+          };
+          for (let segIdx = 0; segIdx < parsedSegs.length; segIdx++) {
+            const ps = parsedSegs[segIdx];
+            if (ps.isStatic) {
+              checkCssDeclsFloor(ps.seg, valStart + ps.segStartIdx, "", { inKeyframes: false, inStartingStyle: false }, noopSafeFocus, {
+                focusContextBody: combinedFocusBody,
+              });
+              continue;
+            }
+            if (ps.outlineProp === "outline" && ps.hasStaticRhs && ps.composedBranches) {
+              for (const cb of ps.composedBranches) {
+                for (const ci of cb.composedItems) {
+                  if (
+                    ci.underCond &&
+                    cb.composedHasVisibleFocus &&
+                    ci.focusBranch !== "focused" &&
+                    classifyOutlineDecl(ps.outlineProp, ci.composedVal).state === "invisible"
+                  ) {
+                    continue;
+                  }
+                  if (
+                    classifyOutlineDecl(ps.outlineProp, ci.composedVal).state === "invisible" &&
+                    isDynSegOutlineRestored(segIdx, ps.outlineProp, ci.composedVal)
+                  ) {
+                    continue;
+                  }
+                  checkJsPropFloor(ps.rawProp, ci.composedVal, ci.offset);
+                }
+              }
+            } else if (ps.outlineProp) {
+              for (const ip of ps.interps) {
+                const { values, condHasVisibleOutline } = extractJsStyleValuesUnwrapped(
+                  ip.innerExpr,
+                  valStart + ps.segStartIdx + ip.start + 1,
+                  ps.outlineProp
+                );
+                for (const item of values) {
+                  if (item.focusBranch === "unfocused" && condHasVisibleOutline && classifyOutlineDecl(ps.outlineProp, item.val).state === "invisible") {
+                    continue;
+                  }
+                  if (
+                    classifyOutlineDecl(ps.outlineProp, item.val).state === "invisible" &&
+                    isDynSegOutlineRestored(segIdx, ps.outlineProp, item.val)
+                  ) {
+                    continue;
+                  }
+                  checkJsPropFloor(ps.rawProp, item.val, item.offset);
+                }
+              }
+            } else {
+              for (const ip of ps.interps) {
+                checkJsPropWithExpr(ps.rawProp, ip.innerExpr, valStart + ps.segStartIdx + ip.start + 1, true);
+              }
+            }
+            if (ps.staticSeg.trim()) {
+              checkCssDeclsFloor(ps.staticSeg, valStart + ps.segStartIdx, "", { inKeyframes: false, inStartingStyle: false }, noopSafeFocus, {
+                focusContextBody: combinedFocusBody,
+              });
             }
           }
         }
@@ -19658,6 +19828,35 @@ function runSelfTest() {
         const res = scanUiContent(src, file, { tier: "all" });
         assert.equal(res.counts.floor, expFloor, `R112 A3 (${label}) floor mismatch`);
         assert.equal(res.counts.reflex, expReflex, `R112 A3 (${label}) reflex mismatch`);
+      }
+    }
+
+    // R113 regression tests (Area 3: cascade-aware outline checks in scanJsStyleObjectSpan & dynamic inline style="...")
+    {
+      for (const [label, src, file, checkFn] of [
+        ['jsx style longhand restore', '<button style={{ outline: "none", outlineStyle: "solid", outlineWidth: "2px", outlineColor: "blue" }}>Go</button>\n', "r113.tsx", (c) => c === 0],
+        ['jsx style shorthand restore', '<button style={{ outlineStyle: "none", outline: "2px solid blue" }}>Go</button>\n', "r113.tsx", (c) => c === 0],
+        ['vue :style array restore', '<template><button :style="[{ outline: \'none\' }, { outline: \'2px solid blue\' }]">Go</button></template>\n', "r113.vue", (c) => c === 0],
+        ['jsx style cond branch same obj restore', '<button style={cond ? { outline: "none", outline: "2px solid blue" } : { color: "red" }}>Go</button>\n', "r113.tsx", (c) => c === 0],
+        ['jsx style spread cond before uncond restore', '<button style={{ ...(cond && { outline: "none" }), outline: "2px solid blue" }}>Go</button>\n', "r113.tsx", (c) => c === 0],
+        ['neg jsx style boxShadow without focus', '<button style={{ outline: "none", boxShadow: "0 0 0 2px blue" }}>Go</button>\n', "r113.tsx", (c) => c === 1],
+        ['neg jsx style width without style', '<button style={{ outline: "none", outlineWidth: "2px" }}>Go</button>\n', "r113.tsx", (c) => c === 1],
+        ['neg jsx style !important before normal', '<button style={{ outline: "none !important", outline: "2px solid blue" }}>Go</button>\n', "r113.tsx", (c) => c === 1],
+        ['neg jsx style restore then none', '<button style={{ outline: "2px solid blue", outline: "none" }}>Go</button>\n', "r113.tsx", (c) => c === 1],
+        ['neg jsx style cond mutually exclusive', '<button style={cond ? { outline: "none" } : { outline: "2px solid blue" }}>Go</button>\n', "r113.tsx", (c) => c === 1],
+        ['neg vue :style array cond second obj', '<template><button :style="[{ outline: \'none\' }, cond && { outline: \'2px solid blue\' }]">Go</button></template>\n', "r113.vue", (c) => c === 1],
+        ['neg jsx style uncond restore then cond none', '<button style={{ outline: "2px solid blue", ...(cond && { outline: "none" }) }}>Go</button>\n', "r113.tsx", (c) => c === 1],
+        ['svelte dyn color + outline cascade restore', '<button style="color: {c}; outline: none; outline: 2px solid blue;">Go</button>\n', "r113.svelte", (c) => c === 0],
+        ['svelte outline none + dynamic solid {ring}', '<button style="outline: none; outline: 2px solid {ring};">Go</button>\n', "r113.svelte", (c) => c === 0],
+        ['svelte dyn color + longhand outline restore', '<button style="color: {c}; outline: none; outline-style: solid; outline-width: 2px; outline-color: blue;">Go</button>\n', "r113.svelte", (c) => c === 0],
+        ['svelte cond none + trailing restore', '<button style="outline: {ok ? \'none\' : \'2px solid red\'}; outline: 2px solid blue;">Go</button>\n', "r113.svelte", (c) => c === 0],
+        ['neg svelte outline none + opaque {x}', '<button style="outline: none; outline: {x};">Go</button>\n', "r113.svelte", (c) => c === 1],
+        ['neg svelte outline none + 2px solid transparent branch', '<button style="outline: none; outline: 2px solid {ok ? \'blue\' : \'transparent\'};">Go</button>\n', "r113.svelte", (c) => c >= 1],
+        ['neg svelte outline restore + trailing cond none', '<button style="outline: 2px solid blue; outline: {ok ? \'none\' : \'2px solid red\'};">Go</button>\n', "r113.svelte", (c) => c === 1],
+        ['neg svelte dyn color + outline none + width only', '<button style="color: {c}; outline: none; outline-width: 2px;">Go</button>\n', "r113.svelte", (c) => c === 1],
+      ]) {
+        const res = scanUiContent(src, file, { tier: "floor" });
+        assert.ok(checkFn(res.counts.floor), `R113 A3 (${label}): unexpected floor=${res.counts.floor}`);
       }
     }
 
