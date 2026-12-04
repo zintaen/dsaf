@@ -5672,7 +5672,11 @@ export function buildTailwindScanSurfacePreservingLines(surface, isStyle = false
       if (isJsxStyle) {
         rawSeg = cleanStyleBlockTextPreservingLines(rawSeg, true);
       } else if (isJsEscapedCss) {
-        const seg = isTemplateCss ? maskTemplateInterpPreservingLines(stripCssCommentsInTemplatePreservingLines(rawSeg)) : rawSeg;
+        const seg = isTemplateCss
+          ? maskTemplateInterpPreservingLines(
+              stripCssCommentsInTemplatePreservingLines(rawSeg, opts?.filePath ? !/\.m?ts$/i.test(opts.filePath) : true)
+            )
+          : rawSeg;
         rawSeg = normalizeJsCssQuoteEscapesPreservingOffsets(seg);
       }
       copySlice(s0, e0, extractApplyOnlyPreservingLines(rawSeg));
@@ -11435,7 +11439,7 @@ export function scanUiContent(raw, filePath, options = {}) {
         const allowExternal = scanOpts.allowExternalFocus !== false;
         const extBlocks = allowExternal && Array.isArray(options.externalCssBlocks) ? options.externalCssBlocks : [];
         const extraSafety = Array.isArray(scanOpts.extraSafetyBlocks) ? scanOpts.extraSafetyBlocks : Array.isArray(tr.extraSafetyBlocks) ? tr.extraSafetyBlocks : [];
-        const commentFreeRaw = stripCssCommentsInTemplatePreservingLines(nonStyleClean.slice(tr.start, tr.end));
+        const commentFreeRaw = stripCssCommentsInTemplatePreservingLines(nonStyleClean.slice(tr.start, tr.end), allowJsxForFile);
         const innerChars = commentFreeRaw.split("");
         const tplExprMeta = [];
         for (const [es, ee] of tr.exprSpans || []) {
@@ -12932,7 +12936,7 @@ export function scanUiContent(raw, filePath, options = {}) {
       const rawSlice = srcStr.slice(ar.start, ar.end);
       const normRaw = ar.isJsString ? normalizeJsCssQuoteEscapesPreservingOffsets(rawSlice) : rawSlice;
       const noCmt = ar.isTemplate
-        ? normalizeJsCssQuoteEscapesPreservingOffsets(stripCssCommentsInTemplatePreservingLines(rawSlice))
+        ? normalizeJsCssQuoteEscapesPreservingOffsets(stripCssCommentsInTemplatePreservingLines(rawSlice, allowJsxForFile))
         : stripRawCssCommentsPreservingLines(normRaw);
       const afterCust = blankCssCustomPropDeclsPreservingLines(noCmt, ar.isTemplate ? { allowTemplateExpr: true, allowJsx: allowJsxForFile } : {});
       for (let k = 0; k < rawSlice.length && ar.start + k < charsOut.length; k++) {
@@ -19858,6 +19862,93 @@ function runSelfTest() {
         const res = scanUiContent(src, file, { tier: "floor" });
         assert.ok(checkFn(res.counts.floor), `R113 A3 (${label}): unexpected floor=${res.counts.floor}`);
       }
+    }
+
+    // R116 regression tests (Area 3: Stylis // line comments & // dsaf-ignore in <style jsx> and styled/css templates)
+    {
+      const sJsx1 = [
+        "export const C = () => <style jsx>{\`",
+        ".x {",
+        "  // width: 100vw;",
+        "  // outline: none;",
+        "  // color: #112233;",
+        "}",
+        "\`}</style>;",
+        "",
+      ].join("\n");
+      const r1 = scanUiContent(sJsx1, "r116-1.tsx", { tier: "all" });
+      assert.equal(r1.counts.floor, 0, `R116 repro1 floor: ${JSON.stringify(r1.active)}`);
+      assert.equal(r1.counts.reflex, 0, `R116 repro1 reflex: ${JSON.stringify(r1.active)}`);
+
+      const sJsx2 = [
+        "export const C = () => <style jsx>{\`",
+        ".b {",
+        "  // TODO { enable later",
+        "}",
+        ".b:focus { outline: none; }",
+        ".b:focus-visible { outline: 2px solid red; }",
+        "\`}</style>;",
+        "",
+      ].join("\n");
+      const r2 = scanUiContent(sJsx2, "r116-2.tsx", { tier: "all" });
+      assert.equal(r2.counts.floor, 0, `R116 repro2 brace-in-//: ${JSON.stringify(r2.active)}`);
+
+      const sTpl3 = [
+        'import styled from "styled-components";',
+        "const B = styled.button\`",
+        "  // dsaf-ignore dsaf/hardcoded-color -- temporary legacy token migration",
+        "  color: #112233;",
+        "  // width: 100vw;",
+        "  // @apply bg-[#112233] outline-none;",
+        "\`;",
+        "",
+      ].join("\n");
+      const r3 = scanUiContent(sTpl3, "r116-3.tsx", { tier: "all" });
+      assert.equal(r3.active.length, 0, `R116 repro3 active: ${JSON.stringify(r3.active)}`);
+      assert.equal(r3.waived.length, 1, `R116 repro3 waived: ${JSON.stringify(r3.waived)}`);
+
+      const sTplBrace = [
+        'import styled from "styled-components";',
+        "const B = styled.button\`",
+        "  // TODO { enable later",
+        "  &:focus { outline: none; }",
+        "  &:focus-visible { outline: 2px solid red; }",
+        "\`;",
+        "",
+      ].join("\n");
+      const r4 = scanUiContent(sTplBrace, "r116-4.tsx", { tier: "all" });
+      assert.equal(r4.counts.floor, 0, `R116 repro4 styled // TODO {: ${JSON.stringify(r4.active)}`);
+
+      const sJsxUnclosed = [
+        "export const C = () => <style jsx>{\`",
+        "  // /* unclosed",
+        "  .x { outline: none; }",
+        "\`}</style>;",
+        "",
+      ].join("\n");
+      const r5 = scanUiContent(sJsxUnclosed, "r116-5.tsx", { tier: "all" });
+      assert.equal(r5.counts.floor, 1, `R116 repro5 // /* unclosed must still flag trailing rule`);
+
+      const sCssCall = [
+        'import { css } from "@emotion/react";',
+        "export const c = css(\`",
+        "  // color: #112233;",
+        "  // width: 100vw;",
+        "  color: var(--fg);",
+        "\`);",
+        "",
+      ].join("\n");
+      const r6 = scanUiContent(sCssCall, "r116-6.tsx", { tier: "all" });
+      assert.equal(r6.counts.floor, 0, `R116 css() floor: ${JSON.stringify(r6.active)}`);
+      assert.equal(r6.counts.reflex, 0, `R116 css() reflex: ${JSON.stringify(r6.active)}`);
+
+      const sUrlHttp = 'import styled from "styled-components";\nconst B = styled.button`\n  background: url(https://cdn.example.com/a.png);\n  color: #112233;\n`;\n';
+      const rUrl1 = scanUiContent(sUrlHttp, "r116-url1.tsx", { tier: "all" });
+      assert.equal(rUrl1.counts.reflex, 1, `R116 url(https://...) negative must still flag color`);
+
+      const sUrlProto = 'import styled from "styled-components";\nconst B = styled.button`\n  background: url(//cdn.example.com/a.png);\n  color: #112233;\n`;\n';
+      const rUrl2 = scanUiContent(sUrlProto, "r116-url2.tsx", { tier: "all" });
+      assert.equal(rUrl2.counts.reflex, 1, `R116 url(//...) negative must still flag color`);
     }
 
     console.log("DSAF_HOOK_SELF_TEST_PASSED (Floor/Reflex rules + waiver rejection + stdin hook + idempotent install)");

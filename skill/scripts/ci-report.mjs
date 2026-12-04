@@ -3497,6 +3497,17 @@ export function blankStyledTemplateCustomPropsPreservingLines(src, markupCtx = n
         k = findCssCommentEnd(k);
         continue;
       }
+      {
+        const uEnd = skipTemplateCssUnquotedUrl(s, k, cur + 1, tEnd, allowJsx);
+        if (uEnd !== -1 && !s.slice(k, uEnd).includes("${")) {
+          k = uEnd;
+          continue;
+        }
+      }
+      if (isTemplateCssLineCommentStart(s, k, cur + 1, tEnd)) {
+        k = findTemplateLineCommentEnd(s, k, tEnd, false, allowJsx);
+        continue;
+      }
       if (ch === '"' || ch === "'") { cssQ = ch; k++; continue; }
       if (ch === "-" && s[k + 1] === "-") {
         const prev = k > cur + 1 ? s[k - 1] : "";
@@ -3538,6 +3549,17 @@ export function blankStyledTemplateCustomPropsPreservingLines(src, markupCtx = n
               }
               if (dc === "/" && s[j + 1] === "*") {
                 j = findCssCommentEnd(j);
+                continue;
+              }
+              {
+                const uEnd = skipTemplateCssUnquotedUrl(s, j, cur + 1, tEnd, allowJsx);
+                if (uEnd !== -1 && !s.slice(j, uEnd).includes("${")) {
+                  j = uEnd;
+                  continue;
+                }
+              }
+              if (isTemplateCssLineCommentStart(s, j, cur + 1, tEnd)) {
+                j = findTemplateLineCommentEnd(s, j, tEnd, false, allowJsx);
                 continue;
               }
               if (dc === '"' || dc === "'") { declQuote = dc; j++; continue; }
@@ -5081,11 +5103,14 @@ function copyStringLiteralsPreservingLines(s, start, end, copySpan, opts = {}) {
         (topEntry.p === 0 && topEntry.b === 1 && /^\s*\[\s*$/.test(entryPfx));
       skipQuote =
         tplSkips.some(Boolean) ||
-        tplQuoteStates.some((qs) => Boolean(qs && (qs.inCssComment || qs.cssQuote))) ||
+        tplQuoteStates.some((qs) => Boolean(qs && (qs.inCssComment || qs.inLineComment || qs.cssQuote))) ||
         /^\s*(?:["']content["']|content)\s*:/i.test(entryPfx) ||
         isCompLhsCompare;
       quote = ch;
-      quoteState = opts.statefulCssQuotes && ch === "`" ? { cssQuote: null, inCssComment: false } : null;
+      quoteState =
+        opts.statefulCssQuotes && ch === "`"
+          ? { cssQuote: null, inCssComment: false, inLineComment: false, isTemplate: true }
+          : null;
       segStart = i + 1;
       i++;
       continue;
@@ -5198,8 +5223,10 @@ function maskCssQuotedStringsWithStatePreservingLines(src, fillChar = " ", initi
   const chars = s.split("");
   const fill = String(fillChar || " ")[0] || " ";
   const stripCssComments = Boolean(opts?.stripCssComments);
+  const stripLineComments = Boolean(opts?.stripLineComments);
   let quote = initialQuote;
   let inComment = Boolean(opts?.initialInComment);
+  let inLineComment = Boolean(opts?.initialInLineComment);
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
     if (inComment) {
@@ -5211,6 +5238,14 @@ function maskCssQuotedStringsWithStatePreservingLines(src, fillChar = " ", initi
         continue;
       }
       if (chars[i] !== "\n") chars[i] = fill;
+      continue;
+    }
+    if (inLineComment) {
+      if (ch === "\n") {
+        inLineComment = false;
+      } else {
+        chars[i] = fill;
+      }
       continue;
     }
     if (quote) {
@@ -5234,10 +5269,24 @@ function maskCssQuotedStringsWithStatePreservingLines(src, fillChar = " ", initi
       i++;
       continue;
     }
+    if (stripLineComments) {
+      const uEnd = skipTemplateCssUnquotedUrl(s, i, 0, s.length, false);
+      if (uEnd !== -1) {
+        i = uEnd - 1;
+        continue;
+      }
+    }
     if (stripCssComments && ch === "/" && s[i + 1] === "*") {
       if (chars[i] !== "\n") chars[i] = fill;
       if (chars[i + 1] !== "\n") chars[i + 1] = fill;
       inComment = true;
+      i++;
+      continue;
+    }
+    if (stripLineComments && isTemplateCssLineCommentStart(s, i, 0, s.length)) {
+      if (chars[i] !== "\n") chars[i] = fill;
+      if (chars[i + 1] !== "\n") chars[i + 1] = fill;
+      inLineComment = true;
       i++;
       continue;
     }
@@ -5246,7 +5295,7 @@ function maskCssQuotedStringsWithStatePreservingLines(src, fillChar = " ", initi
       chars[i] = fill;
     }
   }
-  return { masked: chars.join(""), endQuote: quote, endInComment: inComment };
+  return { masked: chars.join(""), endQuote: quote, endInComment: inComment, endInLineComment: inLineComment };
 }
 
 export function maskCssQuotedStringsPreservingLines(src, fillChar = " ") {
@@ -6069,6 +6118,17 @@ function walkStyleJsxJsRange(str, rangeStart, rangeEnd, onTemplate, onString, in
           k = endC === -1 ? rangeEnd : endC;
           continue;
         }
+        {
+          const uEnd = skipTemplateCssUnquotedUrl(str, k, btStart + 1, rangeEnd, allowJsx);
+          if (uEnd !== -1 && !str.slice(k, uEnd).includes("${")) {
+            k = uEnd;
+            continue;
+          }
+        }
+        if (isTemplateCssLineCommentStart(str, k, btStart + 1, rangeEnd)) {
+          k = findTemplateLineCommentEnd(str, k, rangeEnd, true, allowJsx);
+          continue;
+        }
         if (tc === '"' || tc === "'") cssQ = tc;
         k++;
       }
@@ -6629,11 +6689,17 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
       normSeg,
       " ",
       quoteState ? quoteState.cssQuote : null,
-      { stripCssComments: true, initialInComment: Boolean(quoteState && quoteState.inCssComment) }
+      {
+        stripCssComments: true,
+        initialInComment: Boolean(quoteState && quoteState.inCssComment),
+        stripLineComments: Boolean(quoteState && quoteState.isTemplate),
+        initialInLineComment: Boolean(quoteState && quoteState.inLineComment),
+      }
     );
     if (quoteState) {
       quoteState.cssQuote = res.endQuote;
       quoteState.inCssComment = res.endInComment;
+      quoteState.inLineComment = res.endInLineComment;
     }
     for (let k = 0; k < res.masked.length && start + k < sForCtx.length; k++) chars[start + k] = res.masked[k];
   };
@@ -6858,14 +6924,29 @@ export function extractImportantStyleSurfacePreservingLines(surface, isStyle, op
       if (ch === "`") break;
       if (cssQuote) {
         if (ch === cssQuote || ch === "\n") cssQuote = null;
-      } else if (ch === "/" && sForCtx[i + 1] === "*") {
-        const endC = findTemplateBlockCommentEnd(sForCtx, i, sForCtx.length, true, allowJsxInSurface);
-        i = endC === -1 ? sForCtx.length : endC;
-        continue;
-      } else if (ch === '"' || ch === "'") {
-        cssQuote = ch;
-      } else if (chars[i] !== "\n") {
-        chars[i] = ch;
+      } else {
+        const uEnd = skipTemplateCssUnquotedUrl(sForCtx, i, cur + 1, sForCtx.length, allowJsxInSurface);
+        if (uEnd !== -1 && !sForCtx.slice(i, uEnd).includes("${")) {
+          for (let uk = i; uk < uEnd && uk < sForCtx.length; uk++) {
+            if (chars[uk] !== "\n") chars[uk] = sForCtx[uk];
+          }
+          i = uEnd;
+          continue;
+        }
+        if (ch === "/" && sForCtx[i + 1] === "*") {
+          const endC = findTemplateBlockCommentEnd(sForCtx, i, sForCtx.length, true, allowJsxInSurface);
+          i = endC === -1 ? sForCtx.length : endC;
+          continue;
+        }
+        if (isTemplateCssLineCommentStart(sForCtx, i, cur + 1, sForCtx.length)) {
+          i = findTemplateLineCommentEnd(sForCtx, i, sForCtx.length, true, allowJsxInSurface);
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          cssQuote = ch;
+        } else if (chars[i] !== "\n") {
+          chars[i] = ch;
+        }
       }
       i++;
     }
@@ -6914,6 +6995,114 @@ function findTemplateBlockCommentEnd(s, startIdx, endLimit = s.length, stopAtBac
   return -1;
 }
 
+function skipTemplateCssUnquotedUrl(s, i, startBound = 0, endLimit = s.length, allowJsx = true) {
+  if ((s[i] !== "u" && s[i] !== "U") || (i > startBound && /[A-Za-z0-9_$-]/.test(s[i - 1]))) return -1;
+  if (!/^url\(/i.test(s.slice(i, Math.min(endLimit, i + 4)))) return -1;
+  let uk = i + 4;
+  while (uk < endLimit && /[ \t\r\n]/.test(s[uk])) uk++;
+  if (uk >= endLimit || s[uk] === '"' || s[uk] === "'" || (s[uk] === "/" && s[uk + 1] === "*")) return -1;
+  let uDepth = 1;
+  let uq = null;
+  const isDataUrl = /^url\(\s*data:/i.test(s.slice(i, Math.min(endLimit, i + 20)));
+  while (uk < endLimit && uDepth > 0) {
+    const uc = s[uk];
+    if (uq) {
+      if (uc === "\\") {
+        const esc = advanceTemplateEscapeInsideQuote(s, uk, endLimit, uq);
+        uk = esc.nextIdx;
+        continue;
+      }
+      if (uc === "$" && s[uk + 1] === "{") {
+        const endE = findBalancedDelimEndSimple(s, uk + 1, "{", "}", allowJsx);
+        if (endE === -1 || endE >= endLimit) return -1;
+        uk = endE + 1;
+        continue;
+      }
+      if (uc === "\n") return -1;
+      if (uc === uq) uq = null;
+      uk++;
+      continue;
+    }
+    if (uc === "\\") {
+      uk = advanceTemplateEscapeOutsideQuote(s, uk, endLimit);
+      continue;
+    }
+    if (uc === "$" && s[uk + 1] === "{") {
+      const endE = findBalancedDelimEndSimple(s, uk + 1, "{", "}", allowJsx);
+      if (endE === -1 || endE >= endLimit) return -1;
+      uk = endE + 1;
+      continue;
+    }
+    if (uc === "#" && s[uk + 1] === "{") {
+      const endE = findBalancedDelimEndSimple(s, uk + 1, "{", "}", false);
+      if (endE === -1 || endE >= endLimit) return -1;
+      uk = endE + 1;
+      continue;
+    }
+    if (uc === '"' || uc === "'") {
+      uq = uc;
+      uk++;
+      continue;
+    }
+    if (uc === "`" || uc === "{" || uc === "}" || uc === "\n" || (uc === ";" && !isDataUrl) || (uc === "/" && s[uk + 1] === "*")) {
+      return -1;
+    }
+    if (uc === "(") uDepth++;
+    else if (uc === ")") uDepth--;
+    uk++;
+  }
+  return uDepth === 0 ? uk : -1;
+}
+
+function isTemplateCssLineCommentStart(s, idx, startBound = 0, endLimit = s.length) {
+  if (idx + 1 >= endLimit || s[idx] !== "/" || s[idx + 1] !== "/") return false;
+  const prev = idx > startBound ? s[idx - 1] : "";
+  if (prev === ":") {
+    const beforeColon = s.slice(Math.max(startBound, idx - 32), idx);
+    if (
+      /(?:^|[^a-zA-Z0-9_$-])(?:https?|ftp|sftp|ftps|file|ws|wss|mailto|data|blob|chrome(?:-extension)?|moz-extension|edge|safari|about|app|vscode|capacitor|tauri|ionic|s3|gs|postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|rediss?|amqps?|ssh|git|npm|yarn|pnpm|docker|oci|ircs?|ldaps?):$/i.test(
+        beforeColon
+      ) &&
+      idx + 2 < endLimit &&
+      /[A-Za-z0-9/[._~$-]/.test(s[idx + 2])
+    ) {
+      return false;
+    }
+  }
+  if (/(?:^|[^A-Za-z0-9_$-])url\(\s*$/i.test(s.slice(Math.max(startBound, idx - 32), idx))) {
+    return false;
+  }
+  return true;
+}
+
+function findTemplateLineCommentEnd(s, startIdx, endLimit = s.length, stopAtBacktick = false, allowJsx = true) {
+  let ci = startIdx + 2;
+  while (ci < endLimit) {
+    const c = s[ci];
+    if (c === "\n") return ci;
+    if (stopAtBacktick && c === "`") return ci;
+    if (c === "\\") {
+      let bs = 0;
+      while (ci + bs < endLimit && s[ci + bs] === "\\") bs++;
+      const afterBs = ci + bs < endLimit ? s[ci + bs] : "";
+      if (bs % 2 === 1 && (afterBs === "`" || (afterBs === "$" && s[ci + bs + 1] === "{"))) {
+        ci += bs + 1;
+      } else {
+        ci += bs;
+      }
+      continue;
+    }
+    if (c === "$" && s[ci + 1] === "{") {
+      const endE = findBalancedDelimEndSimple(s, ci + 1, "{", "}", allowJsx);
+      if (endE === -1 || endE >= endLimit) return endLimit;
+      ci = endE + 1;
+      continue;
+    }
+    ci++;
+  }
+  return endLimit;
+}
+
 export function stripCssCommentsInTemplatePreservingLines(tplText, allowJsx = true) {
   const s = String(tplText || "");
   const chars = s.split("");
@@ -6947,6 +7136,13 @@ export function stripCssCommentsInTemplatePreservingLines(tplText, allowJsx = tr
         continue;
       }
     }
+    {
+      const uEnd = skipTemplateCssUnquotedUrl(s, i, 0, s.length, allowJsx);
+      if (uEnd !== -1) {
+        i = uEnd - 1;
+        continue;
+      }
+    }
     if (ch === '"' || ch === "'") {
       cssQ = ch;
       continue;
@@ -6956,6 +7152,12 @@ export function stripCssCommentsInTemplatePreservingLines(tplText, allowJsx = tr
       const stopC = endC === -1 ? s.length : endC;
       maskRangePreservingLines(chars, i, stopC);
       i = stopC - 1;
+      continue;
+    }
+    if (isTemplateCssLineCommentStart(s, i, 0, s.length)) {
+      const stopL = findTemplateLineCommentEnd(s, i, s.length, false, allowJsx);
+      maskRangePreservingLines(chars, i, stopL);
+      i = stopL - 1;
     }
   }
   return chars.join("");
@@ -9093,6 +9295,13 @@ export function parseInlineIgnores(raw, options = {}) {
           continue;
         }
       }
+      {
+        const uEnd = skipTemplateCssUnquotedUrl(cleaned, p, tr.contentStart, tr.contentEnd, allowJsxBraces);
+        if (uEnd !== -1 && !cleaned.slice(p, uEnd).includes("${")) {
+          p = uEnd;
+          continue;
+        }
+      }
       if (ch === '"' || ch === "'") {
         cssQ = ch;
         p++;
@@ -9109,6 +9318,23 @@ export function parseInlineIgnores(raw, options = {}) {
           p = cStop;
           continue;
         }
+      }
+      if (isTemplateCssLineCommentStart(cleaned, p, tr.contentStart, tr.contentEnd)) {
+        const cStop = findTemplateLineCommentEnd(cleaned, p, tr.contentEnd, false, allowJsxBraces);
+        if (!seenStarts.has(p)) {
+          seenStarts.add(p);
+          allTokens.push({
+            kind: "line",
+            text: s.slice(p, cStop).replace(/\r$/, ""),
+            start: p,
+            end: cStop,
+            scopeStart: tr.contentStart,
+            scopeEnd: tr.contentEnd,
+          });
+        }
+        maskRangePreservingLines(cleanChars, p, cStop);
+        p = cStop;
+        continue;
       }
       p++;
     }
@@ -14161,6 +14387,76 @@ function runSelfTest() {
       const r109Tags = scanMarkupContexts(r109BsSvgSrc, { filePath: "A.tsx" }).openTags.map((t) => t.tag);
       assert.ok(r109Tags.includes("svg") && r109Tags.includes("path"), `R109 A4-2: expected svg & path tags, got ${r109Tags}`);
       assert.equal(findSvgBlockRanges(r109BsSvgSrc, { filePath: "A.tsx" }).length, 1, "R109 A4-2: trailing <svg> must be preserved");
+    }
+
+    // R116 regression tests (Area 4/Area 3 shared: Stylis // line comments & // dsaf-ignore in CSS templates and <style jsx>)
+    {
+      const r116TplOut = stripCssCommentsInTemplatePreservingLines(
+        [
+          ".x {",
+          "  // width: 100vw;",
+          "  // TODO {",
+          "  background-image: url(https://cdn.example.com/a.png);",
+          "  mask-image: url(//cdn.example.com/a.png);",
+          "  border-image: url(https://cdn.example.com/${id}/a.png);",
+          '  content: "//quoted";',
+          "}",
+        ].join("\n")
+      );
+      assert.doesNotMatch(r116TplOut, /100vw|TODO/, "R116: stripCssCommentsInTemplatePreservingLines must strip Stylis // comments");
+      assert.match(r116TplOut, /https:\/\/cdn\.example\.com\/a\.png/, "R116: must preserve url(https://...)");
+      assert.match(r116TplOut, /url\(\/\/cdn\.example\.com\/a\.png\)/, "R116: must preserve protocol-relative url(//...)");
+      assert.match(r116TplOut, /https:\/\/cdn\.example\.com\/\$\{id\}\/a\.png/, "R116: must preserve interpolated url(https://...)");
+      assert.match(r116TplOut, /"\/\/quoted"/, "R116: must preserve // inside CSS strings");
+
+      const r116StyleJsxBlk = cleanStyleBlockTextPreservingLines(
+        "{\`\n  // /* unclosed\n  // don't\n  .x { outline: none; }\n\`}",
+        true
+      );
+      assert.doesNotMatch(r116StyleJsxBlk, /unclosed|don't/, "R116: cleanStyleBlockTextPreservingLines must strip Stylis // comments in <style jsx>");
+      assert.match(r116StyleJsxBlk, /\.x\s*\{\s*outline:\s*none;\s*\}/, "R116: // /* unclosed must not swallow trailing CSS rule");
+
+      const r116StyledImp = extractImportantStyleSurfacePreservingLines(
+        [
+          'import styled from "styled-components";',
+          "const B = styled.button\`",
+          "  // color: #112233 !important;",
+          "  background: url(https://example.com/a.png);",
+          "  color: #112233 !important;",
+          "\`;",
+          "const C = css(\`",
+          "  // color: #112233 !important;",
+          "  mask: url(//cdn.example.com/a.png);",
+          "  color: #112233 !important;",
+          "\`);",
+        ].join("\n"),
+        false,
+        { filePath: "a.tsx" }
+      );
+      assert.equal((r116StyledImp.match(/!important/g) || []).length, 2, `R116: expected only 2 un-commented !important occurrences, got: ${r116StyledImp}`);
+      assert.equal((r116StyledImp.match(/#112233/g) || []).length, 2, `R116: expected only 2 un-commented #112233 occurrences, got: ${r116StyledImp}`);
+
+      const r116IgStyled = [
+        'import styled from "styled-components";',
+        "const B = styled.button\`",
+        "  // dsaf-ignore dsaf/hardcoded-color -- temporary legacy token migration",
+        "  color: #112233;",
+        "\`;",
+        "export const C = () => <style jsx>{\`",
+        "  // dsaf-ignore dsaf/hardcoded-color -- temporary legacy token migration",
+        "  .x { color: #112233; }",
+        "\`}</style>;",
+      ].join("\n");
+      const r116Dirs = parseInlineIgnores(r116IgStyled, { filePath: "a.tsx" });
+      assert.equal(r116Dirs.length, 2, `R116: expected 2 // dsaf-ignore directives in CSS templates, got ${r116Dirs.length}`);
+      assert.deepEqual(
+        r116Dirs.map((d) => [d.ruleId, d.targetLine]),
+        [
+          ["dsaf/hardcoded-color", 4],
+          ["dsaf/hardcoded-color", 8],
+        ],
+        "R116: // dsaf-ignore directives inside styled and <style jsx> must target next CSS line"
+      );
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");

@@ -2048,7 +2048,7 @@ function buildFileFixPlan(absFile, relDisplay, activeFindings, ruleFilter, exter
     }
 
     if (videoLines.size > 0) {
-      const isJsxFile = ext === ".tsx" || ext === ".jsx";
+      const isJsxFile = ext === ".tsx" || ext === ".jsx" || ext === ".js";
       const playsAttr = isJsxFile ? "playsInline" : "playsinline";
       for (const vt of extractVideoTags(nonStyleClean, { ...markupOpts, caseSensitive: !/^\.html?$/i.test(ext) })) {
         const ln = offsetToLine(nonStyleClean, vt.start);
@@ -4945,6 +4945,51 @@ function runSelfTest() {
         false,
         "R114 quoted-decoy-group-focus.tsx must not slice quoted unicode-escaped decoy as focus segment"
       );
+
+      // R116: <style jsx> Stylis // comments must not be mutated/augmented; .js JSX <video> must emit playsInline
+      const r116Dir = join(scratch, "r116");
+      mkdirSync(r116Dir, { recursive: true });
+
+      const r116StyleJsxSrc = [
+        "export const C = () => <style jsx>{\`",
+        ".x {",
+        "  // width: 100vw;",
+        "  // outline: none;",
+        "  // color: #112233;",
+        "}",
+        "\`}</style>;",
+        "",
+      ].join("\n");
+      const r116StyleJsx = join(r116Dir, "style-jsx-comments.tsx");
+      writeFileSync(r116StyleJsx, r116StyleJsxSrc);
+      const r116StyleJsxRes = applyFloorFixes(r116StyleJsx, { dryRun: false, dsCss: false });
+      assert.equal(r116StyleJsxRes.beforeFloor, 0, "R116 <style jsx> // comments must have beforeFloor=0");
+      assert.equal(r116StyleJsxRes.filesModified, 0, "R116 <style jsx> // comments must not modify file");
+      assert.equal(readFileSync(r116StyleJsx, "utf8"), r116StyleJsxSrc, "R116 <style jsx> // comments must remain unchanged");
+
+      const r116TodoBraceSrc = [
+        "export const C = () => <style jsx>{\`",
+        ".b {",
+        "  // TODO { enable later",
+        "}",
+        ".b:focus { outline: none; }",
+        ".b:focus-visible { outline: 2px solid red; }",
+        "\`}</style>;",
+        "",
+      ].join("\n");
+      const r116TodoBrace = join(r116Dir, "style-jsx-todo-brace.tsx");
+      writeFileSync(r116TodoBrace, r116TodoBraceSrc);
+      const r116TodoBraceRes = applyFloorFixes(r116TodoBrace, { dryRun: false, dsCss: false });
+      assert.equal(r116TodoBraceRes.beforeFloor, 0, "R116 <style jsx> // TODO { must not break :focus-visible pairing");
+      assert.equal(r116TodoBraceRes.filesModified, 0, "R116 <style jsx> // TODO { must not modify file");
+      assert.equal(readFileSync(r116TodoBrace, "utf8"), r116TodoBraceSrc);
+
+      const r116JsVid = join(r116Dir, "video-jsx.js");
+      writeFileSync(r116JsVid, "export const V = () => <video autoPlay />;\n");
+      const r116JsVidRes = applyFloorFixes(r116JsVid, { dryRun: false, dsCss: false });
+      assert.equal(r116JsVidRes.beforeFloor, 1, "R116 .js JSX <video autoPlay /> must have beforeFloor=1");
+      assert.equal(r116JsVidRes.afterFloor, 0, "R116 .js JSX <video autoPlay /> must have afterFloor=0");
+      assert.equal(readFileSync(r116JsVid, "utf8"), "export const V = () => <video muted playsInline autoPlay />;\n");
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");
