@@ -166,10 +166,20 @@ function splitTwColonSegments(tokStr, rawTokStr, sliceRawSeg = null) {
   const segs = [];
   let br = 0;
   let par = 0;
+  let q = null;
   let start = 0;
   for (let i = 0; i < tokStr.length; i++) {
     const ch = tokStr[i];
-    if (ch === "[") br++;
+    if (q) {
+      if (ch === "\\" && i + 1 < tokStr.length) {
+        i++;
+        continue;
+      }
+      if (ch === q) q = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") q = ch;
+    else if (ch === "[") br++;
     else if (ch === "]") br = Math.max(0, br - 1);
     else if (ch === "(") par++;
     else if (ch === ")") par = Math.max(0, par - 1);
@@ -330,6 +340,15 @@ function extractUnmaskedFocusSeg(tokStr, rawTokStr, remInfo, sliceRawSeg = null)
       }
     }
     return isWrapperFocus ? "focus-within" : "focus-visible";
+  }
+  for (const seg of splitTwColonSegments(tokStr, rawTokStr, sliceRawSeg)) {
+    const cleanMasked = seg.masked.replace(/^!+/, "");
+    if (cleanMasked !== remInfo.relFocusPrefix && seg.masked !== remInfo.relFocusPrefix) continue;
+    const bangCount = seg.masked.length - cleanMasked.length;
+    const cleanRaw = sliceRawSeg
+      ? sliceRawSeg(seg.segStart + bangCount, seg.segEnd)
+      : seg.raw.replace(/^!+/, "");
+    if (cleanRaw) return cleanRaw;
   }
   const idx = tokStr.indexOf(remInfo.relFocusPrefix);
   if (idx !== -1 && idx + remInfo.relFocusPrefix.length <= tokStr.length) {
@@ -4861,6 +4880,71 @@ function runSelfTest() {
       assert.equal(r112DescRes.afterFloor, 1);
       assert.equal(r112DescRes.manualSkipped.length, 1);
       assert.match(r112DescRes.manualSkipped[0].reason, /arbitrary descendant\/child outline removal/);
+
+      // R114: quote-aware splitTwColonSegments + exact variant segment matching in extractUnmaskedFocusSeg
+      const r114Dir = join(scratch, "r114");
+      mkdirSync(r114Dir, { recursive: true });
+
+      const r114BracketTsx = join(r114Dir, "quoted-open-bracket.tsx");
+      writeFileSync(r114BracketTsx, 'export const A = () => <button className=\'md:[data-a="["]:focus:outline-none\'>hi</button>;\n');
+      const r114BracketTsxRes = applyFloorFixes(r114BracketTsx, { dryRun: false, dsCss: false });
+      assert.equal(r114BracketTsxRes.beforeFloor, 1, "R114 quoted-open-bracket.tsx beforeFloor must be 1");
+      assert.equal(r114BracketTsxRes.afterFloor, 0, "R114 quoted-open-bracket.tsx afterFloor must be 0");
+      assert.equal(r114BracketTsxRes.manualSkipped.length, 0, "R114 quoted-open-bracket.tsx must not skip");
+      assert.ok(
+        readFileSync(r114BracketTsx, "utf8").includes('md:[data-a="["]:focus-visible:ring-2 md:[data-a="["]:focus-visible:ring-offset-2'),
+        "R114 quoted-open-bracket.tsx must retain [data-a=\"[\"] variant"
+      );
+
+      const r114BracketCss = join(r114Dir, "quoted-open-bracket.css");
+      writeFileSync(r114BracketCss, '.btn { @apply md:[data-a="["]:focus:outline-none; }\n');
+      const r114BracketCssRes = applyFloorFixes(r114BracketCss, { dryRun: false, dsCss: false });
+      assert.equal(r114BracketCssRes.beforeFloor, 1, "R114 quoted-open-bracket.css beforeFloor must be 1");
+      assert.equal(r114BracketCssRes.afterFloor, 0, "R114 quoted-open-bracket.css afterFloor must be 0");
+      assert.equal(r114BracketCssRes.manualSkipped.length, 0, "R114 quoted-open-bracket.css must not skip");
+      assert.ok(
+        readFileSync(r114BracketCss, "utf8").includes('md:[data-a="["]:focus-visible:ring-2 md:[data-a="["]:focus-visible:ring-offset-2'),
+        "R114 quoted-open-bracket.css must retain [data-a=\"[\"] variant"
+      );
+
+      const r114ColonFocusTsx = join(r114Dir, "quoted-close-colon-focus.tsx");
+      writeFileSync(r114ColonFocusTsx, 'export const B = () => <button className=\'hover:[data-x="]:focus:foo"]:focus:outline-none\'>hi</button>;\n');
+      const r114ColonFocusTsxRes = applyFloorFixes(r114ColonFocusTsx, { dryRun: false, dsCss: false });
+      assert.equal(r114ColonFocusTsxRes.beforeFloor, 1, "R114 quoted-close-colon-focus.tsx beforeFloor must be 1");
+      assert.equal(r114ColonFocusTsxRes.afterFloor, 0, "R114 quoted-close-colon-focus.tsx afterFloor must be 0");
+      assert.equal(r114ColonFocusTsxRes.manualSkipped.length, 0, "R114 quoted-close-colon-focus.tsx must not skip");
+      assert.ok(
+        readFileSync(r114ColonFocusTsx, "utf8").includes('hover:[data-x="]:focus:foo"]:focus-visible:ring-2 hover:[data-x="]:focus:foo"]:focus-visible:ring-offset-2'),
+        "R114 quoted-close-colon-focus.tsx must retain quoted ]:focus:foo inside variant"
+      );
+
+      const r114JsEscTsx = join(r114Dir, "quoted-js-esc-close-colon.tsx");
+      writeFileSync(r114JsEscTsx, '<button className={"hover:[data-x=\\"]:focus:foo\\"]:focus:outline-none"} />\n');
+      const r114JsEscTsxRes = applyFloorFixes(r114JsEscTsx, { dryRun: false, dsCss: false });
+      assert.equal(r114JsEscTsxRes.beforeFloor, 1, "R114 quoted-js-esc-close-colon.tsx beforeFloor must be 1");
+      assert.equal(r114JsEscTsxRes.afterFloor, 0, "R114 quoted-js-esc-close-colon.tsx afterFloor must be 0");
+      assert.equal(r114JsEscTsxRes.manualSkipped.length, 0, "R114 quoted-js-esc-close-colon.tsx must not skip");
+      assert.ok(
+        readFileSync(r114JsEscTsx, "utf8").includes('hover:[data-x=\\"]:focus:foo\\"]:focus-visible:ring-2'),
+        "R114 quoted-js-esc-close-colon.tsx must retain JS-escaped quotes inside arbitrary variant"
+      );
+
+      const r114DecoyTsx = join(r114Dir, "quoted-decoy-group-focus.tsx");
+      writeFileSync(r114DecoyTsx, '<button className={"[data-x=\\"group\\u002dfocus\\"]:group-focus:outline-none"} />\n');
+      const r114DecoyTsxRes = applyFloorFixes(r114DecoyTsx, { dryRun: false, dsCss: false });
+      assert.equal(r114DecoyTsxRes.beforeFloor, 1, "R114 quoted-decoy-group-focus.tsx beforeFloor must be 1");
+      assert.equal(r114DecoyTsxRes.afterFloor, 0, "R114 quoted-decoy-group-focus.tsx afterFloor must be 0");
+      assert.equal(r114DecoyTsxRes.manualSkipped.length, 0, "R114 quoted-decoy-group-focus.tsx must not skip");
+      const r114DecoyOut = readFileSync(r114DecoyTsx, "utf8");
+      assert.ok(
+        r114DecoyOut.includes('[data-x=\\"group\\u002dfocus\\"]:group-focus:ring-2'),
+        "R114 quoted-decoy-group-focus.tsx must emit real :group-focus:ring-2"
+      );
+      assert.equal(
+        r114DecoyOut.includes(':group\\u002dfocus:ring-2'),
+        false,
+        "R114 quoted-decoy-group-focus.tsx must not slice quoted unicode-escaped decoy as focus segment"
+      );
     }
 
     console.log("DSAF_FIX_SELF_TEST_PASSED (dry-run + protectedFiles + backup + CSS/Tailwind/video remediation)");

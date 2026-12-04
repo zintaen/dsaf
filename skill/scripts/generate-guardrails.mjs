@@ -9671,6 +9671,7 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
     }
     dirs.push({
       ruleId,
+      line: startIdx + 1,
       endLine: endIdx + 1,
       isInline,
       multiContainer: multiC,
@@ -9697,6 +9698,7 @@ function collectWaivedReflexLines(rawSrc, commentsList, allowJsxBrace = false, i
       set = new Set();
       waivedByRule.set(d.ruleId, set);
     }
+    for (let ln = d.line; ln <= d.endLine; ln++) set.add(ln);
     set.add(d.targetLine);
   }
   return waivedByRule;
@@ -14979,6 +14981,66 @@ export const Logo = () => (
         assert.equal(res.status, expStatus, `R113 (${label}): ${res.stdout}`);
         for (const expRe of checks) {
           assert.match(res.stdout, expRe, `R113 (${label}): expected ${expRe}, got ${res.stdout}`);
+        }
+      }
+
+      // Round 114 (Area 3: inline multiline dsaf-ignore spans must waive [d.line .. d.endLine])
+      for (const [label, fn, src, env, expStatus, checks] of [
+        [
+          "CSS inline multiline directive waives closing line",
+          "r114-css-closing.css",
+          ".a { /* dsaf-ignore dsaf/hardcoded-color --\n  brand tint override */ color: #123456; }\n",
+          { DSAF_MAX_HARDCODED_COLORS: "0" },
+          0,
+          [/styleColors=0\b/],
+        ],
+        [
+          "CSS inline multiline directive waives both opening and closing lines",
+          "r114-css-both.css",
+          ".a { color: #111; /* dsaf-ignore dsaf/hardcoded-color --\n  brand tint override */ border-color: #222; }\n",
+          { DSAF_MAX_HARDCODED_COLORS: "0" },
+          0,
+          [/styleColors=0\b/],
+        ],
+        [
+          "TSX inline style multiline directive waives closing line",
+          "r114-tsx-style.tsx",
+          'export const X = () => <div style={{ /* dsaf-ignore dsaf/hardcoded-color --\n  custom brand tint required */ color: "#123456" }} />;\n',
+          { DSAF_MAX_HARDCODED_COLORS: "0" },
+          0,
+          [/styleColors=0\b/],
+        ],
+        [
+          "HTML inline multiline directive waives opening and closing lines",
+          "r114-html-both.html",
+          '<div class="w-[123px]" /><!-- dsaf-ignore dsaf/tailwind-arbitrary --\n  custom layout spacing override --><span class="h-[45px]" />\n',
+          { DSAF_MAX_TW_ARBITRARY: "0" },
+          0,
+          [/twArbitrary=0\b/],
+        ],
+        [
+          "Deferred CSS template string multiline directive waives closing line",
+          "r114-styled-tpl.tsx",
+          'import styled from "styled-components";\nexport const C = styled.div`.a { /* dsaf-ignore dsaf/hardcoded-color --\n  legacy chart theme override */ color: #123456; }`;\n',
+          { DSAF_MAX_HARDCODED_COLORS: "0" },
+          0,
+          [/styleColors=0\b/],
+        ],
+        [
+          "neg: line AFTER inline multiline directive must NOT be waived",
+          "r114-neg-after.css",
+          ".a { /* dsaf-ignore dsaf/hardcoded-color --\n  brand tint override */ color: #123456; }\n.b { color: #abcdef; }\n",
+          { DSAF_MAX_HARDCODED_COLORS: "0" },
+          1,
+          [/styleColors=1\b/],
+        ],
+      ]) {
+        const fp = join(r72Dir, fn);
+        writeFileSync(fp, src);
+        const res = runGate(checker, fp, env);
+        assert.equal(res.status, expStatus, `R114 (${label}): ${res.stdout}`);
+        for (const expRe of checks) {
+          assert.match(res.stdout, expRe, `R114 (${label}): expected ${expRe}, got ${res.stdout}`);
         }
       }
     }
