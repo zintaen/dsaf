@@ -356,7 +356,7 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
             }
           }
         }
-        return { end: j, tagLower: rawTag.toLowerCase(), isLower: /^[a-z]/.test(rawTag), selfClosing };
+        return { end: j, attrStart, tagLower: rawTag.toLowerCase(), isLower: /^[a-z]/.test(rawTag), selfClosing };
       }
       if (c === "/") {
         if (j + 1 < limit && src[j + 1] === "/") {
@@ -405,6 +405,7 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
     return null;
   };
   let q = null;
+  let qInJsxAttr = false;
   let lastSig = "";
   const pStack = [];
   const stack = [];
@@ -431,7 +432,7 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
   for (let k = scanStart; k < lineEnd; k++) {
     const ch = str[k];
     if (q) {
-      if (ch === "\\" && k + 1 < lineEnd) {
+      if (!qInJsxAttr && ch === "\\" && k + 1 < lineEnd) {
         const escLen = quotedEscLen(str, k, lineEnd);
         if (str.slice(k, k + escLen).includes("\n")) sawNewline = true;
         else sawNewline = false;
@@ -441,15 +442,17 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
       if (q === "`" && ch === "$" && k + 1 < lineEnd && str[k + 1] === "{") {
         stack.push({ kind: "tpl", braceDepth: 0 });
         q = null;
+        qInJsxAttr = false;
         lastSig = "{";
         resetIdent();
         sawNewline = false;
         k++;
         continue;
       }
-      if (ch === q || (q !== "`" && ch === "\n")) {
+      if (ch === q || (!qInJsxAttr && q !== "`" && ch === "\n")) {
         const closedQuote = ch === q;
         q = null;
+        qInJsxAttr = false;
         lastSig = ch;
         resetIdent();
         sawNewline = !closedQuote && ch === "\n";
@@ -459,6 +462,39 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
       continue;
     }
     const top = stack.length > 0 ? stack[stack.length - 1] : null;
+    if (top && top.kind === "jsxTag") {
+      if (ch === '"' || ch === "'") {
+        q = ch;
+        qInJsxAttr = true;
+        lastSig = ch;
+        resetIdent();
+        sawNewline = false;
+        continue;
+      }
+      if (ch === "{") {
+        stack.push({ kind: "expr", braceDepth: 0 });
+        lastSig = "{";
+        resetIdent();
+        sawNewline = false;
+        continue;
+      }
+      if (ch === "/" && k + 1 < lineEnd && str[k + 1] === "/") {
+        if (k >= lineStart) return k;
+        const nl = str.indexOf("\n", k + 2);
+        if (nl === -1 || nl >= lineEnd) return -1;
+        sawNewline = true;
+        k = nl;
+        continue;
+      }
+      if (ch === "/" && k + 1 < lineEnd && str[k + 1] === "*") {
+        const ce = str.indexOf("*/", k + 2);
+        if (ce === -1 || ce + 2 > lineEnd) return -1;
+        if (str.slice(k, ce + 2).includes("\n")) sawNewline = true;
+        k = ce + 1;
+        continue;
+      }
+      continue;
+    }
     if (top && top.kind === "jsx") {
       if (!top.rawText && ch === "{") {
         stack.push({ kind: "expr", braceDepth: 0 });
@@ -516,6 +552,12 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
             k = openRes.end;
             continue;
           }
+          const fullOpenRes = scanSimpleJsxTagEnd(str, k, str.length);
+          if (fullOpenRes && fullOpenRes.attrStart <= lineEnd) {
+            stack.push({ kind: "jsxTag", tag: fullOpenRes.tagLower });
+            k = fullOpenRes.attrStart - 1;
+            continue;
+          }
         }
       }
       continue;
@@ -533,6 +575,7 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
           stack.pop();
           if (top.kind === "tpl") {
             q = "`";
+            qInJsxAttr = false;
             resetIdent();
             sawNewline = false;
             continue;
@@ -569,6 +612,12 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
         if (openRes) {
           pushJsxOpenTag(openRes);
           k = openRes.end;
+          continue;
+        }
+        const fullOpenRes = scanSimpleJsxTagEnd(str, k, str.length);
+        if (fullOpenRes && fullOpenRes.attrStart <= lineEnd) {
+          stack.push({ kind: "jsxTag", tag: fullOpenRes.tagLower });
+          k = fullOpenRes.attrStart - 1;
           continue;
         }
       }
@@ -609,6 +658,7 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
     }
     if (ch === '"' || ch === "'" || ch === "`") {
       q = ch;
+      qInJsxAttr = false;
       lastSig = ch;
       resetIdent();
       sawNewline = false;
@@ -709,9 +759,7 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
   if (ch === "]") return true;
   if (ch === ")") {
     const BT = "`";
-    const rawWin = Math.max(minStart, q - 8192);
-    const winNl = rawWin > minStart ? s.indexOf("\n", rawWin) : -1;
-    const scanStart = rawWin === minStart ? minStart : winNl !== -1 && winNl < q ? winNl + 1 : rawWin;
+    const scanStart = minStart;
     const openParens = [];
     let matchedOpen = -1;
     let qF = null;
@@ -720,8 +768,7 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
     let lastPoppedCtrl = false;
     let lastBangIsNonNull = false;
     const isCtrlWord = (pos) => {
-      let kwEnd = pos - 1;
-      while (kwEnd >= scanStart && /\s/.test(s[kwEnd])) kwEnd--;
+      let kwEnd = skipWsAndBlockCommentsBack(s, pos - 1, scanStart, true);
       if (kwEnd >= scanStart && /[A-Za-z0-9_$]/.test(s[kwEnd])) {
         let kwStart = kwEnd;
         while (kwStart > scanStart && /[A-Za-z0-9_$]/.test(s[kwStart - 1])) kwStart--;
@@ -2544,7 +2591,7 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
       }
       const effMinStart = sjInfo ? sjInfo.frame.bodyStart : 0;
       if (ch === "/") {
-        const lbStart = Math.max(effMinStart, i - 8192);
+        const lbStart = lastSig === "!" ? effMinStart : Math.max(effMinStart, i - 8192);
         const win = chars.slice(lbStart, Math.min(pos, i + 4096)).join("");
         const reEnd = skipJsRegexInExpr(win, i - lbStart, lastSig, 0, true, effAllowJsx);
         if (reEnd !== -1 && lbStart + reEnd <= pos) {
@@ -3137,7 +3184,7 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
           lastSig === "%" &&
           (/(?:rgb|rgba|hsl|hsla|hwb|lab|lch|oklab|oklch|color|color-mix)\s*\([^;{}]*$/i.test(s.slice(Math.max(0, i - 64), i)) ||
             /\d(?:\.\d+)?%\s*$/.test(s.slice(Math.max(0, i - 32), i)));
-        const tsBangWinStart = Math.max(jsBoundaryStart, i - 8256);
+        const tsBangWinStart = jsBoundaryStart;
         const allowJsxAtBang =
           lastSig === "!"
             ? optObj.allowJsx !== undefined
@@ -7809,16 +7856,22 @@ export function unwrapStaticJsPropKey(rawKey, findBalFn = null) {
   const k = String(rawKey || "").trim();
   if (!k) return "";
   const bal = findBalFn || ((str, oi, oc, cc) => findBalancedDelimEndSimple(str, oi, oc, cc, false));
+  const trimKeyWsAndComments = (s) => {
+    const st = skipJsWsAndComments(s, 0);
+    if (st >= s.length) return "";
+    const en = skipWsAndJsCommentsBack(s, s.length - 1, st, false);
+    return en >= st ? s.slice(st, en + 1) : "";
+  };
   if (k.startsWith("[") && bal(k, 0, "[", "]") === k.length - 1) {
-    let innerKey = k.slice(1, -1).trim();
+    let innerKey = trimKeyWsAndComments(k.slice(1, -1));
     while (innerKey) {
       const cut = stripTrailingTsCastEnd(innerKey, 0, innerKey.length, bal);
       if (cut !== innerKey.length) {
-        innerKey = innerKey.slice(0, cut).trim();
+        innerKey = trimKeyWsAndComments(innerKey.slice(0, cut));
         continue;
       }
       if (innerKey.startsWith("(") && bal(innerKey, 0, "(", ")") === innerKey.length - 1) {
-        innerKey = innerKey.slice(1, -1).trim();
+        innerKey = trimKeyWsAndComments(innerKey.slice(1, -1));
         continue;
       }
       break;
@@ -7844,6 +7897,92 @@ export function stripTrailingTsCastEnd(str, start, end, findBalFn = null) {
   if (l >= r) return r;
   const findCloseBrace = (idx) =>
     findBalFn ? findBalFn(str, idx, "{", "}") : findBalancedDelimEndSimple(str, idx, "{", "}");
+  const skipWsAndCommentsTo = (pos) => {
+    let pt = pos;
+    while (pt < r) {
+      if (/\s/.test(str[pt])) {
+        pt++;
+        continue;
+      }
+      if (str[pt] === "/" && pt + 1 < r && str[pt + 1] === "/") {
+        const nl = str.indexOf("\n", pt + 2);
+        pt = nl === -1 || nl >= r ? r : nl + 1;
+        continue;
+      }
+      if (str[pt] === "/" && pt + 1 < r && str[pt + 1] === "*") {
+        const ce = str.indexOf("*/", pt + 2);
+        pt = ce === -1 || ce + 2 > r ? r : ce + 2;
+        continue;
+      }
+      break;
+    }
+    return pt;
+  };
+  const skipBalancedGenericTypeArgs = (ltIdx) => {
+    if (str[ltIdx] !== "<") return -1;
+    let gq = null;
+    let gAngle = 1;
+    let gp = 0;
+    let gb = 0;
+    let gbr = 0;
+    let gk = ltIdx + 1;
+    while (gk < r && gAngle > 0) {
+      const gc = str[gk];
+      if (gq) {
+        if (gc === "\\" && gk + 1 < r) {
+          gk += quotedEscLen(str, gk, r);
+          continue;
+        }
+        if (gq === "`" && gc === "$" && gk + 1 < r && str[gk + 1] === "{") {
+          const gse = findCloseBrace(gk + 1);
+          if (gse === -1 || gse >= r) return -1;
+          gk = gse + 1;
+          continue;
+        }
+        if (gc === gq || (gq !== "`" && gc === "\n")) gq = null;
+        gk++;
+        continue;
+      }
+      if (gc === "/" && gk + 1 < r && str[gk + 1] === "/") {
+        const nl = str.indexOf("\n", gk + 2);
+        if (nl === -1 || nl >= r) return -1;
+        gk = nl + 1;
+        continue;
+      }
+      if (gc === "/" && gk + 1 < r && str[gk + 1] === "*") {
+        const ce = str.indexOf("*/", gk + 2);
+        if (ce === -1 || ce + 2 > r) return -1;
+        gk = ce + 2;
+        continue;
+      }
+      if (gc === '"' || gc === "'" || gc === "`") gq = gc;
+      else if (gc === "(") gp++;
+      else if (gc === ")") gp = Math.max(0, gp - 1);
+      else if (gc === "[") gb++;
+      else if (gc === "]") gb = Math.max(0, gb - 1);
+      else if (gc === "{") gbr++;
+      else if (gc === "}") gbr = Math.max(0, gbr - 1);
+      else if (gc === "<") gAngle++;
+      else if (gc === ">" && str[gk - 1] !== "=") {
+        gAngle--;
+        if (gAngle === 0) {
+          gk++;
+          break;
+        }
+      } else if (gc === ";" && gAngle === 1 && gp === 0 && gb === 0 && gbr === 0) {
+        return -1;
+      }
+      gk++;
+    }
+    if (gAngle !== 0) return -1;
+    const afterG = skipWsAndCommentsTo(gk);
+    if (afterG >= r) return gk;
+    const nextCh = str[afterG];
+    if (nextCh === "[" || nextCh === "|" || nextCh === "&" || nextCh === ".") return gk;
+    if (str.startsWith("=>", afterG)) return gk;
+    if (/^(?:as|satisfies|extends)(?=$|[\s/[({`"'])/.test(str.slice(afterG, Math.min(r, afterG + 12)))) return gk;
+    return -1;
+  };
   let p = 0;
   let b = 0;
   let br = 0;
@@ -7870,6 +8009,16 @@ export function stripTrailingTsCastEnd(str, start, end, findBalFn = null) {
         q = null;
         lastSig = c;
       }
+      continue;
+    }
+    if (c === "/" && k + 1 < r && str[k + 1] === "/") {
+      const nl = str.indexOf("\n", k + 2);
+      k = nl === -1 || nl >= r ? r - 1 : nl;
+      continue;
+    }
+    if (c === "/" && k + 1 < r && str[k + 1] === "*") {
+      const ce = str.indexOf("*/", k + 2);
+      k = ce === -1 || ce + 2 > r ? r - 1 : ce + 1;
       continue;
     }
     const reEnd = skipJsRegexInExpr(str, k, lastSig, l);
@@ -7911,18 +8060,89 @@ export function stripTrailingTsCastEnd(str, start, end, findBalFn = null) {
         hasOuterSwitch = true;
         break;
       }
-      if (
-        firstCastPos === -1 &&
-        lastSig &&
-        lastSig !== "." &&
-        (c === "a" || c === "s") &&
-        (k === l || !/[A-Za-z0-9_$]/.test(str[k - 1]))
-      ) {
-        const kwMatch = /^(?:as|satisfies)(?=\s)/.exec(str.slice(k, Math.min(r, k + 12)));
-        if (kwMatch) {
-          firstCastPos = k;
-          k += kwMatch[0].length - 1;
-          lastSig = kwMatch[0][kwMatch[0].length - 1];
+      if (firstCastPos !== -1) {
+        if (c === "=" && k + 1 < r && str[k + 1] === ">") {
+          lastSig = "=>";
+          k++;
+          continue;
+        }
+        if (c === "<") {
+          if (str[k + 1] !== "=" && str[k + 1] !== "<" && lastSig === "id") {
+            const gEnd = skipBalancedGenericTypeArgs(k);
+            if (gEnd !== -1) {
+              k = gEnd - 1;
+              lastSig = ">";
+              continue;
+            }
+          }
+          hasOuterSwitch = true;
+          break;
+        }
+        if (c === ">") {
+          hasOuterSwitch = true;
+          break;
+        }
+        if (
+          c === "+" ||
+          c === "*" ||
+          c === "/" ||
+          c === "%" ||
+          c === "^" ||
+          c === "," ||
+          c === ";" ||
+          c === "=" ||
+          (c === "!" && str[k + 1] === "=")
+        ) {
+          hasOuterSwitch = true;
+          break;
+        }
+        if (c === "-") {
+          const afterDash = skipWsAndCommentsTo(k + 1);
+          const isNegNumType =
+            str[k + 1] !== "-" &&
+            str[k + 1] !== "=" &&
+            (lastSig === "castKw" || lastSig === "|" || lastSig === "&" || lastSig === "=>") &&
+            afterDash < r &&
+            /[0-9]/.test(str[afterDash]);
+          if (!isNegNumType) {
+            hasOuterSwitch = true;
+            break;
+          }
+          lastSig = "-";
+          continue;
+        }
+        if (/[A-Za-z0-9_$]/.test(c)) {
+          let wEnd = k + 1;
+          while (wEnd < r && /[A-Za-z0-9_$]/.test(str[wEnd])) wEnd++;
+          const w = str.slice(k, wEnd);
+          if (lastSig !== "." && /^(?:in|instanceof)$/.test(w)) {
+            hasOuterSwitch = true;
+            break;
+          }
+          lastSig = lastSig !== "." && /^(?:as|satisfies)$/.test(w) ? "castKw" : "id";
+          k = wEnd - 1;
+          continue;
+        }
+      } else {
+        if (
+          lastSig &&
+          lastSig !== "." &&
+          (c === "a" || c === "s") &&
+          (k === l || !/[A-Za-z0-9_$]/.test(str[k - 1]))
+        ) {
+          const kwMatch = /^(?:as|satisfies)(?=\s|\/[/*])/.exec(str.slice(k, Math.min(r, k + 12)));
+          if (kwMatch) {
+            firstCastPos = k;
+            k += kwMatch[0].length - 1;
+            lastSig = "castKw";
+            continue;
+          }
+        }
+        if (/[A-Za-z0-9_$]/.test(c)) {
+          let wEnd = k + 1;
+          while (wEnd < r && /[A-Za-z0-9_$]/.test(str[wEnd])) wEnd++;
+          lastSig = "id";
+          k = wEnd - 1;
           continue;
         }
       }
@@ -7933,8 +8153,7 @@ export function stripTrailingTsCastEnd(str, start, end, findBalFn = null) {
   }
   if (hasOuterSwitch) return r;
   if (firstCastPos !== -1) {
-    let cut = firstCastPos;
-    while (cut > l && /\s/.test(str[cut - 1])) cut--;
+    const cut = skipWsAndJsCommentsBack(str, firstCastPos - 1, l, false) + 1;
     if (cut > l) return cut;
   }
   if (
@@ -14990,6 +15209,101 @@ function runSelfTest() {
         stripCommentsPreservingLines(r122Src5, { filePath: "App.tsx" }),
         /\/\/ note/,
         "R122 5: ASI newline before logical !/foo/ regex must still strip trailing line comment"
+      );
+    }
+
+    {
+      // R123 regression tests (Area 4: isTsNonNullBang >8192 window, stripTrailingTsCastEnd binary/comments, multiline JSX attr quotes)
+      const cond450 = Array.from({ length: 450 }, (_, i) => `  flag_${i}_long_name`).join(" &&\n");
+      const r123sA = `if (\n${cond450}\n) !/a"b/.test(s); // dsaf-ignore all -- fallback\nconst x = 1;\n`;
+      assert.doesNotMatch(
+        stripCommentsPreservingLines(r123sA, { filePath: "a.ts" }),
+        /dsaf-ignore all/,
+        "R123 F1-A: >8192-char if(...) !/regex/ must strip trailing comment"
+      );
+      assert.equal(
+        parseInlineIgnores(r123sA, { filePath: "a.ts" }).length,
+        1,
+        "R123 F1-A: >8192-char if(...) !/regex/ must parse inline waiver"
+      );
+
+      const r123sScript = `<script>\nif (\n${cond450}\n) !/a"b" <\\/script>/.test(s);\n</script>`;
+      const r123ScriptClose = findScriptCloseRaw(r123sScript, r123sScript.indexOf("<script>") + 8, false);
+      assert.equal(
+        r123ScriptClose?.closeStart,
+        r123sScript.lastIndexOf("</script>"),
+        "R123 F1-Script: >8192-char if(...) !/regex/ must close at real </script>"
+      );
+
+      const r123sScriptStr = `<script>\nif (\n${cond450}\n) !/a"b/.test(s); const t = "</script>";\n</script>`;
+      const r123ScriptStrClose = findScriptCloseRaw(r123sScriptStr, r123sScriptStr.indexOf("<script>") + 8, false);
+      assert.equal(
+        r123ScriptStrClose?.closeStart,
+        r123sScriptStr.lastIndexOf("</script>"),
+        "R123 F1-ScriptStr: >8192-char if(...) !/a\"b/ before string </script> must close at real </script>"
+      );
+
+      const r123sBal = `{\nif (\n${cond450}\n) !/a"b" }/.test(s);\n}`;
+      assert.equal(
+        findBalancedDelimEndSimple(r123sBal, 0, "{", "}", true),
+        r123sBal.length - 1,
+        "R123 F1-Bal: >8192-char if(...) !/regex/ must balance outer brace"
+      );
+
+      const r123sJsx = `<div data-x={(() => {\n  if (\n${cond450}\n) !/a"b" } \\/>/.test(s);\n})()} /><span>after</span>`;
+      assert.equal(
+        skipJsxElementIfAllowed(r123sJsx, 0),
+        r123sJsx.indexOf("<span>"),
+        "R123 F1-Jsx: >8192-char if(...) !/regex/ must find real self-closing />"
+      );
+
+      const r123sB = `<script>\nconst r = (\n  /* ${"a".repeat(450)}\n  if (\n  ${"b".repeat(8000)} */\n  x\n)! / 2 + "a /i </script>";\n</script>`;
+      const r123sBClose = findScriptCloseRaw(r123sB, r123sB.indexOf("<script>") + 8, false);
+      assert.equal(
+        r123sBClose?.closeStart,
+        r123sB.lastIndexOf("</script>"),
+        "R123 F1-B: >8192-char ( /* if ( */ x )! / 2 must close at real </script>"
+      );
+
+      // Finding 2: top-level binary operators after as/satisfies + generic/union/negative-literal casts
+      assert.equal(
+        unwrapStaticJsPropKey("['color' as const + 'Hover']"),
+        "['color' as const + 'Hover']",
+        "R123 F2: dynamic key with + after cast must stay un-unwrapped"
+      );
+      for (const expr of [
+        "x as number + 1",
+        "x as number - 1",
+        "x as number < 5",
+        "x as number > 5",
+        "x as number === 1",
+        "x as string in obj",
+        "x as Array<number> + 1",
+      ]) {
+        assert.equal(stripTrailingTsCastEnd(expr, 0, expr.length), expr.length, `R123 F2: '${expr}' must preserve binary op`);
+      }
+      for (const [expr, expected] of [
+        ["x as Record<string, (a: number) => void>", "x"],
+        ["x as -1 | 1", "x"],
+        ["x as unknown as number", "x"],
+      ]) {
+        assert.equal(expr.slice(0, stripTrailingTsCastEnd(expr, 0, expr.length)), expected, `R123 F2 pos: '${expr}'`);
+      }
+
+      // Finding 3: comments in stripTrailingTsCastEnd and unwrapStaticJsPropKey
+      assert.equal("x /* as note */".slice(0, stripTrailingTsCastEnd("x /* as note */", 0, 15)), "x /* as note */", "R123 F3: block comment");
+      assert.equal("x // as note\n".slice(0, stripTrailingTsCastEnd("x // as note\n", 0, 13)), "x // as note", "R123 F3: line comment");
+      assert.equal(unwrapStaticJsPropKey("['color' /* note */ as const]"), "color", "R123 F3: mid-key comment before cast");
+      assert.equal(unwrapStaticJsPropKey("[/* lead */ 'color' /* trail */]"), "color", "R123 F3: leading/trailing key comments");
+
+      // Finding 4: multiline JSX quoted attributes before lineEnd
+      const r123Attr1 = '<div title="a\n" a={foo! // comment\n / 2 / 3} />';
+      assert.equal(skipJsRegexInExpr(r123Attr1, r123Attr1.indexOf("/ 2"), "!"), -1, "R123 F4: multiline JSX attr before div /");
+      const r123Attr2 = '<div title="a\n" a={! // foo\n<Comp />} />';
+      assert.equal(
+        skipJsxElementIfAllowed(r123Attr2, r123Attr2.indexOf("<Comp"), r123Attr2.length, "!"),
+        r123Attr2.indexOf("<Comp") + "<Comp />".length,
+        "R123 F4: multiline JSX attr before <Comp />"
       );
     }
 
