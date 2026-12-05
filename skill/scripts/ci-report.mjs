@@ -207,9 +207,11 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
   const prevStyleOpenAbs = prevStyleOpen !== -1 ? minStart + prevStyleOpen : -1;
   const hasPriorBt = lineStart > minStart && str.lastIndexOf("`", lineStart - 1) >= minStart;
   const hasPriorJsx = allowJsx && lineStart > minStart && str.lastIndexOf("<", lineStart - 1) >= minStart;
+  const singleSlashIdx = lineStart > minStart ? str.indexOf("/", lineStart) : -1;
+  const hasSlashBeforeComment = singleSlashIdx !== -1 && singleSlashIdx < firstSlash;
   let scanStart = lineStart;
-  if (hasBt || hasBlockClose || maybeInBlock || prevStyleOpenAbs !== -1 || hasPriorBt || hasPriorJsx) {
-    if (hasPriorBt || hasPriorJsx) {
+  if (hasBt || hasBlockClose || maybeInBlock || prevStyleOpenAbs !== -1 || hasPriorBt || hasPriorJsx || hasSlashBeforeComment) {
+    if (hasPriorBt || hasPriorJsx || hasSlashBeforeComment) {
       scanStart = minStart;
     } else {
       let anchor = Math.max(minStart, lineStart - 4096);
@@ -855,7 +857,8 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
           }
           const isGeneric = !hasComponentTypeArgs && (isDefaultGeneric || isExtendsGeneric || isTsModifierGeneric || isGenericAfterParen);
           ctxStackF.pop();
-          if (!isSelf && !isVoid && topF.name !== "script" && topF.name !== "style" && !isGeneric) {
+          const isRawLowerTag = topF.isLower && (topF.name === "script" || topF.name === "style");
+          if (!isSelf && !isVoid && !isRawLowerTag && !isGeneric) {
             ctxStackF.push({ kind: "markup", tag: topF.name });
           }
           lastSigF = ">";
@@ -1641,7 +1644,8 @@ function isHtmlAttrAssign(chars, quoteIdx) {
             const isGeneric =
               /(?:^|\s)extends(?:\s|$)/.test(tagInner) ||
               (!curTagHasContent && /^\s*\([^)]*\)\s*(?:=>|:)/.test(tail.slice(k + 1, Math.min(tail.length, k + 256))));
-            if (!isSelf && !isVoid && curTagName !== "script" && curTagName !== "style" && !isGeneric) {
+            const isRawLowerTag = curTagIsLower && (curTagName === "script" || curTagName === "style");
+            if (!isSelf && !isVoid && !isRawLowerTag && !isGeneric) {
               markupStack.push(curTagName);
             }
           }
@@ -15786,6 +15790,59 @@ function runSelfTest() {
       assert.ok(
         transformStyleJsxCssSpansPreservingJs('{`.a { content: "a;b" ${flag ? "#ff0000" : "#000000"} }`}', maskCssQuotedStringsPreservingLines).includes('${flag ? "#ff0000" : "#000000"}'),
         "R126 B4 neg3: trailing expr after quoted string must stay intact"
+      );
+    }
+
+    // Round 127 regressions
+    {
+      // Bug 1 [MEDIUM]: PascalCase <Style> / <Script> JSX components enter markup mode in isTsNonNullBang & isHtmlAttrAssign
+      for (const tag of ["Style", "Script"]) {
+        const src = `if (render(<${tag}>a ( b</${tag}>)) !/\`"/.test(x);\n// dsaf-ignore dsaf/hardcoded-color -- valid reason here\nconst c = "#ff00aa";\n`;
+        assert.equal(skipJsRegexInExpr(src, src.indexOf("/`"), "!", 0, true, true), src.indexOf(".test"), `R127 B1 (${tag}): must lex /.../ regex`);
+        assert.doesNotMatch(stripCommentsPreservingLines(src, { filePath: "App.tsx" }), /dsaf-ignore/, `R127 B1 (${tag}): waiver comment must strip`);
+        assert.equal(parseInlineIgnores(src, { filePath: "App.tsx" }).length, 1, `R127 B1 (${tag}): inline ignore must parse`);
+        const res = applyIgnores(
+          [{ file: "App.tsx", line: 3, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "error", message: "Hardcoded color" }],
+          src,
+          "App.tsx",
+          { reportUnusedIgnores: true }
+        );
+        assert.equal(res.active.length, 0, `R127 B1 (${tag}): active findings must be 0`);
+        assert.equal(res.waived.length, 1, `R127 B1 (${tag}): waived findings must be 1`);
+      }
+
+      const r127TwinAttr = '<Style>x = "keep\n// keep"</Style>\n';
+      assert.deepEqual(parseInlineIgnores(r127TwinAttr, { filePath: "App.tsx" }), []);
+      assert.match(stripCommentsPreservingLines(r127TwinAttr, { filePath: "App.tsx" }), /\/\/ keep/, "R127 B1 twin: isHtmlAttrAssign keeps <Style> prose comment");
+
+      // Bug 2 [MEDIUM]: findLineCommentStartOnLine preserves prior-line context when continuation line has / before //
+      const r127Bug2 = 'const r = (x\n  / 2 + "/g " + "x // )")!\n  / 2 + "/g " + "#ff00aa"; // dsaf-ignore dsaf/hardcoded-color -- valid reason here\n';
+      assert.equal(skipJsRegexInExpr(r127Bug2, r127Bug2.indexOf("/ 2", r127Bug2.indexOf("!")), "!", 0, true, false), -1, "R127 B2: ! after (...) is TS non-null");
+      assert.doesNotMatch(stripCommentsPreservingLines(r127Bug2, { filePath: "a.ts" }), /dsaf-ignore/, "R127 B2: trailing waiver comment must strip");
+      assert.equal(parseInlineIgnores(r127Bug2, { filePath: "a.ts" }).length, 1, "R127 B2: trailing inline ignore must parse");
+      const r127B2Res = applyIgnores(
+        [{ file: "a.ts", line: 3, ruleId: "dsaf/hardcoded-color", tier: "reflex", severity: "error", message: "Hardcoded color" }],
+        r127Bug2,
+        "a.ts",
+        { reportUnusedIgnores: true }
+      );
+      assert.equal(r127B2Res.active.length, 0, "R127 B2: active findings must be 0");
+      assert.equal(r127B2Res.waived.length, 1, "R127 B2: waived findings must be 1");
+
+      const r127CtrlLine = 'if (\n  x\n) /a"/.test(" // not comment"); // real comment';
+      const r127CtrlLineStart = r127CtrlLine.lastIndexOf("\n") + 1;
+      assert.equal(
+        findLineCommentStartOnLine(r127CtrlLine, r127CtrlLineStart, r127CtrlLine.length, 0, false),
+        r127CtrlLine.indexOf("// real comment"),
+        "R127 B2 ctrl): control paren spanning newline must lex /a\"/ as regex and find trailing comment"
+      );
+
+      const r127DivLine = 'const r = (x\n  + 1)!\n  / 2 + "/g " + "x // )";';
+      const r127DivLineStart = r127DivLine.lastIndexOf("\n") + 1;
+      assert.equal(
+        findLineCommentStartOnLine(r127DivLine, r127DivLineStart, r127DivLine.length, 0, false),
+        -1,
+        "R127 B2 div: division / after ! spanning newline must not invert string quotes"
       );
     }
 
