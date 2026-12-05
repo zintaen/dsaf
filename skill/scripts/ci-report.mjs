@@ -1161,6 +1161,21 @@ function isRawHtmlTag(tagObjOrRaw, expectedLower, caseSensitive = false) {
   return caseSensitive ? raw === expectedLower : raw.toLowerCase() === expectedLower;
 }
 
+function isRcdataHtmlTag(tagObjOrRaw, caseSensitive = false) {
+  return isRawHtmlTag(tagObjOrRaw, "title", caseSensitive) || isRawHtmlTag(tagObjOrRaw, "textarea", caseSensitive);
+}
+
+function findRcdataCloseRaw(src, bodyStart, tagName) {
+  const s = String(src || "");
+  const safe = String(tagName || "").toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (!safe) return null;
+  const re = new RegExp(`</${safe}(?:[\\s/][^>]*)?>`, "gi");
+  re.lastIndex = Math.max(0, bodyStart);
+  const m = re.exec(s);
+  if (!m) return null;
+  return { closeStart: m.index, closeEnd: m.index + m[0].length };
+}
+
 function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx = true) {
   const p = skipLineComments ? skipWsAndJsCommentsBack(s, idx - 1, minStart, allowJsx) : skipWsAndBlockCommentsBack(s, idx - 1, minStart, true, allowJsx);
   if (p < minStart || s[p] !== "!") return false;
@@ -1795,6 +1810,10 @@ export function findSvgBlockRanges(src, options = {}) {
             const ci = findScriptCloseRaw(s, knownTag.end, allowScriptJsx);
             scan = ci ? ci.closeEnd : knownTag.end;
             continue;
+          } else if (sfcFlags.isMarkupSfc && !knownTag.selfClosing && isRcdataHtmlTag(knownTag, svgRawHtmlCaseSens)) {
+            const ci = findRcdataCloseRaw(s, knownTag.end, knownTag.tag);
+            scan = ci ? ci.closeEnd : s.length;
+            continue;
           }
           scan = knownTag.end;
           continue;
@@ -1821,6 +1840,11 @@ export function findSvgBlockRanges(src, options = {}) {
             const allowScriptJsx = /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(s.slice(innerTag.start, innerTag.end));
             const ci = findScriptCloseRaw(s, innerTag.end, allowScriptJsx);
             scan = ci ? ci.closeEnd : innerTag.end;
+            continue;
+          }
+          if (sfcFlags.isMarkupSfc && !innerTag.selfClosing && isRcdataHtmlTag(innerTag, svgRawHtmlCaseSens)) {
+            const ci = findRcdataCloseRaw(s, innerTag.end, innerTag.tag);
+            scan = ci ? ci.closeEnd : s.length;
             continue;
           }
           scan = innerTag.end;
@@ -2934,13 +2958,6 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
         continue;
       }
       if (ch === "<") {
-        if (t.startsWith("<!--", i)) {
-          const ce = t.indexOf("-->", i + 4);
-          if (ce !== -1) {
-            i = ce + 3;
-            continue;
-          }
-        }
         const canJsxHere =
           lastSig === "" ||
           lastSig === "control)" ||
@@ -2948,6 +2965,13 @@ function canStartTemplateAfterPrefix(s, backtickIdx, effCtx, cleanCtxEnd, ctxLen
           lastSig === "kw" ||
           (lastSig.length === 1 && /[=([,{}:?+&|!~;><*/%^+-]/.test(lastSig));
         if (canJsxHere) {
+          if (t.startsWith("<!--", i)) {
+            const ce = t.indexOf("-->", i + 4);
+            if (ce !== -1) {
+              i = ce + 3;
+              continue;
+            }
+          }
           if (t.startsWith("<>", i)) {
             stack.push({ kind: "markup", tag: "", start: i });
             lastSig = ">";
@@ -3248,6 +3272,13 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
     rawTagCloseEnd = closeInfo ? closeInfo.closeEnd : -1;
     return false;
   };
+  const isRcdataRaw = () => inRawTag === "title" || inRawTag === "textarea";
+  const enterRcdataTag = (tagRes, bodyStartPos) => {
+    inRawTag = tagRes.tag;
+    const closeInfo = findRcdataCloseRaw(rawSrc, bodyStartPos, tagRes.tag);
+    rawTagCloseStart = closeInfo ? closeInfo.closeStart : -1;
+    rawTagCloseEnd = closeInfo ? closeInfo.closeEnd : -1;
+  };
   const advanceTo = (pos) => {
     if (fmFenceEnd !== -1 && i < fmFenceEnd) {
       if (pos <= fmFenceEnd) return null;
@@ -3317,7 +3348,7 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
         }
         if (ch === quote || (quote !== "`" && ch === "\n")) {
           quote = null;
-          lastSig = ch;
+          lastSig = ch === "\n" ? "" : ch;
         }
         i++;
         continue;
@@ -3403,6 +3434,8 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
               const rawHtmlCaseSens = effAllowJsx || effBraceExprs || mustacheExprs;
               if (isRawHtmlTag(tagRes, "script", rawHtmlCaseSens) || isRawHtmlTag(tagRes, "style", rawHtmlCaseSens)) {
                 enteredScriptJsx = enterScriptOrStyleTag(tagRes, win.slice(0, tagRes.end), i + tagRes.end, !effIsMarkupSfc);
+              } else if (effIsMarkupSfc && isRcdataHtmlTag(tagRes, rawHtmlCaseSens)) {
+                enterRcdataTag(tagRes, i + tagRes.end);
               } else if (!(/^[a-z]/.test(win[1] || "") && VOID_HTML_TAGS.has(tagRes.tag))) ctxStack.push({ kind: "markup", tag: tagRes.tag });
             }
             i += tagRes.end;
@@ -3549,7 +3582,7 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
   };
   isInOpenMarkup.inCodeContext = (pos) => {
     getPartialAt(pos);
-    return Boolean(inRawTag || (fmFenceEnd !== -1 && pos < fmFenceEnd) || activeScriptJsx());
+    return Boolean((inRawTag && !isRcdataRaw()) || (fmFenceEnd !== -1 && pos < fmFenceEnd) || activeScriptJsx());
   };
   isInOpenMarkup.inStyleTag = (pos) => {
     getPartialAt(pos);
@@ -3578,6 +3611,11 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
   isInOpenMarkup.isScriptBodyStart = (pos) => {
     getPartialAt(pos);
     return enteredScriptBodies.has(pos);
+  };
+  isInOpenMarkup.rcdataCloseEndAt = (pos) => {
+    getPartialAt(pos);
+    if (!isRcdataRaw()) return -1;
+    return rawTagCloseEnd === -1 ? rawSrc.length : rawTagCloseEnd;
   };
   return isInOpenMarkup;
 }
@@ -3628,6 +3666,14 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
     if (!quote && (scriptBodyStarts.has(i) || (!isCssOnlyScan && i > 0 && s[i - 1] === ">" && isInOpenMarkupAt.isScriptBodyStart(i)))) {
       jsBoundaryStart = i;
       lastSig = "";
+    }
+    if (!quote && isMarkupSfc && i > 0 && s[i - 1] === ">") {
+      const rcEnd = isInOpenMarkupAt.rcdataCloseEndAt(i);
+      if (rcEnd !== -1) {
+        i = rcEnd;
+        lastSig = ">";
+        continue;
+      }
     }
     const ch = s[i];
     const next = i + 1 < s.length ? s[i + 1] : "";
@@ -3889,14 +3935,27 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
       continue;
     }
     if (ch === "<" && s.startsWith("<!--", i)) {
-      const end = s.indexOf("-->", i + 4);
-      const stop = end === -1 ? s.length : end + 3;
-      if (collectTokens && end !== -1) {
-        tokens.push({ kind: "html", text: s.slice(i, stop), start: i, end: stop });
+      const isNonMarkupCodeFile = isCssOnlyScan || /\.(?:[cm]?[jt]s)$/i.test(lowerFp);
+      const looksLikeJsLtNotDec =
+        /[A-Za-z0-9_$)\]]/.test(lastSig) &&
+        (/^\s*[A-Za-z_$]/.test(s.slice(i + 4, i + 24)) || s.indexOf("-->", i + 4) === -1);
+      const canStartHtmlComment =
+        !isNonMarkupCodeFile &&
+        (isInOpenMarkupAt(i) ||
+          (!isMarkupSfc &&
+            !lowerFp &&
+            !isInOpenMarkupAt.inCodeContext(i) &&
+            (lastSig === "" || lastSig === ">" || !looksLikeJsLtNotDec)));
+      if (canStartHtmlComment) {
+        const end = s.indexOf("-->", i + 4);
+        const stop = end === -1 ? s.length : end + 3;
+        if (collectTokens && end !== -1) {
+          tokens.push({ kind: "html", text: s.slice(i, stop), start: i, end: stop });
+        }
+        maskRangePreservingLines(chars, i, stop);
+        i = stop;
+        continue;
       }
-      maskRangePreservingLines(chars, i, stop);
-      i = stop;
-      continue;
     }
     if (isMarkupSfc && ch === "<" && /^<script(?=[\s/>])/i.test(s.slice(i, i + 10)) && isInOpenMarkupAt(i)) {
       const scTag = parseMarkupOpenTagCore(s, i, sfcBraceExprs, true);
@@ -5956,7 +6015,12 @@ export function findBalancedDelimEndSimple(s, openIdx, openCh, closeCh, allowJsx
       lastSig = "/";
       continue;
     }
-    if ((allowJsx || stopOnUnmatchedCloseTag) && ch === "<" && s.startsWith("<!--", i)) {
+    if (
+      (allowJsx || stopOnUnmatchedCloseTag) &&
+      ch === "<" &&
+      s.startsWith("<!--", i) &&
+      isJsxStartAllowedAt(s, i, lastSig, openIdx + 1)
+    ) {
       const ce = s.indexOf("-->", i + 4);
       if (ce !== -1) {
         i = ce + 2;
@@ -10159,6 +10223,15 @@ export function scanMarkupContexts(src, options = {}) {
             const isScssTag = /\blang\s*=\s*["']s[ca]ss["']/i.test(s.slice(tagObj.start, tagObj.end));
             const closeInfo = findStyleCloseRaw(s, tagObj.end, isScssTag, false);
             i = closeInfo ? closeInfo.closeEnd : tagObj.end;
+          } else if (!tagObj.selfClosing && isRcdataHtmlTag(tagObj, sfcCaseSens)) {
+            const closeInfo = findRcdataCloseRaw(s, tagObj.end, tagObj.tag);
+            if (closeInfo) {
+              if (closeInfo.closeStart > tagObj.end) proseSpans.push([tagObj.end, closeInfo.closeStart]);
+              i = closeInfo.closeEnd;
+            } else {
+              if (s.length > tagObj.end) proseSpans.push([tagObj.end, s.length]);
+              i = s.length;
+            }
           } else {
             i = tagObj.end;
           }
@@ -17570,6 +17643,139 @@ function runSelfTest() {
         maskProseAndDocStringsPreservingLines('<div className /* note */ ={"use #ff00aa"} />', { filePath: "A.tsx" }).includes("#ff00aa"),
         true,
         "R136 f5 neg: className attr braced expr remains unmasked across inline comment"
+      );
+    }
+
+    {
+      // Finding 1 [MEDIUM]: HTML RCDATA elements (<title>, <textarea>) treated as raw text in HTML/SFCs
+      const taStyle = "<textarea><style>.a{color:#fff !important}</style></textarea>";
+      assert.deepEqual(extractRealStyleBlocks(taStyle, null, { filePath: "a.html" }), [], "R137 f1: style inside <textarea> ignored");
+      assert.equal(
+        extractImportantStyleSurfacePreservingLines(taStyle, false, { filePath: "a.html" }).trim(),
+        "",
+        "R137 f1: !important inside <textarea> ignored"
+      );
+      const taSvg = '<textarea><svg><path fill="#fff"/></svg></textarea>';
+      assert.deepEqual(findSvgBlockRanges(taSvg, { filePath: "a.html" }), [], "R137 f1: svg inside <textarea> ignored");
+      const taScript = '<textarea><script>const x = 1;</textarea><div style="color:#000 !important">after</div>';
+      assert.match(
+        extractImportantStyleSurfacePreservingLines(taScript, false, { filePath: "a.html" }),
+        /!important/,
+        "R137 f1: unclosed <script> inside <textarea> does not swallow trailing elements"
+      );
+      const titleHtmlCmt = "<title>Price <!--</title>\n<style>.a { color: #ff0000 !important; }</style>";
+      assert.equal(
+        extractRealStyleBlocks(titleHtmlCmt, null, { filePath: "a.html" }).length,
+        1,
+        "R137 f1: <!-- inside <title> does not eat following <style>"
+      );
+      assert.match(
+        extractImportantStyleSurfacePreservingLines(titleHtmlCmt, false, { filePath: "a.html" }),
+        /!important/,
+        "R137 f1: !important preserved after <title>Price <!--</title>"
+      );
+      const taFakeComment = [
+        "<textarea>/* keep */ // dsaf-ignore dsaf/important-override -- fake inside rcdata",
+        '"unclosed',
+        "</textarea>",
+        "<!-- dsaf-ignore dsaf/important-override -- valid reason here -->",
+        "<style>.b{color:#111 !important}</style>",
+      ].join("\n");
+      const taIgnores = parseInlineIgnores(taFakeComment, { filePath: "a.html" });
+      assert.equal(taIgnores.length, 1, "R137 f1: ignores comments inside <textarea> while parsing line 4 waiver");
+      assert.equal(taIgnores[0].line, 4, "R137 f1: waiver is only on line 4");
+      assert.equal(
+        extractRealStyleBlocks(taFakeComment, null, { filePath: "a.html" }).length,
+        1,
+        "R137 f1: unclosed quote in <textarea> does not hide line 5 <style>"
+      );
+      const taStyleAttr = '<textarea style="color: #ff00aa !important"><style>.fake{color:#111 !important}</style></textarea>';
+      const taStyleAttrSurf = extractImportantStyleSurfacePreservingLines(taStyleAttr, false, { filePath: "a.html" });
+      assert.match(taStyleAttrSurf, /#ff00aa !important/, "R137 f1: <textarea style> attr preserved");
+      assert.equal(taStyleAttrSurf.includes(".fake"), false, "R137 f1: inner fake <style> inside <textarea> masked");
+      const svgWithTitle = '<svg><title>User\'s chart</title><path fill="url(#deadbeef)" /></svg>';
+      assert.deepEqual(
+        findSvgBlockRanges(svgWithTitle, { filePath: "a.html" }),
+        [{ start: 0, end: svgWithTitle.length }],
+        "R137 f1: SVG <title> keeps outer SVG block intact"
+      );
+      const svgForeignTa = '<svg><foreignObject><textarea></svg></textarea></foreignObject><path fill="#fff"/></svg>';
+      assert.deepEqual(
+        findSvgBlockRanges(svgForeignTa, { filePath: "a.html" }),
+        [{ start: 0, end: svgForeignTa.length }],
+        "R137 f1: <textarea></svg></textarea> inside foreignObject does not close outer <svg> early"
+      );
+      const jsxTitle = 'const X = () => <title>{ok ? <span style={{ color: "#ff00aa !important" }} /> : null}</title>;';
+      assert.match(
+        extractImportantStyleSurfacePreservingLines(jsxTitle, false, { filePath: "A.tsx" }),
+        /!important/,
+        "R137 f1 neg: TSX <title>{expr}</title> still evaluates JSX expressions"
+      );
+      const vuePascalTitle = '<template><Title><div style="color:#ff00aa !important">x</div></Title></template>';
+      assert.match(
+        extractImportantStyleSurfacePreservingLines(vuePascalTitle, false, { filePath: "A.vue" }),
+        /!important/,
+        "R137 f1 neg: PascalCase <Title> component in Vue still evaluates slot children"
+      );
+
+      // Finding 2 [MEDIUM]: scanCommentsPreservingLines & findBalancedDelimEndSimple gate <!-- on active markup
+      const tsHtmlOp = [
+        "export function f(x: number, y: number, n: number) {",
+        '  if (x <!--y) return "#111";',
+        "  // dsaf-ignore dsaf/hardcoded-color -- brand hero primary accent",
+        '  const color = "#ff0000";',
+        "  while (n-->0) {}",
+        "  return color;",
+        "}",
+      ].join("\n");
+      const tsSpans = computeJsOuterStringSpans(tsHtmlOp, { filePath: "a.ts" }).map(([a, b]) => tsHtmlOp.slice(a, b));
+      assert.deepEqual(tsSpans, ['"#111"', '"#ff0000"'], "R137 f2: x <!--y in .ts preserves string spans");
+      const tsIgnores = parseInlineIgnores(tsHtmlOp, { filePath: "a.ts" });
+      assert.equal(tsIgnores.length, 1, "R137 f2: x <!--y in .ts keeps // dsaf-ignore waiver");
+      assert.equal(tsIgnores[0].line, 3, "R137 f2: .ts waiver parsed on line 3");
+      const tsStripped = stripCommentsPreservingLines(tsHtmlOp, { filePath: "a.ts" });
+      assert.match(tsStripped, /while \(n-->0\) \{\}/, "R137 f2: while (n-->0) preserved in .ts");
+      assert.equal(tsStripped.includes("dsaf-ignore"), false, "R137 f2: line 3 comment stripped in .ts");
+
+      const htmlScriptOp = [
+        "<script>",
+        "if (x <!--y) {",
+        '  const c = "#ff0000";',
+        "}",
+        "</script>",
+        "<style>.a { color: #111 !important; }</style>",
+      ].join("\n");
+      assert.equal(
+        extractRealStyleBlocks(htmlScriptOp, null, { filePath: "a.html" }).length,
+        1,
+        "R137 f2: x <!--y inside HTML <script> does not swallow </script> or <style>"
+      );
+      assert.match(
+        extractImportantStyleSurfacePreservingLines(htmlScriptOp, false, { filePath: "a.html" }),
+        /!important/,
+        "R137 f2: !important preserved after <script> with x <!--y"
+      );
+      const tsxHtmlOp =
+        'export function f(x: number, y: number, n: number) { if (x <!--y) return <div style={{ color: "#ff00aa !important" }} />; while (n-->0) {} }';
+      assert.match(
+        extractImportantStyleSurfacePreservingLines(tsxHtmlOp, false, { filePath: "a.tsx" }),
+        /!important/,
+        "R137 f2: x <!--y in .tsx preserves JSX style"
+      );
+      const delimHtmlOp = "{ if (x <!--y) { return 1; } while (n-->0) {} }";
+      assert.equal(
+        findBalancedDelimEndSimple(delimHtmlOp, 0, "{", "}", true),
+        delimHtmlOp.length - 1,
+        "R137 f2: findBalancedDelimEndSimple handles x <!--y and n-->0 in JS"
+      );
+      const validHtmlWaiver = [
+        "<!-- dsaf-ignore dsaf/important-override -- valid reason here -->",
+        "<style>.a { color: #111 !important; }</style>",
+      ].join("\n");
+      assert.equal(
+        parseInlineIgnores(validHtmlWaiver, { filePath: "a.html" }).length,
+        1,
+        "R137 f2 neg: real HTML comment waiver still parsed in .html"
       );
     }
 
