@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v0.9.5 — Tier 1 Skill Integrity & Self-Test Runner.
+ * DSAF v0.9.6 — Tier 1 Skill Integrity & Self-Test Runner.
  * Verifies required structure, YAML frontmatter, relative markdown links, Canonical
  * Preview Shell attributes, zero contamination in `skill/`, and all CLI self-tests.
  */
@@ -14,7 +14,7 @@ import { isDirectCliEntry } from "./ci-report.mjs";
 
 const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const SKILL_DIR = resolve(SCRIPT_DIR, "..");
-export const INTEGRITY_VERSION = "0.9.5";
+export const INTEGRITY_VERSION = "0.9.6";
 
 const REQUIRED_FILES = [
   "SKILL.md",

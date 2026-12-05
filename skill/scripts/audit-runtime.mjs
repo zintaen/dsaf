@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v0.9.5 — Runtime Browser, APCA-W3, Keyboard, CDP, RTL & N-of-1 Verifier.
+ * DSAF v0.9.6 — Runtime Browser, APCA-W3, Keyboard, CDP, RTL & N-of-1 Verifier.
  * Pure-JS self-tests run with zero dependencies. Live browser/draft audits lazily
  * require Playwright (`playwright` or `@playwright/test`) and Chromium, or attach via `--cdp`.
  */

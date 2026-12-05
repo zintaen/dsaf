@@ -1,6 +1,6 @@
 {
   "schema": "dsaf-scores/2",
-  "engine_version": "0.9.5",
+  "engine_version": "0.9.6",
   "generated": "2026-11-27T06:15:14.516Z",
   "type": "visual",
   "profile": "dev_b2b",

@@ -4,6 +4,13 @@ Concise version highlights for **DSAF (`@zintaen/dsaf`)**. Follows [Semantic Ver
 
 ---
 
+## v0.9.6 (2026-12-05) — Deep Blind-Audit Hardening Sweep (Rounds 121–130)
+
+- **10-Round Blind-Audit Hardening of the Shared CI Lexer & JSX/TS/CSS Scanner (`ci-report.mjs`):**
+  - **Multiline JSX, Opening-Tag Comments & PascalCase `<Style>`/`<Script>` Handling:** Tracked multiline JSX opening tags, opening-tag comments, nested attribute quotes, and PascalCase `<Style>`/`<Script>` components across `findLineCommentStartOnLine`, `findBlockCommentOpenBack`, `classifyOpenMarkupEnd`, `isTsNonNullBang`, `isHtmlAttrAssign`, and `pushJsxOpenTag`; removed duplicate `scanSimpleJsxTagEnd` and enforced monotonic scanner bounds to prevent JSX/generic recursion.
+  - **TypeScript Non-Null, Generics, Casts & Template Prefix Disambiguation:** Removed the 8KB truncation window in `isTsNonNullBang`, hardened `stripTrailingTsCastEnd` & TS modifier generic defaults (`<const T = ...>`, `<in T>`, `<out T>`), fixed `endsWithGenericTaggedTemplate` keyword/JSX/comment prefixes (`gql</* c */ T>`), tracked `/*` non-nesting block-comment lookback with postfix `!`/`++`/`--` and keyword-tight single-quoted strings (`return'...'`, `get'...'`), and fixed control-paren lookback (`isCtrlParenAt`) beyond 32 chars and across comments.
+  - **CSS-in-JS & Tailwind Edge Cases:** Reset script regex state across JSX, compared `<style jsx>` transforms against cleaned CSS, fixed CSS `${...}` trailing-gap masking, and hardened `extractTwArbitraryBracket` for quoted bracket strings. All 20 deterministic self-test suites and full repo integrity checks pass (`SKILL_INTEGRITY_ALL_PASSED (v0.9.6)`).
+
 ## v0.9.5 (2026-12-04) — Deep Blind-Audit Hardening Sweep (Rounds 96–120)
 
 - **25-Round Blind-Audit Hardening Across Static Scanners, Parser Core, Guardrails & Floor Remediator:**

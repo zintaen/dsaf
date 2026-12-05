@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * DSAF v0.9.5 — Standalone Editorial HTML Audit Report Generator.
+ * DSAF v0.9.6 — Standalone Editorial HTML Audit Report Generator.
  * Produces a zero-dependency, offline-safe interactive HTML report containing
  * Scorecard Summary, Persona Impact Matrix, and Tokens/Drift inspection tabs.
  */
@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { assertWritableOutputFile, isDirectCliEntry } from "./ci-report.mjs";
 
-export const HTML_REPORT_VERSION = "0.9.5";
+export const HTML_REPORT_VERSION = "0.9.6";
 
 function esc(val) {
   return String(val ?? "")
