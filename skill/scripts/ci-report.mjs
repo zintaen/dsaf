@@ -6032,6 +6032,32 @@ function copyStringLiteralsPreservingLines(s, start, end, copySpan, opts = {}) {
   const braceEntries = [{ entryStart: start, p: 0, b: 0 }];
   const findTrailingCompEq = (posAfterQuote) =>
     /^[ \t\r\n]*(?:===?|!==?)/.test(s.slice(posAfterQuote, Math.min(end, posAfterQuote + 16)));
+  const isInsideComputedObjKey = (entryStart, quotePos) => {
+    const ks = skipJsWsAndComments(s, entryStart, end);
+    if (ks >= end || s[ks] !== "[" || quotePos <= ks) return false;
+    const closeBr = findBalancedDelimEndSimple(s, ks, "[", "]", allowJsx);
+    if (closeBr === -1 || closeBr >= end || quotePos >= closeBr) return false;
+    const afterBr = skipJsWsAndComments(s, closeBr + 1, end);
+    return afterBr < end && s[afterBr] === ":" && s[afterBr + 1] !== ":";
+  };
+  const isContentPropPrefix = (entryPfx) => {
+    const ks = skipJsWsAndComments(entryPfx, 0, entryPfx.length);
+    if (ks >= entryPfx.length) return false;
+    if (entryPfx[ks] === "[") {
+      const closeBr = findBalancedDelimEndSimple(entryPfx, ks, "[", "]", allowJsx);
+      if (closeBr === -1) return false;
+      const afterBr = skipJsWsAndComments(entryPfx, closeBr + 1, entryPfx.length);
+      if (afterBr >= entryPfx.length || entryPfx[afterBr] !== ":" || entryPfx[afterBr + 1] === ":") return false;
+      const rawBracketKey = entryPfx.slice(ks, closeBr + 1);
+      const unwrapped = unwrapStaticJsPropKey(rawBracketKey);
+      return unwrapped !== rawBracketKey && unwrapped.toLowerCase() === "content";
+    }
+    const rest = entryPfx.slice(ks);
+    const keyM = /^(?:["']content["']|content)(?=$|[\s/:])/i.exec(rest);
+    if (!keyM) return false;
+    const afterKey = skipJsWsAndComments(rest, keyM[0].length, rest.length);
+    return afterKey < rest.length && rest[afterKey] === ":" && rest[afterKey + 1] !== ":";
+  };
   while (i < end) {
     const ch = s[i];
     const next = i + 1 < end ? s[i + 1] : "";
@@ -6057,12 +6083,8 @@ function copyStringLiteralsPreservingLines(s, start, end, copySpan, opts = {}) {
       }
       if (ch === quote || (quote !== "`" && ch === "\n")) {
         const isCompRhsCompare = ch === quote && findTrailingCompEq(i + 1);
-        const isObjKey =
-          ch === quote &&
-          isObjKeyQuote &&
-          (topEntry.b === 0
-            ? /^[ \t\r\n]*:(?!:)/.test(s.slice(i + 1, Math.min(end, i + 16)))
-            : /^[ \t\r\n]*\][ \t\r\n]*:(?!:)/.test(s.slice(i + 1, Math.min(end, i + 24))));
+        const afterQ = ch === quote && isObjKeyQuote ? skipJsWsAndComments(s, i + 1, end) : end;
+        const isObjKey = ch === quote && isObjKeyQuote && afterQ < end && s[afterQ] === ":" && s[afterQ + 1] !== ":";
         if (!skipQuote && !isCompRhsCompare && !isObjKey) copySpan(segStart, i, quoteState, true);
         if (ch !== "\n") lastSig = ch;
         quote = null;
@@ -6127,13 +6149,12 @@ function copyStringLiteralsPreservingLines(s, start, end, copySpan, opts = {}) {
       const entryPfx = s.slice(topEntry.entryStart, i);
       const beforeQuote = s.slice(Math.max(start, i - 16), i).replace(/[ \t\r\n]+$/, "");
       const isCompLhsCompare = /(?:===?|!==?)$/.test(beforeQuote);
-      isObjKeyQuote =
-        (topEntry.p === 0 && topEntry.b === 0 && /^\s*$/.test(entryPfx)) ||
-        (topEntry.p === 0 && topEntry.b === 1 && /^\s*\[\s*$/.test(entryPfx));
+      isObjKeyQuote = topEntry.p === 0 && topEntry.b === 0 && skipJsWsAndComments(s, topEntry.entryStart, end) === i;
       skipQuote =
         tplSkips.some(Boolean) ||
         tplQuoteStates.some((qs) => Boolean(qs && (qs.inCssComment || qs.inLineComment || qs.cssQuote))) ||
-        /^\s*(?:["']content["']|content)\s*:/i.test(entryPfx) ||
+        isInsideComputedObjKey(topEntry.entryStart, i) ||
+        isContentPropPrefix(entryPfx) ||
         isCompLhsCompare;
       quote = ch;
       quoteState =
@@ -8989,21 +9010,21 @@ export function stripTrailingTsCastEnd(str, start, end, findBalFn = null) {
   return r;
 }
 
-function skipJsWsAndComments(str, pos) {
+function skipJsWsAndComments(str, pos, limit = str.length) {
   let p = pos;
-  while (p < str.length) {
+  while (p < limit) {
     if (/\s/.test(str[p])) {
       p++;
       continue;
     }
-    if (str[p] === "/" && str[p + 1] === "/") {
+    if (str[p] === "/" && p + 1 < limit && str[p + 1] === "/") {
       const nl = str.indexOf("\n", p + 2);
-      p = nl === -1 ? str.length : nl + 1;
+      p = nl === -1 || nl >= limit ? limit : nl + 1;
       continue;
     }
-    if (str[p] === "/" && str[p + 1] === "*") {
+    if (str[p] === "/" && p + 1 < limit && str[p + 1] === "*") {
       const ce = str.indexOf("*/", p + 2);
-      p = ce === -1 ? str.length : ce + 2;
+      p = ce === -1 || ce + 2 > limit ? limit : ce + 2;
       continue;
     }
     break;
@@ -10935,14 +10956,32 @@ export function parseInlineIgnores(raw, options = {}) {
       rejected: false,
     });
   }
+  const hasCommentInScopeOnLine = (scopeStart, scopeEnd, lineIdx) => {
+    if (lineIdx < 0 || lineIdx >= lineRanges.length) return false;
+    const la = Math.max(lineRanges[lineIdx].start, scopeStart);
+    const lb = Math.min(lineRanges[lineIdx].end, scopeEnd);
+    if (la > lb) return false;
+    return allTokens.some((tok) => {
+      const tEnd = typeof tok.end === "number" ? tok.end : tok.start + tok.text.length;
+      if (tok.start < scopeStart || tEnd > scopeEnd) return false;
+      return la < lb ? tok.start < lb && tEnd > la : tok.start < la && tEnd > la;
+    });
+  };
   for (const d of directives) {
     if (d.isInline) continue;
     if (d.scopeStart !== undefined) {
       let nextIdx = d.endLine;
-      while (nextIdx <= d.scopeEndLineIdx && sliceInScope(d.scopeStart, d.scopeEnd, nextIdx).trim() === "") {
+      while (
+        nextIdx <= d.scopeEndLineIdx &&
+        hasCommentInScopeOnLine(d.scopeStart, d.scopeEnd, nextIdx) &&
+        sliceInScope(d.scopeStart, d.scopeEnd, nextIdx).trim() === ""
+      ) {
         nextIdx++;
       }
-      d.targetLine = nextIdx <= d.scopeEndLineIdx ? nextIdx + 1 : d.line;
+      d.targetLine =
+        nextIdx <= d.scopeEndLineIdx && sliceInScope(d.scopeStart, d.scopeEnd, nextIdx).trim() !== ""
+          ? nextIdx + 1
+          : d.line;
     } else if (d.multiContainer?.validJsx && d.multiContainer.targetIdx >= 0) {
       d.targetLine = d.multiContainer.targetIdx + 1;
     } else {
@@ -16845,6 +16884,143 @@ function runSelfTest() {
         /keep-r132/,
         "R132 b3-tsx: JSX self-closing template preserved"
       );
+    }
+
+    {
+      // Round 133 regressions:
+      // Finding 1 [MEDIUM]: scoped CSS/style directives must not waive across empty blank lines
+      const styledBlank = [
+        "const Card = styled.div`",
+        "  /* dsaf-ignore dsaf/hardcoded-color -- brand swatch token pending migration */",
+        "",
+        "  color: #ff00aa;",
+        "`;",
+      ].join("\n");
+      const styledBlankRes = applyIgnores(
+        [{ ruleId: "dsaf/hardcoded-color", line: 4, message: "hex" }],
+        styledBlank,
+        "Card.tsx",
+        { reportUnusedIgnores: true }
+      );
+      assert.equal(styledBlankRes.waived.length, 0, "R133 f1: styled blank line stops waiver");
+      assert.equal(styledBlankRes.unusedIgnores.length, 1, "R133 f1: styled blank line flags unused ignore");
+
+      const styleJsxBlank = [
+        "<style jsx>{`",
+        "  /* dsaf-ignore dsaf/hardcoded-color -- brand swatch token pending migration */",
+        "",
+        "  .a { color: #ff00aa; }",
+        "`}</style>",
+      ].join("\n");
+      const styleJsxBlankRes = applyIgnores(
+        [{ ruleId: "dsaf/hardcoded-color", line: 4, message: "hex" }],
+        styleJsxBlank,
+        "Card.tsx",
+        { reportUnusedIgnores: true }
+      );
+      assert.equal(styleJsxBlankRes.waived.length, 0, "R133 f1: style-jsx blank line stops waiver");
+      assert.equal(styleJsxBlankRes.unusedIgnores.length, 1, "R133 f1: style-jsx blank line flags unused ignore");
+
+      const inlineStyleBlank = [
+        '<div style="',
+        "  /* dsaf-ignore dsaf/hardcoded-color -- brand swatch token pending migration */",
+        "",
+        '  color: #ff00aa;',
+        '" />',
+      ].join("\n");
+      const inlineStyleBlankRes = applyIgnores(
+        [{ ruleId: "dsaf/hardcoded-color", line: 4, message: "hex" }],
+        inlineStyleBlank,
+        "Card.html",
+        { reportUnusedIgnores: true }
+      );
+      assert.equal(inlineStyleBlankRes.waived.length, 0, "R133 f1: inline style attr blank line stops waiver");
+      assert.equal(inlineStyleBlankRes.unusedIgnores.length, 1, "R133 f1: inline style attr blank line flags unused ignore");
+
+      const styledTrailingOuter = [
+        "const Card = styled.div`",
+        "  /* dsaf-ignore dsaf/hardcoded-color -- trailing inside styled */",
+        '`; const c = "#ff00aa";',
+      ].join("\n");
+      const styledTrailingRes = applyIgnores(
+        [{ ruleId: "dsaf/hardcoded-color", line: 3, message: "hex" }],
+        styledTrailingOuter,
+        "Card.tsx",
+        { reportUnusedIgnores: true }
+      );
+      assert.equal(styledTrailingRes.waived.length, 0, "R133 f1: trailing scoped ignore must not waive outer JS on closing backtick line");
+      assert.equal(styledTrailingRes.unusedIgnores.length, 1, "R133 f1: trailing scoped ignore flagged unused");
+
+      const styledInterveningCmt = [
+        "const Card = styled.div`",
+        "  /* dsaf-ignore dsaf/hardcoded-color -- valid reason */",
+        "  /* regular CSS note */",
+        "  color: #ff00aa;",
+        "`;",
+      ].join("\n");
+      const styledInterRes = applyIgnores(
+        [{ ruleId: "dsaf/hardcoded-color", line: 4, message: "hex" }],
+        styledInterveningCmt,
+        "Card.tsx",
+        { reportUnusedIgnores: true }
+      );
+      assert.equal(styledInterRes.waived.length, 1, "R133 f1: intervening regular CSS comment inside styled still skips");
+      assert.equal(styledInterRes.unusedIgnores.length, 0, "R133 f1: no unused ignore when intervening CSS comment skips");
+
+      const styledMultilineCmt = [
+        "const Card = styled.div`",
+        "  /* dsaf-ignore dsaf/hardcoded-color -- valid reason */",
+        "  /* line 1",
+        "",
+        "     line 3 */",
+        "  color: #ff00aa;",
+        "`;",
+      ].join("\n");
+      const styledMultiRes = applyIgnores(
+        [{ ruleId: "dsaf/hardcoded-color", line: 6, message: "hex" }],
+        styledMultilineCmt,
+        "Card.tsx",
+        { reportUnusedIgnores: true }
+      );
+      assert.equal(styledMultiRes.waived.length, 1, "R133 f1: blank line inside multiline CSS comment still skips");
+      assert.equal(styledMultiRes.unusedIgnores.length, 0, "R133 f1: multiline CSS comment waiver used");
+
+      const styledStackedDirs = [
+        "const Card = styled.div`",
+        "  /* dsaf-ignore dsaf/hardcoded-color -- swatch reason */",
+        "  /* dsaf-ignore dsaf/important-override -- host cascade reason */",
+        "  color: #ff00aa !important;",
+        "`;",
+      ].join("\n");
+      const styledStackedRes = applyIgnores(
+        [
+          { ruleId: "dsaf/hardcoded-color", line: 4, message: "hex" },
+          { ruleId: "dsaf/important-override", line: 4, message: "important" },
+        ],
+        styledStackedDirs,
+        "Card.tsx",
+        { reportUnusedIgnores: true }
+      );
+      assert.equal(styledStackedRes.waived.length, 2, "R133 f1: stacked scoped dsaf-ignore directives waive line 4");
+      assert.equal(styledStackedRes.unusedIgnores.length, 0, "R133 f1: both stacked directives used");
+
+      // Finding 2 [MEDIUM]: computed/cast content keys & bracketed TS-cast keys in copyStringLiteralsPreservingLines
+      const compObj = 'export const A = () => <div style={{ ["content"]: "#ff00aa !important" }} />;';
+      assert.equal(extractImportantStyleSurfacePreservingLines(compObj, false, { filePath: "A.tsx" }).trim(), "", "R133 f2: computed [\"content\"] skipped");
+      const tplObj = 'export const A = () => <div style={{ [`content`]: "#ff00aa !important" }} />;';
+      assert.equal(extractImportantStyleSurfacePreservingLines(tplObj, false, { filePath: "A.tsx" }).trim(), "", "R133 f2: computed [`content`] skipped");
+      const tsCastObj = 'const S = styled.div({ ["content" as const]: "!important" });';
+      assert.equal(extractImportantStyleSurfacePreservingLines(tsCastObj, false, { filePath: "A.tsx" }).trim(), "", "R133 f2: [\"content\" as const] skipped");
+      const parenSatObj = 'const S = styled.div({ [("content" satisfies string)!]: "#ff00aa !important" });';
+      assert.equal(extractImportantStyleSurfacePreservingLines(parenSatObj, false, { filePath: "A.tsx" }).trim(), "", "R133 f2: [(\"content\" satisfies string)!] skipped");
+      const ternaryContent = 'const S = styled.div({ ["content"]: ok ? "#ff00aa !important" : "#123456" });';
+      assert.equal(extractImportantStyleSurfacePreservingLines(ternaryContent, false, { filePath: "A.tsx" }).trim(), "", "R133 f2: ternary under computed [\"content\"] skipped");
+      const nonContentCast = 'const S = styled.div({ ["color" as const]: "#ff00aa !important" });';
+      assert.equal(extractImportantStyleSurfacePreservingLines(nonContentCast, false, { filePath: "A.tsx" }).trim(), "#ff00aa !important", "R133 f2: [\"color\" as const] suppresses key only");
+      const arrayStyleVal = 'const S = styled.div({ color: ["#ff00aa", "#123456"] });';
+      const arraySurf = extractImportantStyleSurfacePreservingLines(arrayStyleVal, false, { filePath: "A.tsx" });
+      assert.match(arraySurf, /#ff00aa/, "R133 f2: array style value #ff00aa preserved");
+      assert.match(arraySurf, /#123456/, "R133 f2: array style value #123456 preserved");
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");
