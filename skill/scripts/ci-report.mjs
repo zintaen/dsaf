@@ -1164,8 +1164,10 @@ function isRawHtmlTag(tagObjOrRaw, expectedLower, caseSensitive = false) {
 function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx = true) {
   const p = skipLineComments ? skipWsAndJsCommentsBack(s, idx - 1, minStart, allowJsx) : skipWsAndBlockCommentsBack(s, idx - 1, minStart, true, allowJsx);
   if (p < minStart || s[p] !== "!") return false;
-  if (p > minStart && s[p - 1] === "!") return false;
-  const q = skipWsAndBlockCommentsBack(s, p - 1, minStart, false, allowJsx);
+  let q = skipWsAndBlockCommentsBack(s, p - 1, minStart, false, allowJsx);
+  while (q >= minStart && s[q] === "!") {
+    q = skipWsAndBlockCommentsBack(s, q - 1, minStart, false, allowJsx);
+  }
   if (q < minStart) return false;
   const ch = s[q];
   if (ch === "]") return true;
@@ -1186,6 +1188,7 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
       const pc = s[qB];
       if (pc === ")") return !lastPoppedCtrl;
       if (pc === "]") return true;
+      if (pc === "!") return lastSigF === "!" && lastBangIsNonNull;
       if (!/[A-Za-z0-9_$]/.test(pc)) return false;
       let ks = qB;
       while (ks > scanStart && /[A-Za-z0-9_$]/.test(s[ks - 1])) ks--;
@@ -1194,7 +1197,7 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
         ? skipWsAndJsCommentsBack(s, ks - 1, scanStart, allowJsx)
         : skipWsAndBlockCommentsBack(s, ks - 1, scanStart, true, allowJsx);
       const isMem = bKs >= scanStart && (s[bKs] === "." || s[bKs] === "#");
-      return isMem || !/^(?:return|case|default|throw|typeof|void|delete|in|of|new|yield|await|else|do)$/.test(w);
+      return isMem || !/^(?:return|case|default|throw|typeof|void|delete|in|of|instanceof|new|yield|await|else|do)$/.test(w);
     };
     const skipFwdRegex = (rxStart) => {
       const nextC = s[rxStart + 1] || "";
@@ -1564,9 +1567,9 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
   const dotPos = skipLineComments
     ? skipWsAndJsCommentsBack(s, wStart - 1, minStart, allowJsx)
     : skipWsAndBlockCommentsBack(s, wStart - 1, minStart, true, allowJsx);
-  if (dotPos >= minStart && s[dotPos] === ".") return true;
+  if (dotPos >= minStart && (s[dotPos] === "." || s[dotPos] === "#")) return true;
   const word = s.slice(wStart, q + 1);
-  return !/^(?:return|case|default|throw|typeof|void|delete|in|of|new|yield|await|else|do)$/.test(word);
+  return !/^(?:return|case|default|throw|typeof|void|delete|in|of|instanceof|new|yield|await|else|do)$/.test(word);
 }
 
 export function skipJsRegexInExpr(s, idx, lastSig, minStart = 0, skipLineComments = true, allowJsx = true) {
@@ -5668,17 +5671,12 @@ function isJsxStartAllowedAt(src, ltIdx, lastSig, minStart = 0) {
     return lastSig === "+";
   }
   if (lastSig === "!") {
-    let bangEnd = prevEnd;
-    while (bangEnd >= minStart && src[bangEnd] === "!") bangEnd--;
-    const beforeBangEnd = skipWsAndJsCommentsBack(src, bangEnd, minStart, true);
-    const beforeBang = beforeBangEnd >= minStart ? src.slice(Math.max(minStart, beforeBangEnd - 95), beforeBangEnd + 1) : "";
-    if (
-      beforeBang &&
-      /[A-Za-z0-9_$\])'"`]$/.test(beforeBang) &&
-      !/(?:^|[^\w$.])(?:return|case|throw|else|default|yield|await|void|typeof|in|of|instanceof|new|delete)$/.test(beforeBang)
-    ) {
-      return false;
+    if (isTsNonNullBang(src, ltIdx, minStart, true, true)) return false;
+    let b = skipWsAndBlockCommentsBack(src, prevEnd - 1, minStart, false, true);
+    while (b >= minStart && src[b] === "!") {
+      b = skipWsAndBlockCommentsBack(src, b - 1, minStart, false, true);
     }
+    if (b >= minStart && /['"`]/.test(src[b])) return false;
     return true;
   }
   return /(?:^|[^\w$.])(?:return|case|throw|else|default|yield|await|void)\s*$|=>\s*$/.test(pre96.slice(-24));
@@ -8926,14 +8924,18 @@ export function stripTrailingTsCastEnd(str, start, end, findBalFn = null) {
     const cut = skipWsAndJsCommentsBack(str, firstCastPos - 1, l, false) + 1;
     if (cut > l) return cut;
   }
-  if (
-    r > l + 1 &&
-    str[r - 1] === "!" &&
-    str[r - 2] !== "!" &&
-    str[r - 2] !== "=" &&
-    (str[r - 2] === ")" || str[r - 2] === "}" || str[r - 2] === "]" || /[A-Za-z0-9_$'"]/.test(str[r - 2]))
-  ) {
-    return r - 1;
+  if (r > l + 1 && str[r - 1] === "!") {
+    let b = skipWsAndBlockCommentsBack(str, r - 2, l, false, true);
+    while (b >= l && str[b] === "!") {
+      b = skipWsAndBlockCommentsBack(str, b - 1, l, false, true);
+    }
+    if (
+      b >= l &&
+      str[b] !== "=" &&
+      (str[b] === ")" || str[b] === "}" || str[b] === "]" || /[A-Za-z0-9_$'"`]/.test(str[b]))
+    ) {
+      return b + 1;
+    }
   }
   return r;
 }
@@ -16601,6 +16603,65 @@ function runSelfTest() {
       // Twin isHtmlAttrAssign contraction check
       const r130AttrAssign = "function f(){ return'a=\"<div\"'; }\nconst x = 1; /* strip-r130 */";
       assert.doesNotMatch(stripCommentsPreservingLines(r130AttrAssign, { filePath: "a.tsx" }), /strip-r130/, "R130 attrAssign: return'a=\"<div\"' strips trailing comment");
+    }
+
+    {
+      // Round 131 regressions: chained TypeScript non-null assertions (x!! / ...) in isTsNonNullBang and helpers
+      const tsLine = 'const a = x!! / 2 + "/ "; // dsaf-ignore dsaf/hardcoded-color -- valid token fallback\nconst c = "#ff00aa";\n';
+      assert.equal(skipJsRegexInExpr(tsLine, tsLine.indexOf("/ 2"), "!", 0), -1, "R131: x!! / 2 must not start regex");
+      assert.doesNotMatch(stripCommentsPreservingLines(tsLine, { filePath: "a.ts" }), /dsaf-ignore/, "R131: x!! / 2 must still strip trailing dsaf-ignore comment");
+      const ignores = parseInlineIgnores(tsLine, { filePath: "a.ts" });
+      assert.equal(ignores.length, 1, "R131: x!! / 2 preserves inline ignore directive");
+      assert.equal(ignores[0].targetLine, 1, "R131: x!! / 2 targetLine");
+      assert.ok(JSON.stringify(ignores[0]).includes("dsaf/hardcoded-color"), "R131: x!! / 2 rule id");
+
+      const bal = '{ const a = x!! / 2 + "/}"; }';
+      assert.equal(findBalancedDelimEndSimple(bal, 0, "{", "}", true), bal.length - 1, "R131: balanced delim across x!! / 2");
+
+      const scr = '<script>const a = x!! / 2 + "/</script>";</script>';
+      const scrRes = findScriptCloseRaw(scr, 8, false);
+      assert.equal(scrRes?.closeStart, scr.lastIndexOf("</script>"), "R131: findScriptCloseRaw closeStart across x!! / 2");
+      assert.equal(scrRes?.closeEnd, scr.length, "R131: findScriptCloseRaw closeEnd across x!! / 2");
+
+      const chainedVariants = [
+        ["x! ! / 2", 'const a = x! ! / 2 + "/ ";'],
+        ["x! /* c */ ! / 2", 'const a = x! /* c */ ! / 2 + "/ ";'],
+        ["foo()!! / 2", 'const a = foo()!! / 2 + "/ ";'],
+        ["(y)!! / 2", 'const a = (y)!! / 2 + "/ ";'],
+        ["arr[0]!! / 2", 'const a = arr[0]!! / 2 + "/ ";'],
+        ["obj.return!! / 2", 'const a = obj.return!! / 2 + "/ ";'],
+      ];
+      for (const [label, src] of chainedVariants) {
+        assert.equal(skipJsRegexInExpr(src, src.indexOf("/ 2"), "!", 0), -1, `R131 (${label}): must return -1`);
+      }
+
+      const fwdChain = 'const a = x!! / 2 + "/ ("; const b = (y)!! / 2 + "/ ";';
+      assert.equal(skipJsRegexInExpr(fwdChain, fwdChain.lastIndexOf("/ 2"), "!", 0), -1, "R131: forward scanner handles nested (y)!! after x!!");
+
+      const unaryRegexCases = [
+        ["const !!", "const ok = !!/abc/.test(x);"],
+        ["if (cond) !!", "if (cond) !!/abc/.test(x);"],
+        ["return !!", "return !!/abc/.test(x);"],
+        ["ASI x\\n!!", "const a = x\n!!/abc/.test(x);"],
+        ["ASI x!\\n!", "const a = x!\n!/abc/.test(x);"],
+        ["multiline block cmt !!", "const a = x /* \n */ !!/abc/.test(x);"],
+        ["x != !!", "const a = x != !!/abc/.test(x);"],
+      ];
+      for (const [label, src] of unaryRegexCases) {
+        assert.equal(skipJsRegexInExpr(src, src.indexOf("/abc"), "!", 0), src.indexOf(".test"), `R131 neg (${label}): must still parse regex`);
+      }
+
+      const fwdNeg = 'if (ok) !!/abc (/.test(x); const b = (y)!! / 2 + "/ ";';
+      assert.equal(skipJsRegexInExpr(fwdNeg, fwdNeg.lastIndexOf("/ 2"), "!", 0), -1, "R131: forward scanner preserves unary !!/regex(/ before (y)!!");
+
+      const jsxBangCtrl = 'if (ok) !<div title="/* keep */" />; // strip-r131-jsx\n';
+      assert.doesNotMatch(stripCommentsPreservingLines(jsxBangCtrl, { filePath: "a.tsx" }), /strip-r131-jsx/, "R131: if (ok) !<div /> allowed as JSX");
+      const cmpChainBang = "const a = x! ! < y; // strip-r131-cmp\n";
+      assert.doesNotMatch(stripCommentsPreservingLines(cmpChainBang, { filePath: "a.tsx" }), /strip-r131-cmp/, "R131: x! ! < y not misread as JSX");
+      assert.equal(stripTrailingTsCastEnd("x! !", 0, 4), 1, "R131: stripTrailingTsCastEnd strips x! !");
+      assert.equal(stripTrailingTsCastEnd("foo()!!", 0, 7), 5, "R131: stripTrailingTsCastEnd strips foo()!!");
+      assert.equal(unwrapStaticJsPropKey('["color"!!]'), "color", "R131: unwrapStaticJsPropKey strips chained !!");
+      assert.equal(unwrapStaticJsPropKey("['x' /* c */ !!]"), "x", "R131: unwrapStaticJsPropKey strips comment-separated ! !");
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");
