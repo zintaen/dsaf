@@ -245,6 +245,16 @@ export const RULE_CATALOG = {
 const BOILERPLATE_REASON_RE =
   /^(?:ok|okay|fine|ignore|ignored|skip|temp|temporary|todo|fixme|later|needed|legacy|hack|workaround|test|testing|wip|na|n\/a|none|unknown|misc|other|placeholder|because|reason|fix|disable|disabled|suppressed|waive|waived|lgtm|required|intentional|exception|needed\s+here|temporary\s+fix|fix\s*later|will\s+fix\s+later)\.?$/i;
 
+const JS_TIGHT_SQ_KW_RE =
+  /(?:^|[^\w$.])(?:return|case|default|throw|typeof|void|delete|in|of|new|yield|await|else|do|export|import|from|extends|is|infer|as|satisfies|keyof|get|set|static|async|readonly|accessor|override|abstract|declare|public|private|protected)$/;
+
+function isProseContractionQuote(s, quoteIdx, minStart = 0, maxLen = s.length) {
+  if (s[quoteIdx] !== "'" || quoteIdx <= minStart || quoteIdx + 1 >= maxLen) return false;
+  if (!/[A-Za-z0-9]/.test(s[quoteIdx - 1]) || !/[A-Za-z]/.test(s[quoteIdx + 1])) return false;
+  const prefix = s.slice(Math.max(minStart, quoteIdx - 24), quoteIdx);
+  return !JS_TIGHT_SQ_KW_RE.test(prefix);
+}
+
 function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = true) {
   if (!s || closeSlashIdx < minStart + 3 || s[closeSlashIdx] !== "/" || s[closeSlashIdx - 1] !== "*") return -1;
   const nearest = s.lastIndexOf("/*", closeSlashIdx - 3);
@@ -312,6 +322,7 @@ function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = tru
   };
   let q = null;
   let lastSig = "";
+  let sawNewline = false;
   let lastIdent = "";
   let prevIdent = "";
   let lastIdentIsMember = false;
@@ -337,14 +348,17 @@ function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = tru
         q = null;
         lastSig = "{";
         resetIdent();
+        sawNewline = false;
         k += 2;
         continue;
       }
       if (ch === q || (q !== "`" && !isJsxAttrQ && ch === "\n")) {
-        if (top && top.kind === "tag") top.lastSigChar = ch === q ? q : top.lastSigChar;
-        lastSig = ch === q ? q : lastSig;
+        const closedByQuote = ch === q;
+        if (top && top.kind === "tag") top.lastSigChar = closedByQuote ? q : top.lastSigChar;
+        lastSig = closedByQuote ? q : lastSig;
         q = null;
         resetIdent();
+        sawNewline = !closedByQuote;
       }
       k++;
       continue;
@@ -368,6 +382,7 @@ function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = tru
         q = ch;
         top.hasNonEmpty = true;
         top.lastSigChar = ch;
+        sawNewline = false;
         k++;
         continue;
       }
@@ -376,6 +391,7 @@ function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = tru
         q = "`";
         lastSig = "`";
         resetIdent();
+        sawNewline = false;
         k++;
         continue;
       }
@@ -385,6 +401,7 @@ function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = tru
         ctxStack.push({ kind: "brace", isTpl: false });
         lastSig = "{";
         resetIdent();
+        sawNewline = false;
         k++;
         continue;
       }
@@ -403,6 +420,7 @@ function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = tru
         ctxStack.pop();
         lastSig = ch === "=" ? "=>" : ch;
         resetIdent();
+        sawNewline = false;
         k += ch === "=" ? 2 : 1;
         continue;
       }
@@ -453,6 +471,7 @@ function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = tru
               if (!scHit || scHit.index + scHit[0].length > closeSlashIdx) break;
               lastSig = ">";
               resetIdent();
+              sawNewline = false;
               k = scHit.index + scHit[0].length;
               continue;
             }
@@ -462,6 +481,7 @@ function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = tru
         }
         lastSig = ">";
         resetIdent();
+        sawNewline = false;
         k++;
         continue;
       }
@@ -477,6 +497,7 @@ function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = tru
         ctxStack.push({ kind: "brace", isTpl: false });
         lastSig = "{";
         resetIdent();
+        sawNewline = false;
         k++;
         continue;
       }
@@ -505,6 +526,7 @@ function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = tru
             k += cm[0].length;
             lastSig = ">";
             resetIdent();
+            sawNewline = false;
             continue;
           }
         }
@@ -513,6 +535,7 @@ function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = tru
           k += 2;
           lastSig = ">";
           resetIdent();
+          sawNewline = false;
           continue;
         }
         const tm = /^<([A-Za-z][A-Za-z0-9_.:-]*)(?=[\s/><])/.exec(s.slice(k, Math.min(closeSlashIdx + 1, k + 64)));
@@ -539,12 +562,14 @@ function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = tru
       if (ce === -1) break;
       if (ce + 1 === closeSlashIdx) return k;
       if (ce + 1 > closeSlashIdx) break;
+      if (s.slice(k, ce + 2).includes("\n")) sawNewline = true;
       k = ce + 2;
       continue;
     }
     if (ch === "/" && k + 1 < closeSlashIdx && s[k + 1] === "/") {
       const nl = s.indexOf("\n", k + 2);
       if (nl === -1) break;
+      sawNewline = true;
       k = nl + 1;
       continue;
     }
@@ -557,44 +582,24 @@ function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = tru
           lastSig === "kw" ||
           (lastSig.length === 1 && /[=([,:;!&|?{}~+\-*%^]/.test(lastSig)));
       if (canRx && k + 1 < closeSlashIdx && s[k + 1] !== "/") {
-        let rk = k + 1;
-        let inCls = false;
-        let rxClosed = false;
-        while (rk < closeSlashIdx && s[rk] !== "\n") {
-          const rc = s[rk];
-          if (rc === "\\" && rk + 1 < closeSlashIdx && s[rk + 1] !== "\n") {
-            rk += 2;
-            continue;
-          }
-          if (rc === "[") inCls = true;
-          else if (rc === "]" && inCls) inCls = false;
-          else if (rc === "/" && !inCls) {
-            if (s[rk + 1] !== "*" && s[rk + 1] !== "/") rxClosed = true;
-            break;
-          }
-          rk++;
-        }
-        if (rxClosed) {
-          rk++;
-          while (rk < closeSlashIdx && /[dgimsuvy]/.test(s[rk])) rk++;
+        const reEnd = skipJsRegexInExpr(s, k, "=", k, false, allowJsx);
+        if (reEnd !== -1) {
+          if (reEnd > closeSlashIdx) return -1;
           lastSig = "/";
           resetIdent();
-          k = rk;
+          sawNewline = false;
+          k = reEnd;
           continue;
         }
       }
     }
     if (ch === '"' || ch === "'" || ch === "`") {
-      const isContract =
-        ch === "'" &&
-        k > minStart &&
-        /[A-Za-z0-9]/.test(s[k - 1]) &&
-        k + 1 < closeSlashIdx &&
-        /[A-Za-z]/.test(s[k + 1]);
+      const isContract = isProseContractionQuote(s, k, minStart, closeSlashIdx);
       if (!isContract) {
         q = ch;
         lastSig = ch;
         resetIdent();
+        sawNewline = false;
       }
       k++;
       continue;
@@ -612,6 +617,7 @@ function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = tru
           k += 2;
           lastSig = ">";
           resetIdent();
+          sawNewline = false;
           continue;
         }
         const tm = /^<([A-Za-z][A-Za-z0-9_.:-]*)(?=[\s/><])/.exec(s.slice(k, Math.min(closeSlashIdx + 1, k + 64)));
@@ -635,6 +641,7 @@ function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = tru
       ctxStack.push({ kind: "brace", isTpl: false });
       lastSig = "{";
       resetIdent();
+      sawNewline = false;
     } else if (ch === "}") {
       if (top && top.kind === "brace") {
         const popped = ctxStack.pop();
@@ -642,12 +649,14 @@ function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = tru
           q = "`";
           lastSig = "}";
           resetIdent();
+          sawNewline = false;
           k++;
           continue;
         }
       }
       lastSig = "}";
       resetIdent();
+      sawNewline = false;
     } else if (/[A-Za-z0-9_$]/.test(ch)) {
       const isMember = lastSig === "." || lastSig === "#";
       let wEnd = k + 1;
@@ -660,6 +669,7 @@ function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = tru
         !isMember && /^(?:return|case|default|throw|typeof|void|delete|in|of|new|yield|await|else|do)$/.test(word)
           ? "kw"
           : "id";
+      sawNewline = false;
       k = wEnd;
       continue;
     } else if (ch === "(") {
@@ -669,17 +679,46 @@ function findBlockCommentOpenBack(s, closeSlashIdx, minStart = 0, allowJsx = tru
       pStack.push(isCtrl);
       lastSig = "(";
       resetIdent();
+      sawNewline = false;
     } else if (ch === ")") {
       lastSig = pStack.length > 0 && pStack.pop() ? "control)" : ")";
       resetIdent();
+      sawNewline = false;
     } else if (ch === "=" && k + 1 < closeSlashIdx && s[k + 1] === ">") {
       lastSig = "=>";
       resetIdent();
+      sawNewline = false;
       k += 2;
       continue;
+    } else if ((ch === "+" || ch === "-") && k + 1 < closeSlashIdx && s[k + 1] === ch) {
+      const isPost =
+        !sawNewline && (lastSig === "id" || lastSig === ")" || lastSig === "]" || lastSig === "tsNonNull");
+      lastSig = isPost ? "postIncDec" : ch;
+      resetIdent();
+      sawNewline = false;
+      k += 2;
+      continue;
+    } else if (ch === "!") {
+      if (k + 1 < closeSlashIdx && s[k + 1] === "=") {
+        lastSig = "=";
+        resetIdent();
+        sawNewline = false;
+        k += k + 2 < closeSlashIdx && s[k + 2] === "=" ? 3 : 2;
+        continue;
+      }
+      if (!sawNewline && (lastSig === "id" || lastSig === ")" || lastSig === "]" || lastSig === "tsNonNull")) {
+        lastSig = "tsNonNull";
+      } else {
+        lastSig = "!";
+      }
+      resetIdent();
+      sawNewline = false;
+    } else if (ch === "\n" || ch === "\r") {
+      sawNewline = true;
     } else if (!/\s/.test(ch)) {
       lastSig = ch;
       resetIdent();
+      sawNewline = false;
     }
     k++;
   }
@@ -1080,7 +1119,7 @@ function findLineCommentStartOnLine(str, lineStart, lineEnd, minStart = lineStar
       if (k + 1 < lineEnd && str[k + 1] === "=") {
         lastSig = "=";
         k += k + 2 < lineEnd && str[k + 2] === "=" ? 2 : 1;
-      } else if (!sawNewline && (lastSig === "id" || lastSig === ")" || lastSig === "]")) {
+      } else if (!sawNewline && (lastSig === "id" || lastSig === ")" || lastSig === "]" || lastSig === "tsNonNull")) {
         lastSig = "tsNonNull";
       } else {
         lastSig = "!";
@@ -2012,14 +2051,13 @@ function isHtmlAttrAssign(chars, quoteIdx) {
         q = c;
         qIsJs = false;
       } else {
-        const isContract =
-          c === "'" && k > 0 && /[A-Za-z0-9]/.test(tail[k - 1]) && k + 1 < tail.length && /[A-Za-z]/.test(tail[k + 1]);
+        const isContract = isProseContractionQuote(tail, k, 0);
         const canStartJsStr =
           !isContract &&
           (lastSig === "" ||
             lastSig === "control)" ||
             /[=([,:;?+&|!~{}]/.test(lastSig) ||
-            /(?:^|[^\w$.])(?:return|case|throw|in|of|typeof|void|delete|else|do|await|yield|as|from|import|export|extends|satisfies|new)\s*$|=>\s*$/.test(
+            /(?:^|[^\w$.])(?:return|case|default|throw|in|of|typeof|void|delete|else|do|await|yield|as|from|import|export|extends|is|infer|satisfies|keyof|new|get|set|static|async|readonly|accessor|override|abstract|declare|public|private|protected)\s*$|=>\s*$/.test(
               tail.slice(Math.max(0, k - 24), k)
             ));
         if (canStartJsStr) {
@@ -3275,13 +3313,13 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
         }
       }
       if (ch === '"' || ch === "'" || ch === "`") {
-        const kwBefore =
-          ch === "'" &&
-          /(?:^|[^\w$])(return|case|default|throw|typeof|void|delete|in|of|new|yield|await|else|do|export|import|from|extends|is|infer|as|satisfies|keyof)\s*$/.test(
-            chars.slice(Math.max(effMinStart, i - 24), i).join("")
-          );
         const isContract =
-          !kwBefore && ch === "'" && i > 0 && /[A-Za-z0-9]/.test(chars[i - 1]) && i + 1 < pos && /[A-Za-z]/.test(chars[i + 1]);
+          ch === "'" &&
+          i > effMinStart &&
+          /[A-Za-z0-9]/.test(chars[i - 1]) &&
+          i + 1 < pos &&
+          /[A-Za-z]/.test(chars[i + 1]) &&
+          !JS_TIGHT_SQ_KW_RE.test(chars.slice(Math.max(effMinStart, i - 24), i).join(""));
         const okTpl =
           ch !== "`" ||
           canStartBacktickAfterJsContext(rawSrc, i, chars.slice(Math.max(effMinStart, i - 8192), i).join(""));
@@ -4638,6 +4676,12 @@ function classifyOpenMarkupEnd(ctx, fullSrc = null, baseOffset = 0) {
         continue;
       }
       if (ch === "<") {
+        if (s.startsWith("<!--", i)) {
+          const ce = s.indexOf("-->", i + 4);
+          if (ce === -1) return { inChildren: true, inOpenTagAttr: false };
+          i = ce + 3;
+          continue;
+        }
         const closeM = /^<\/([A-Za-z][A-Za-z0-9_.:-]*)?\s*>/.exec(s.slice(i, i + 80));
         if (closeM) {
           const ct = (closeM[1] || "").toLowerCase();
@@ -4718,8 +4762,7 @@ function classifyOpenMarkupEnd(ctx, fullSrc = null, baseOffset = 0) {
       }
     }
     if (ch === '"' || ch === "'" || ch === "`") {
-      const isContract =
-        ch === "'" && i > 0 && /[A-Za-z0-9]/.test(s[i - 1]) && i + 1 < s.length && /[A-Za-z]/.test(s[i + 1]);
+      const isContract = isProseContractionQuote(s, i, 0);
       if (
         !isContract &&
         (ch !== "`" || canStartBacktickAfterJsContext(s, i, s.slice(Math.max(0, i - 8192), i)))
@@ -16501,6 +16544,63 @@ function runSelfTest() {
       assert.equal(endsWithGenericTaggedTemplate(r10PreAngleCmt, r10PreAngleCmt.indexOf("`a`")), true, "R129 r10e: gql /* c */ <T>`a` after <span>/*</span>");
       const r10NegJsx = "const a = <div>x</div>`a`;";
       assert.equal(endsWithGenericTaggedTemplate(r10NegJsx, r10NegJsx.indexOf("`a`")), false, "R129 r10f: <div>x</div>`a` stays non-generic");
+    }
+
+    {
+      // Round 130 regressions:
+      // Finding 1 [MEDIUM]: findBlockCommentOpenBack tracks postfix ! / ++ / --, keyword-tight '...', and newlines
+      const b1_nonNull = 'const a = x! / 2 + "/ /*"; const b = "ok"; return /* real */ /a"/.test(x);';
+      assert.equal(skipJsRegexInExpr(b1_nonNull, b1_nonNull.indexOf('/a"'), "n", 0), b1_nonNull.indexOf(".test"), "R130 b1a: postfix x! / 2 before /* real */");
+      const b1_nonNullCast = 'const a = x! / 2 + "/ /*"; const b = "ok"; const c = (y) /* real */ ! /2/i;';
+      assert.equal(skipJsRegexInExpr(b1_nonNullCast, b1_nonNullCast.indexOf("/2/i"), "!", 0), -1, "R130 b1a-neg: (y) /* real */ ! /2/i");
+      const b1_doubleBang = 'const a = x!! / 2 + "/ /*"; const b = "ok"; return /* real */ /a"/.test(x);';
+      assert.equal(skipJsRegexInExpr(b1_doubleBang, b1_doubleBang.indexOf('/a"'), "n", 0), b1_doubleBang.indexOf(".test"), "R130 b1a2: chained x!! / 2");
+      const b1_unaryDoubleBang = 'const a = !!/foo" \\/* /.test(x); const b = "ok"; return /* real */ /a"/.test(x);';
+      assert.equal(skipJsRegexInExpr(b1_unaryDoubleBang, b1_unaryDoubleBang.indexOf('/a"'), "n", 0), b1_unaryDoubleBang.lastIndexOf(".test"), "R130 b1a3: unary !!/regex/");
+      const b1_postInc = 'const a = x++ / 2 + "/ /*"; const b = "ok"; return /* real */ /a"/.test(x);';
+      assert.equal(skipJsRegexInExpr(b1_postInc, b1_postInc.indexOf('/a"'), "n", 0), b1_postInc.indexOf(".test"), "R130 b1b: postfix x++ / 2");
+      const b1_postDec = 'const a = x-- / 2 + "/ /*"; const b = "ok"; return /* real */ /a"/.test(x);';
+      assert.equal(skipJsRegexInExpr(b1_postDec, b1_postDec.indexOf('/a"'), "n", 0), b1_postDec.indexOf(".test"), "R130 b1b2: postfix x-- / 2");
+      const b1_nonNullPostInc = 'const a = x!++ / 2 + "/ /*"; const b = "ok"; return /* real */ /a"/.test(x);';
+      assert.equal(skipJsRegexInExpr(b1_nonNullPostInc, b1_nonNullPostInc.indexOf('/a"'), "n", 0), b1_nonNullPostInc.indexOf(".test"), "R130 b1b3: x!++ / 2");
+      const b1_callNonNull = 'const a = foo()! / 2 + "/ /*"; const b = "ok"; return /* real */ /a"/.test(x);';
+      assert.equal(skipJsRegexInExpr(b1_callNonNull, b1_callNonNull.indexOf('/a"'), "n", 0), b1_callNonNull.indexOf(".test"), "R130 b1b4: foo()! / 2");
+      const b1_idxNonNull = 'const a = arr[0]! / 2 + "/ /*"; const b = "ok"; return /* real */ /a"/.test(x);';
+      assert.equal(skipJsRegexInExpr(b1_idxNonNull, b1_idxNonNull.indexOf('/a"'), "n", 0), b1_idxNonNull.indexOf(".test"), "R130 b1b5: arr[0]! / 2");
+      const b1_ctrlBangRegex = 'if (ok) !/a" \\/* /.test(x); const b = "ok"; return /* real */ /b"/.test(x);';
+      assert.equal(skipJsRegexInExpr(b1_ctrlBangRegex, b1_ctrlBangRegex.indexOf('/b"'), "n", 0), b1_ctrlBangRegex.lastIndexOf(".test"), "R130 b1b6: if (ok) !/regex/");
+      const b1_asiBangRegex = 'const a = x\n!/a" \\/* /.test(x); const b = "ok"; return /* real */ /b"/.test(x);';
+      assert.equal(skipJsRegexInExpr(b1_asiBangRegex, b1_asiBangRegex.indexOf('/b"'), "n", 0), b1_asiBangRegex.lastIndexOf(".test"), "R130 b1b7: x\\n!/regex/");
+      const b1_neqRegex = 'const a = x != /a" \\/* /.test(x); const b = "ok"; return /* real */ /b"/.test(x);';
+      assert.equal(skipJsRegexInExpr(b1_neqRegex, b1_neqRegex.indexOf('/b"'), "n", 0), b1_neqRegex.lastIndexOf(".test"), "R130 b1b8: x != /regex/");
+      const b1_retSq = "function f(){ return'foo /*'; } const b = \"ok\"; return /* real */ /a\"/.test(x);";
+      assert.equal(skipJsRegexInExpr(b1_retSq, b1_retSq.indexOf('/a"'), "n", 0), b1_retSq.indexOf(".test"), "R130 b1c: return'foo /*'");
+      const b1_getSq = "const o = { get'foo /*'() { return 1; } }; const b = \"ok\"; return /* real */ /a\"/.test(x);";
+      assert.equal(skipJsRegexInExpr(b1_getSq, b1_getSq.indexOf('/a"'), "n", 0), b1_getSq.indexOf(".test"), "R130 b1c2: get'foo /*'");
+      const b1_delim = '{ const a = x! / 2 + "/ /*"; const b = "ok"; return /* real */ /a"}/.test(x); }';
+      assert.equal(findBalancedDelimEndSimple(b1_delim, 0, "{", "}", true), b1_delim.length - 1, "R130 b1d: findBalancedDelimEndSimple");
+      const b1_gen = 'const a = x! / 2 + "/ /*";\nconst b = "ok";\nconst q = gql<T /* real */>`x`;';
+      assert.equal(endsWithGenericTaggedTemplate(b1_gen, b1_gen.indexOf("`x`")), true, "R130 b1d-gen: endsWithGenericTaggedTemplate");
+      const b1_svg = 'export const Icon = () => <svg data-x={(() => { const a = x! / 2 + "/ /*"; const b = "ok"; return /* real */ /a"}/.test(x); })()}><path fill="#ff00aa" /></svg>;\n';
+      assert.equal(findSvgBlockRanges(b1_svg, { filePath: "App.tsx" }).length, 1, "R130 b1d-svg: findSvgBlockRanges");
+
+      // Finding 2 [MEDIUM]: classifyOpenMarkupEnd excludes keyword-tight '...' & skips HTML comments
+      const b2_fn = "function f(){ return'a <span>'; } const s = `hello`;";
+      assert.equal(canStartJsTemplateLiteral(b2_fn, b2_fn.indexOf("`")), true, "R130 b2a: return'a <span>'");
+      const b2_fp = "const X = () => <span>{(() => { return'a </span>'; })()}`not a js template`</span>;";
+      assert.equal(canStartJsTemplateLiteral(b2_fp, b2_fp.indexOf("`")), false, "R130 b2b: return'a </span>' in expr");
+      const b2_typeof = "const t = typeof'a <span>'; const s = `hello`;";
+      assert.equal(canStartJsTemplateLiteral(b2_typeof, b2_typeof.indexOf("`")), true, "R130 b2c: typeof'a <span>'");
+      const b2_static = "class C { static'a <span>' = 1; } const s = `hello`;";
+      assert.equal(canStartJsTemplateLiteral(b2_static, b2_static.indexOf("`")), true, "R130 b2d: static'a <span>'");
+      const b2_htmlCmt = "const X = () => <div><!-- </span> -->`not js`</div>;";
+      assert.equal(canStartJsTemplateLiteral(b2_htmlCmt, b2_htmlCmt.indexOf("`")), false, "R130 b2e: <!-- </span> --> stays in markup");
+      const b2_proseContract = "Don't touch <span> `not js`";
+      assert.equal(canStartJsTemplateLiteral(b2_proseContract, b2_proseContract.indexOf("`")), false, "R130 b2f: prose contraction before <span>");
+
+      // Twin isHtmlAttrAssign contraction check
+      const r130AttrAssign = "function f(){ return'a=\"<div\"'; }\nconst x = 1; /* strip-r130 */";
+      assert.doesNotMatch(stripCommentsPreservingLines(r130AttrAssign, { filePath: "a.tsx" }), /strip-r130/, "R130 attrAssign: return'a=\"<div\"' strips trailing comment");
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");
