@@ -792,8 +792,7 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
       return false;
     };
     const evalBangAt = (bangIdx) => {
-      let qB = bangIdx - 1;
-      while (qB >= scanStart && (s[qB] === " " || s[qB] === "\t" || s[qB] === "\r")) qB--;
+      const qB = skipWsAndBlockCommentsBack(s, bangIdx - 1, scanStart, false);
       if (qB < scanStart) return false;
       const pc = s[qB];
       if (pc === ")") return !lastPoppedCtrl;
@@ -802,8 +801,7 @@ function isTsNonNullBang(s, idx, minStart = 0, skipLineComments = true, allowJsx
       let ks = qB;
       while (ks > scanStart && /[A-Za-z0-9_$]/.test(s[ks - 1])) ks--;
       const w = s.slice(ks, qB + 1);
-      let bKs = ks - 1;
-      while (bKs >= scanStart && (s[bKs] === " " || s[bKs] === "\t" || s[bKs] === "\r")) bKs--;
+      const bKs = skipWsAndBlockCommentsBack(s, ks - 1, scanStart, true);
       const isMem = bKs >= scanStart && s[bKs] === ".";
       return isMem || !/^(?:return|case|default|throw|typeof|void|delete|in|of|new|yield|await|else|do)$/.test(w);
     };
@@ -2394,7 +2392,9 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
     }
     return null;
   };
+  const enteredScriptBodies = new Set();
   const enterScriptOrStyleTag = (tagRes, openTagText, bodyStartPos, allowJsxStyle = !isMarkupSfc) => {
+    if (tagRes.tag === "script") enteredScriptBodies.add(bodyStartPos);
     if (tagRes.tag === "script" && /\blang\s*=\s*["'](?:jsx|tsx)["']/i.test(openTagText)) {
       const closeInfo = findScriptCloseRaw(rawSrc, bodyStartPos, true);
       ctxStack.push({
@@ -2737,6 +2737,10 @@ function createOpenMarkupCursor(rawSrc, chars, options = {}) {
     const top = topFrame();
     return Boolean(!inRawTag && top && top.kind === "brace");
   };
+  isInOpenMarkup.isScriptBodyStart = (pos) => {
+    getPartialAt(pos);
+    return enteredScriptBodies.has(pos);
+  };
   return isInOpenMarkup;
 }
 
@@ -2783,7 +2787,7 @@ function scanCommentsPreservingLines(raw, collectTokens = false, collectStringSp
   const parenStack = [];
   const isInOpenMarkupAt = createOpenMarkupCursor(s, chars, optObj);
   while (i < s.length) {
-    if (!quote && scriptBodyStarts.has(i)) {
+    if (!quote && (scriptBodyStarts.has(i) || (!isCssOnlyScan && i > 0 && s[i - 1] === ">" && isInOpenMarkupAt.isScriptBodyStart(i)))) {
       jsBoundaryStart = i;
       lastSig = "";
     }
@@ -6513,11 +6517,11 @@ export function transformStyleJsxCssSpansPreservingJs(blkText, transformCssFn) {
         if (ci + 1 < chunks.length) {
           const nextCs = chunks[ci + 1][0];
           let pk = ce - 1;
-          while (pk >= btStart + 1 && /\s/.test(s[pk])) pk--;
+          while (pk >= btStart + 1 && /\s/.test(cleaned[pk])) pk--;
           let nk = nextCs;
-          while (nk < btEnd - 1 && /\s/.test(s[nk])) nk++;
-          const prevBlanked = pk >= btStart + 1 && s[pk] !== transformed[pk];
-          const nextBlanked = nk < btEnd - 1 && s[nk] !== transformed[nk];
+          while (nk < btEnd - 1 && /\s/.test(cleaned[nk])) nk++;
+          const prevBlanked = pk >= btStart + 1 && cleaned[pk] !== transformed[pk];
+          const nextBlanked = nk < btEnd - 1 && cleaned[nk] !== transformed[nk];
           if (prevBlanked && nextBlanked) {
             maskRangePreservingLines(out, ce, nextCs);
           }
@@ -15305,6 +15309,82 @@ function runSelfTest() {
         r123Attr2.indexOf("<Comp") + "<Comp />".length,
         "R123 F4: multiline JSX attr before <Comp />"
       );
+    }
+
+    {
+      // R124 regression tests (Area 4: non-SFC/expr <script> regex reset, transformStyleJsx cleaned comparison, evalBangAt block comments)
+      const r124Src1 = "export const Page = () => (\n  <div>\n    <script>/a\"/.test(x); // strip me</script>\n  </div>\n);\n";
+      const r124Clean1 = stripCommentsPreservingLines(r124Src1, { filePath: "Page.tsx" });
+      assert.doesNotMatch(r124Clean1, /\/\/ strip me/, "R124 F1: TSX <script>/a\"/.test(x); // strip me must strip comment");
+      assert.match(r124Clean1, /<\/script>/, "R124 F1: closing </script> must remain intact");
+
+      const r124Src2 = [
+        "export const Boot = () => (",
+        "  <div>",
+        "    <script>/a`/.test(x);</script>",
+        "    {/* dsaf-ignore dsaf/hardcoded-color -- valid token override */}",
+        '    <span style={{ color: "#ff0000" }} />',
+        "  </div>",
+        ");",
+        "",
+      ].join("\n");
+      const r124Ignores2 = parseInlineIgnores(r124Src2, { filePath: "Boot.tsx" });
+      assert.equal(r124Ignores2.length, 1, "R124 F1: inline ignore after TSX <script>/a`/.test(x)</script> must be parsed");
+      assert.equal(r124Ignores2[0].ruleId, "dsaf/hardcoded-color");
+      assert.equal(r124Ignores2[0].line, 4);
+      assert.equal(r124Ignores2[0].targetLine, 5);
+
+      const r124Src3 = 'const x = (<script>/a"/.test(x); // strip me</script>);\n';
+      assert.doesNotMatch(stripCommentsPreservingLines(r124Src3, { filePath: "Page.tsx" }), /\/\/ strip me/, "R124 F1: TSX expr <script> must reset regex state");
+
+      const r124Src4 = "{list.map(() => <script>/a`/.test(x); // strip me</script>)}\n";
+      assert.doesNotMatch(stripCommentsPreservingLines(r124Src4, { filePath: "Page.astro" }), /\/\/ strip me/, "R124 F1: Astro expr <script> must reset regex state");
+
+      const r124NegPascal = "export const Page = () => <Script>Don't // keep</Script>;\n";
+      assert.match(stripCommentsPreservingLines(r124NegPascal, { filePath: "Page.tsx" }), /\/\/ keep/, "R124 F1 neg: PascalCase <Script> must stay JSX prose");
+
+      // Finding 2: transformStyleJsxCssSpansPreservingJs compares against cleaned
+      const r124IdOut = transformStyleJsxCssSpansPreservingJs('{`width: /* a */ ${isFull ? "100vw" : "100%"} /* b */ auto;`}', (css) => css);
+      assert.ok(r124IdOut.includes('${isFull ? "100vw" : "100%"}'), `R124 F2: identity transform must preserve \${...}, got ${r124IdOut}`);
+
+      const r124ColorOut = transformStyleJsxCssSpansPreservingJs(
+        '`color: /* left */ ${flag ? "#ff0000" : "#000000"} /* right */;`',
+        blankCssCustomPropDeclsPreservingLines
+      );
+      assert.ok(r124ColorOut.includes('${flag ? "#ff0000" : "#000000"}'), `R124 F2: non-token decl must preserve \${...}, got ${r124ColorOut}`);
+
+      const r124TokenOut = transformStyleJsxCssSpansPreservingJs(
+        '`--brand: /* left */ ${flag ? "#ff0000" : "#000000"} /* right */;`',
+        blankCssCustomPropDeclsPreservingLines
+      );
+      assert.ok(!r124TokenOut.includes("#ff0000"), `R124 F2: custom prop decl with flanking comments must blank token expr, got ${r124TokenOut}`);
+
+      const r124MultiOut = transformStyleJsxCssSpansPreservingJs('`--brand: ${a} ${b};`', blankCssCustomPropDeclsPreservingLines);
+      assert.ok(!r124MultiOut.includes("${a}") && !r124MultiOut.includes("${b}"), `R124 F2: custom prop multi-expr must blank both, got ${r124MultiOut}`);
+
+      // Finding 3: evalBangAt block comments
+      const b3Re = 'if ((x /* c */ ! / 1) / 2) ! /"a/;';
+      assert.equal(skipJsRegexInExpr(b3Re, b3Re.indexOf('/"a'), "!", 0), b3Re.indexOf(";"), "R124 F3: evalBangAt block comment regex");
+
+      const b3Script1 = '<script>if ((x /* c */ ! / 1) / 2) ! /"a<\\/script>b/.test(z);</script>';
+      assert.equal(
+        findScriptCloseRaw(b3Script1, b3Script1.indexOf(">") + 1, false)?.closeStart,
+        b3Script1.lastIndexOf("</script>"),
+        "R124 F3: evalBangAt script1"
+      );
+
+      const b3Script2 = '<script>if ((x /* c */ ! / 1) / 2) ! /"a/.test(z); const t = "</script>";</script>';
+      assert.equal(
+        findScriptCloseRaw(b3Script2, b3Script2.indexOf(">") + 1, false)?.closeStart,
+        b3Script2.lastIndexOf("</script>"),
+        "R124 F3: evalBangAt script2"
+      );
+
+      const b3Brace = '{if ((x /* c */ ! / 1) / 2) ! /"}/.test(z)}';
+      assert.equal(findBalancedDelimEndSimple(b3Brace, 0, "{", "}", false), b3Brace.length - 1, "R124 F3: evalBangAt brace");
+
+      const b3Dot = 'if ((obj. /* c */ return /* c */ ! / 1) / 2) ! /"a/;';
+      assert.equal(skipJsRegexInExpr(b3Dot, b3Dot.indexOf('/"a'), "!", 0), b3Dot.indexOf(";"), "R124 F3: evalBangAt dot keyword");
     }
 
     console.log("CI_REPORT_SELF_TEST_PASSED (SARIF 2.1.0 + GitHub annotations + 3-tier waiver & unused-ignore gate)");
